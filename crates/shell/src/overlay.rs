@@ -1684,9 +1684,13 @@ mod tests {
     fn floating_panels_leave_their_islands_in_place() {
         let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        // Classic default (`center_start = false`): Start morphs cleanly from middle Island::Pill.
+        // Classic default (`center_start = false`): Start morphs cleanly from middle Island::Pill
+        // (falling back to Island::Apps ONLY if Island::Pill is removed from bar.order).
         assert!(!st.cfg.bar.center_start);
         assert_eq!(grows_from(&st, &What::Start), Some(Island::Pill));
+        st.cfg.bar.order.retain(|i| *i != Island::Pill);
+        assert_eq!(grows_from(&st, &What::Start), Some(Island::Apps));
+        st.cfg.bar.order.insert(1, Island::Pill);
         st.cfg.bar.center_start = true;
         assert_eq!(grows_from(&st, &What::Start), None);
         st.cfg.bar.center_start = false;

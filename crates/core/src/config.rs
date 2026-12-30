@@ -1519,7 +1519,9 @@ pub struct Bar {
     pub group_open: GroupOpen,
     /// Per-island Top / Bottom edge overrides (empty = all islands follow `cfg.bar.edge`).
     pub island_edges: BTreeMap<Island, FloatEdge>,
-    /// Open Start menu and Search floating centered above the taskbar (default `false` = morph from middle pill).
+    /// Open Start menu and Search detached/floating centered above the bar (`false` = morph directly out of middle `Island::Pill`).
+    /// Serialized as `float_center_start` so stale `center_start = true` auto-saved by v0.8.0/v0.8.1 resets cleanly to morphing from `Island::Pill`.
+    #[serde(rename = "float_center_start")]
     pub center_start: bool,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
@@ -2810,6 +2812,10 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(c.bar.group_open, GroupOpen::Popup);
         assert!(c.bar.island_edges.is_empty());
         assert!(!c.bar.center_start);
+        // Stale v0.8.0/v0.8.1 `center_start = true` resets cleanly to `false` so Start morphs from Island::Pill;
+        // explicit opt-in uses `float_center_start = true`.
+        assert!(!Config::parse("[bar]\ncenter_start = true\n").bar.center_start);
+        assert!(Config::parse("[bar]\nfloat_center_start = true\n").bar.center_start);
         assert!(c.bar.hidden_tray.is_empty());
         assert!(c.alerts.pulse);
         assert_eq!(c.cursors, CursorConfig { style: CursorStyle::System, cursor_problem: false });
