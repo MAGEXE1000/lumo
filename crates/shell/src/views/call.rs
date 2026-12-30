@@ -1,11 +1,11 @@
 //! Expanded Live Call / Party and Screen Recording control panel.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::color::{rgb, Color};
-use smooth_core::date::countdown;
-use smooth_core::i18n::tr;
-use smooth_core::{rect, Rect};
-use smooth_platform::audio::Device;
+use lumo_core::color::{rgb, Color};
+use lumo_core::date::countdown;
+use lumo_core::i18n::tr;
+use lumo_core::{rect, Rect};
+use lumo_platform::audio::Device;
 
 const W: f32 = 356.0;
 const PAD: f32 = 18.0;
@@ -35,7 +35,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     (W, h.min(ctx.h - 28.0))
 }
 
-fn active_blue(c: smooth_core::color::Palette) -> Color {
+fn active_blue(c: lumo_core::color::Palette) -> Color {
     c.accent
 }
 
@@ -86,7 +86,7 @@ pub fn draw(ui: &mut Ui) {
     }
 
     let head = a.cut_top(30.0);
-    ui.enter_heading("call:hdr:title", if rec { tr("Recording") } else { tr("Call") }, head, 19.0, 700, c.text, smooth_compose::Align::Left);
+    ui.enter_heading("call:hdr:title", if rec { tr("Recording") } else { tr("Call") }, head, 19.0, 700, c.text, lumo_compose::Align::Left);
     a.cut_top(10.0);
 
     let card_h = if rec { 184.0 } else { 214.0 };
@@ -105,11 +105,11 @@ pub fn draw(ui: &mut Ui) {
     } else {
         let badge_col = if rec { HANGUP_RED } else { live.info.color };
         let glyph = match live.info.kind {
-            smooth_core::live::CallKind::Party => g::GAME,
-            smooth_core::live::CallKind::VideoCall => g::CAMERA,
-            smooth_core::live::CallKind::Recording => g::RECORD,
-            smooth_core::live::CallKind::VoiceCall => g::PHONE,
-            smooth_core::live::CallKind::MicActive => g::MIC,
+            lumo_core::live::CallKind::Party => g::GAME,
+            lumo_core::live::CallKind::VideoCall => g::CAMERA,
+            lumo_core::live::CallKind::Recording => g::RECORD,
+            lumo_core::live::CallKind::VoiceCall => g::PHONE,
+            lumo_core::live::CallKind::MicActive => g::MIC,
         };
         ui.p.circle(icon_r.cx(), icon_r.cy(), icon_r.w / 2.0, badge_col);
         ui.p.icon(glyph, icon_r, 22.0, ink_on(badge_col));
@@ -154,7 +154,7 @@ pub fn draw(ui: &mut Ui) {
     } else {
         let cols = btn_row.columns(4, 8.0);
         let (snd_bg, snd_fg) = if call_muted { (HANGUP_RED, Color::WHITE) } else { (tile_bg, c.text) };
-        let leave_lbl = if live.info.kind == smooth_core::live::CallKind::Party { tr("Leave") } else { tr("Hang up") };
+        let leave_lbl = if live.info.kind == lumo_core::live::CallKind::Party { tr("Leave") } else { tr("Hang up") };
         draw_action_tile(ui, cols[0], if mic_muted { g::MIC_OFF } else { g::MIC }, tr("Mic"), (mic_bg, mic_fg), Act::ToggleMicMute, Some(mic_muted));
         draw_action_tile(ui, cols[1], if call_muted { g::MUTE } else { g::HEADPHONES }, tr("Sound"), (snd_bg, snd_fg), Act::ToggleCallMute, Some(call_muted));
         draw_action_tile(ui, cols[2], g::EXTERNAL, tr("Open"), (tile_bg, c.text), Act::CallOpenApp, None);

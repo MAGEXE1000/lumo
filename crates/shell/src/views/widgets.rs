@@ -2,13 +2,13 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::{Count, Island, Seat};
-use smooth_core::date::{Date, DAY};
-use smooth_core::i18n::{capital, plural, span, tr, weekday, weekday_short};
-use smooth_core::usage::{seats, Plan, Window};
-use smooth_core::{rect, Rect};
-use smooth_platform::media::{Button, Cmd, Player};
-use smooth_platform::wins::Win;
+use lumo_core::config::{Count, Island, Seat};
+use lumo_core::date::{Date, DAY};
+use lumo_core::i18n::{capital, plural, span, tr, weekday, weekday_short};
+use lumo_core::usage::{seats, Plan, Window};
+use lumo_core::{rect, Rect};
+use lumo_platform::media::{Button, Cmd, Player};
+use lumo_platform::wins::Win;
 
 const PAD: f32 = 16.0;
 const TOP: usize = 6;
@@ -19,14 +19,14 @@ const PREVIEW_STEP_X: f32 = 198.0;
 const PREVIEW_STEP_Y: f32 = 142.0;
 const MEM_ROW_H: f32 = 56.0;
 const STARTUP_ROW_H: f32 = 60.0;
-const MEM_COLORS: [smooth_core::color::Color; 7] = [
-    smooth_core::color::rgb(0x38bdf8),
-    smooth_core::color::rgb(0xa855f7),
-    smooth_core::color::rgb(0xf97316),
-    smooth_core::color::rgb(0xec4899),
-    smooth_core::color::rgb(0x2dd4bf),
-    smooth_core::color::rgb(0xfacc15),
-    smooth_core::color::rgb(0x818cf8),
+const MEM_COLORS: [lumo_core::color::Color; 7] = [
+    lumo_core::color::rgb(0x38bdf8),
+    lumo_core::color::rgb(0xa855f7),
+    lumo_core::color::rgb(0xf97316),
+    lumo_core::color::rgb(0xec4899),
+    lumo_core::color::rgb(0x2dd4bf),
+    lumo_core::color::rgb(0xfacc15),
+    lumo_core::color::rgb(0x818cf8),
 ];
 
 fn memory_entries(st: &State) -> Vec<(String, String, String, u64, bool)> {
@@ -91,9 +91,9 @@ fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
     a.cut_top(6.0);
     if !right.is_empty() {
         let w = ui.p.measure(right, 12.5, 400) + 4.0;
-        ui.enter_text_line("widget:hdr:right", right, h.cut_right(w), 12.5, 400, ui.c.dim, smooth_compose::Align::Right, 1);
+        ui.enter_text_line("widget:hdr:right", right, h.cut_right(w), 12.5, 400, ui.c.dim, lumo_compose::Align::Right, 1);
     }
-    ui.enter_heading("widget:hdr:title", s, h, 15.0, 700, ui.c.text, smooth_compose::Align::Left);
+    ui.enter_heading("widget:hdr:title", s, h, 15.0, 700, ui.c.text, lumo_compose::Align::Left);
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
@@ -127,8 +127,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
             h.cut_left(10.0);
             let right = format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total));
             let rw = ui.p.measure(&right, 12.5, 600) + 6.0;
-            ui.enter_text_line("mem:hdr:usage", &right, h.cut_right(rw), 12.5, 600, c.dim, smooth_compose::Align::Right, 1);
-            ui.enter_heading("mem:hdr:title", tr("Memory"), h, 18.0, 700, c.text, smooth_compose::Align::Left);
+            ui.enter_text_line("mem:hdr:usage", &right, h.cut_right(rw), 12.5, 600, c.dim, lumo_compose::Align::Right, 1);
+            ui.enter_heading("mem:hdr:title", tr("Memory"), h, 18.0, 700, c.text, lumo_compose::Align::Left);
 
             // Multi-segment horizontal RAM usage bar whose colors match each app's row dot.
             let bar_wrap = a.cut_top(38.0);
@@ -252,7 +252,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
 fn share(v: f32) -> String {
     let p = v * 100.0;
     let s = if p < 9.95 { format!("{p:.1}") } else { format!("{p:.0}") };
-    smooth_core::i18n::percent(if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s })
+    lumo_core::i18n::percent(if lumo_core::i18n::decimal_comma() { s.replace('.', ",") } else { s })
 }
 fn can_close_exe(exe: &str) -> bool {
     let low = exe.to_ascii_lowercase();
@@ -314,7 +314,7 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.p.circle(ref_r.cx(), ref_r.cy(), 16.0, c.card);
         ui.p.icon(g::REFRESH, ref_r, 15.5, c.text);
         ui.spot(ref_r, tr("Refresh"), 16.0, Act::RefreshWeather).tip = Some(tr("Refresh").into());
-        ui.enter_heading("weather:hdr:title", tr("Weather"), head, 18.0, 700, c.text, smooth_compose::Align::Left);
+        ui.enter_heading("weather:hdr:title", tr("Weather"), head, 18.0, 700, c.text, lumo_compose::Align::Left);
         if let Some(cw) = &st.current_weather {
             let mut hero = a.cut_top(86.0);
             ui.card(hero);
@@ -346,13 +346,13 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     h.cut_right(6.0);
     ui.p.icon(sky_glyph(w.sky, w.day), h.cut_left(56.0), 40.0, c.text);
     h.cut_left(6.0);
-    ui.enter_heading("weather:hdr:temp", degrees(st, w.temp), h.cut_left(82.0), 36.0, 700, c.text, smooth_compose::Align::Left);
-    ui.enter_text_line("weather:hdr:town", town, rect(h.x, h.y + 10.0, h.w, 22.0), 15.0, 700, c.text, smooth_compose::Align::Right, 1);
-    ui.enter_text_line("weather:hdr:sky", sky_name(w.sky), rect(h.x, h.y + 32.0, h.w, 18.0), 12.5, 400, c.dim, smooth_compose::Align::Right, 2);
+    ui.enter_heading("weather:hdr:temp", degrees(st, w.temp), h.cut_left(82.0), 36.0, 700, c.text, lumo_compose::Align::Left);
+    ui.enter_text_line("weather:hdr:town", town, rect(h.x, h.y + 10.0, h.w, 22.0), 15.0, 700, c.text, lumo_compose::Align::Right, 1);
+    ui.enter_text_line("weather:hdr:sky", sky_name(w.sky), rect(h.x, h.y + 32.0, h.w, 18.0), 12.5, 400, c.dim, lumo_compose::Align::Right, 2);
     a.cut_top(8.0);
     let row = a.cut_top(24.0).columns(3, 4.0);
     for (r, (l, v)) in
-        row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} {}", w.wind, tr("km/h"))), (tr("Humidity"), smooth_core::i18n::percent(w.humidity.round()))])
+        row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} {}", w.wind, tr("km/h"))), (tr("Humidity"), lumo_core::i18n::percent(w.humidity.round()))])
     {
         let lw = ui.p.measure(l, 12.0, 400) + 5.0;
         ui.text(l, r, 12.0, 400, c.faint);
@@ -365,7 +365,7 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.center(&st.clock(*h as i64 * 60), rect(r.x, r.y, r.w, 16.0), 10.8, 500, c.faint);
         ui.p.icon(sky_glyph(*s, (6..21).contains(h)), rect(r.x, r.y + 18.0, r.w, 24.0), 18.0, c.text);
         ui.center(&degrees(st, *t), rect(r.x, r.y + 43.0, r.w, 18.0), 13.0, 700, c.text);
-        ui.center(&if *rain >= 10.0 { smooth_core::i18n::percent(rain.round()) } else { String::new() }, rect(r.x, r.y + 61.0, r.w, 14.0), 10.5, 500, c.accent);
+        ui.center(&if *rain >= 10.0 { lumo_core::i18n::percent(rain.round()) } else { String::new() }, rect(r.x, r.y + 61.0, r.w, 14.0), 10.5, 500, c.accent);
     }
     a.cut_top(10.0);
     let (lo, hi) = w.days.iter().take(5).fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
@@ -382,8 +382,8 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.p.fill_gradient(rect(b.x + b.w * (l - lo) / k, b.y, (b.w * (h - l) / k).max(5.0), 5.0), 2.5, &[(0.0, c.accent), (1.0, c.warn)], true);
     }
 }
-fn sky_name(s: smooth_core::feeds::Sky) -> &'static str {
-    use smooth_core::feeds::Sky::*;
+fn sky_name(s: lumo_core::feeds::Sky) -> &'static str {
+    use lumo_core::feeds::Sky::*;
     match s {
         Clear => tr("Clear"),
         Partly => tr("Partly cloudy"),
@@ -416,12 +416,12 @@ fn plans(st: &State) -> impl Iterator<Item = &Plan> {
 }
 
 enum AiEntry<'a> {
-    Plan(&'a Plan, Option<&'a smooth_platform::agents::AgentActivity>),
-    StatusOnly(&'a smooth_platform::agents::AgentActivity),
+    Plan(&'a Plan, Option<&'a lumo_platform::agents::AgentActivity>),
+    StatusOnly(&'a lumo_platform::agents::AgentActivity),
 }
 
-fn agent_enabled(ai: &smooth_core::config::Ai, provider: smooth_platform::agents::Provider) -> bool {
-    use smooth_platform::agents::Provider;
+fn agent_enabled(ai: &lumo_core::config::Ai, provider: lumo_platform::agents::Provider) -> bool {
+    use lumo_platform::agents::Provider;
     match provider {
         Provider::Antigravity => ai.antigravity,
         Provider::Claude => ai.claude,
@@ -430,7 +430,7 @@ fn agent_enabled(ai: &smooth_core::config::Ai, provider: smooth_platform::agents
     }
 }
 
-fn find_agent<'a>(st: &'a State, p: &Plan) -> Option<&'a smooth_platform::agents::AgentActivity> {
+fn find_agent<'a>(st: &'a State, p: &Plan) -> Option<&'a lumo_platform::agents::AgentActivity> {
     st.ai_status.agents.iter().find(|a| {
         a.id.eq_ignore_ascii_case(&p.id)
             || a.name.eq_ignore_ascii_case(&p.name)
@@ -502,7 +502,7 @@ fn ai_entries_height(entries: &[AiEntry<'_>], now: i64) -> f32 {
     entries.iter().map(|e| entry_height(e, now)).sum()
 }
 
-fn draw_ai_status_pill(ui: &mut Ui, h: &mut Rect, id: &str, agent: Option<&smooth_platform::agents::AgentActivity>, seen: i64, now: i64) {
+fn draw_ai_status_pill(ui: &mut Ui, h: &mut Rect, id: &str, agent: Option<&lumo_platform::agents::AgentActivity>, seen: i64, now: i64) {
     let c = ui.c;
     if let Some(a) = agent.filter(|a| a.working) {
         let lbl = if a.active_count > 1 {
@@ -578,7 +578,7 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     ui.out.body = Some((a, total_h));
 }
 
-fn plan_card(ui: &mut Ui, r: Rect, p: &Plan, agent: Option<&smooth_platform::agents::AgentActivity>) {
+fn plan_card(ui: &mut Ui, r: Rect, p: &Plan, agent: Option<&lumo_platform::agents::AgentActivity>) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
     let is_working = agent.is_some_and(|a| a.working);
     ui.card(r);
@@ -636,7 +636,7 @@ fn plan_card(ui: &mut Ui, r: Rect, p: &Plan, agent: Option<&smooth_platform::age
     }
 }
 
-fn agent_status_card(ui: &mut Ui, r: Rect, a: &smooth_platform::agents::AgentActivity) {
+fn agent_status_card(ui: &mut Ui, r: Rect, a: &lumo_platform::agents::AgentActivity) {
     let (c, now) = (ui.c, utc(ui.st));
     ui.card(r);
     if a.working {
@@ -711,7 +711,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     let name = match st.screen_day {
         0 => tr("Today").to_string(),
         -1 => tr("Yesterday").to_string(),
-        _ => smooth_core::i18n::long_date(day),
+        _ => lumo_core::i18n::long_date(day),
     };
     ui.text(tr("Screen time"), h, 15.0, 600, c.text);
     let mut t = a.cut_top(60.0);
@@ -760,7 +760,7 @@ fn preview_player<'a>(st: &'a State, id: &str) -> Option<&'a Player> {
         return None;
     }
     let windows = st.wins.iter().filter_map(|w| Some((st.owner.get(&w.hwnd)?.as_str(), w.aumid.as_str(), w.exe.as_str())));
-    let mut matches = st.players.iter().filter(|p| smooth_core::tasks::media_owner(&p.app, windows.clone()) == Some(id));
+    let mut matches = st.players.iter().filter(|p| lumo_core::tasks::media_owner(&p.app, windows.clone()) == Some(id));
     let p = matches.next()?;
     (matches.next().is_none() && (p.can_prev || p.can_play_pause || p.can_next)).then_some(p)
 }
@@ -803,7 +803,7 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
     }
     ui.p.fill(shot, 9.0, ui.c.card);
     if !w.minimized {
-        ui.out.thumbs.push(smooth_compose::Thumb::new(w.hwnd, shot));
+        ui.out.thumbs.push(lumo_compose::Thumb::new(w.hwnd, shot));
     } else if let Some(id) = ui.st.owner.get(&w.hwnd) {
         if let (Some(p), Some(t), Some(cover)) = (player, &ui.st.track, &ui.st.cover) {
             if shot.h > 24.0 && p.app.eq_ignore_ascii_case(&t.app) {
@@ -917,7 +917,7 @@ pub fn body(ui: &mut Ui, w: &What) {
     }
     if *w == What::Widget(Island::Ai) {
         let now = utc(st);
-        let owned: Vec<(Option<Plan>, Option<smooth_platform::agents::AgentActivity>)> = ai_entries(st)
+        let owned: Vec<(Option<Plan>, Option<lumo_platform::agents::AgentActivity>)> = ai_entries(st)
             .into_iter()
             .map(|e| match e {
                 AiEntry::Plan(p, a) => (Some(p.clone()), a.cloned()),
@@ -950,7 +950,7 @@ pub fn body(ui: &mut Ui, w: &What) {
                 Some(b) => ui.p.image(&b, r, 12.0, 1.0),
                 None => ui.p.fill(r, 12.0, ui.c.card),
             }
-            let name = smooth_platform::util::file_stem(p);
+            let name = lumo_platform::util::file_stem(p);
             ui.spot(r, &name, 12.0, Act::Wallpaper(p.clone()));
         }
     }
@@ -961,7 +961,7 @@ mod tests {
     use super::*;
 
     fn example() -> State {
-        let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let mut st = State::new(Default::default(), lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.owner.insert(1, "Player".into());
         st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1 });
         for (key, app) in [(1, "Other.exe"), (2, "player.EXE")] {

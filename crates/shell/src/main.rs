@@ -22,7 +22,7 @@ mod update;
 mod views;
 mod win;
 
-use smooth_platform::{taskbar, util};
+use lumo_platform::{taskbar, util};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
@@ -50,7 +50,7 @@ fn main() {
         if path.is_empty() {
             std::process::exit(2);
         }
-        if let Err(e) = smooth_platform::uninstall::run_helper_from_file(std::path::Path::new(path)) {
+        if let Err(e) = lumo_platform::uninstall::run_helper_from_file(std::path::Path::new(path)) {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -67,7 +67,7 @@ fn main() {
         }
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    smooth_core::i18n::set_language(util::system_look().language);
+    lumo_core::i18n::set_language(util::system_look().language);
     match first {
         "" | "--try" => run(first == "--try"),
         "--render" => {
@@ -86,10 +86,10 @@ fn main() {
                 guard::ended(pid, Duration::from_secs(10));
             }
         }
-        "--install" => end(install::install()),
+        "--install" => end(install::install(&args[1..])),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
-        "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
+        "--version" => println!("{} {}", lumo_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {
             eprintln!("unknown option: {other}\n{HELP}");
@@ -120,7 +120,7 @@ fn run(trial: bool) {
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
+        let text = format!("{} {}\n{p}\n{}\n", lumo_core::APP, env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         before(p);
     }));

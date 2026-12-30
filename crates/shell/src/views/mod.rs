@@ -1,4 +1,6 @@
 //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
+pub mod accounts;
+pub mod ai;
 pub mod background;
 pub mod bar;
 pub mod call;
@@ -9,18 +11,20 @@ pub mod menu;
 pub mod notifications;
 pub mod quick;
 pub mod settings;
+pub mod shelf;
 pub mod spaces;
 pub mod start;
 pub mod switcher;
 pub mod tools;
 pub mod uninstall;
 pub mod update;
+pub mod vault;
 pub mod welcome;
 pub mod widgets;
 
 use crate::state::*;
 use crate::ui::{Ctx, Ui};
-use smooth_compose::painter::Shared;
+use lumo_compose::painter::Shared;
 
 /// Parts of the state. A view is painted again only when one of its parts changed.
 pub mod topic {
@@ -55,7 +59,7 @@ pub mod topic {
 
 /// What a surface is called, for those who cannot see it.
 pub fn title(st: &State, w: &What) -> String {
-    use smooth_core::i18n::tr;
+    use lumo_core::i18n::tr;
     match w {
         What::Home => tr("Home").into(),
         What::Music => tr("Music").into(),
@@ -75,6 +79,10 @@ pub fn title(st: &State, w: &What) -> String {
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
+        What::Shelf => tr("File Shelf").into(),
+        What::Ai => tr("AI Hub").into(),
+        What::Vault => tr("Passwords").into(),
+        What::Accounts => tr("Accounts").into(),
         What::Shot => tr("Screenshot").into(),
         What::Uninstall => tr("Uninstall").into(),
         What::Update => tr("New version").into(),
@@ -84,7 +92,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
-        What::Welcome(_) => smooth_core::APP.into(),
+        What::Welcome(_) => lumo_core::APP.into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(_) => tr("Menu").into(),
@@ -94,7 +102,7 @@ pub fn title(st: &State, w: &What) -> String {
 }
 
 pub fn topics(w: &What) -> u32 {
-    use smooth_core::config::Island as I;
+    use lumo_core::config::Island as I;
     use topic::*;
     match w {
         What::Island(I::Pill) => PILL | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | WEATHER | POWER,
@@ -127,6 +135,10 @@ pub fn topics(w: &What) -> u32 {
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
+        What::Shelf => LISTS | ICONS | PILL | VIEW,
+        What::Ai => LIMITS | ICONS | EDIT | VIEW | CLOCK,
+        What::Vault => ICONS | EDIT | VIEW | CLOCK,
+        What::Accounts => LIMITS | MAIL | ICONS | EDIT | VIEW,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Uninstall => VIEW | APPS | ICONS,
         What::Update | What::Changelog => UPDATE | VIEW,
@@ -174,7 +186,7 @@ pub fn change(old: &Key, new: &Key) -> Change {
 }
 
 pub fn key(st: &State, w: &What) -> Key {
-    use smooth_core::config::Island as I;
+    use lumo_core::config::Island as I;
     let (shell, content) = match w {
         What::Island(I::Pill) => (
             match st.pill() {
@@ -229,11 +241,18 @@ pub fn key(st: &State, w: &What) -> Key {
             format!(
                 "{:?}:{}",
                 st.mail.folder,
-                (st.mail.folder == smooth_platform::mail::MailFolder::Inbox && st.mail.unread_only) as u8
+                (st.mail.folder == lumo_platform::mail::MailFolder::Inbox && st.mail.unread_only) as u8
             ),
         ),
         What::Background => ("background".into(), String::new()),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
+        What::Shelf => ("shelf".into(), format!("{}:{}", st.shelf.len(), st.drag_over_shelf as u8)),
+        What::Ai => ("ai".into(), format!("{}:{}", st.ai_connect.is_some() as u8, st.ai_device_flow.is_some() as u8)),
+        What::Vault => (
+            format!("vault:{}", st.vault.unlocked as u8),
+            format!("{}:{:?}", st.vault.active_account.as_deref().unwrap_or(""), st.vault.adding),
+        ),
+        What::Accounts => ("accounts".into(), format!("{:?}", st.accounts_tab)),
         What::Quick(Quick::Main) => (
             "quick-main".into(),
             if st.mixer { "mixer".into() } else { format!("tiles:{}", st.quick_page) },
@@ -289,6 +308,10 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
+        What::Shelf => shelf::size(st, ctx),
+        What::Ai => ai::size(st, ctx),
+        What::Vault => vault::size(st, ctx),
+        What::Accounts => accounts::size(st, ctx),
         What::Shot => clips::shot_size(st),
         What::Uninstall => uninstall::size(st, ctx),
         What::Update => update::size(st, sh, ctx),
@@ -309,8 +332,8 @@ pub fn flows(a: &What, b: &What) -> bool {
     matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
 }
 /// A tip that names a colour shows it too.
-fn swatch(t: &str) -> Option<smooth_core::color::Color> {
-    t.starts_with('#').then(|| smooth_core::color::Color::parse(t)).flatten()
+fn swatch(t: &str) -> Option<lumo_core::color::Color> {
+    t.starts_with('#').then(|| lumo_core::color::Color::parse(t)).flatten()
 }
 
 /// Corner radius of the glass, driven by the active app-wide Design Pack.
@@ -356,6 +379,10 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Start => start::draw(ui),
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
+        What::Shelf => shelf::draw(ui),
+        What::Ai => ai::draw(ui),
+        What::Vault => vault::draw(ui),
+        What::Accounts => accounts::draw(ui),
         What::Shot => clips::shot(ui),
         What::Uninstall => uninstall::draw(ui),
         What::Update => update::draw(ui),
@@ -393,6 +420,10 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Background => background::body(ui),
         What::Start => start::body(ui),
         What::Clips => clips::body(ui),
+        What::Shelf => shelf::body(ui),
+        What::Ai => ai::body(ui),
+        What::Vault => vault::body(ui),
+        What::Accounts => accounts::body(ui),
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Uninstall => uninstall::body(ui),
@@ -408,7 +439,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_list_changes_under_the_same_chrome() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let home = key(&st, &What::Home);
         st.tab = Tab::Todo;
@@ -418,14 +449,14 @@ mod tests {
         assert_eq!(change(&todo, &key(&st, &What::Home)), Change::InPlace);
         assert_eq!(change(&key(&st, &What::Settings(Page::General)), &key(&st, &What::Settings(Page::Look))), Change::Content);
         let clips = key(&st, &What::Clips);
-        st.sort = smooth_core::stash::Sort::Pictures;
+        st.sort = lumo_core::stash::Sort::Pictures;
         assert_eq!(change(&clips, &key(&st, &What::Clips)), Change::Content);
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
         let q0 = key(&st, &What::Quick(Quick::Main));
         st.quick_page = 1;
         assert_eq!(change(&q0, &key(&st, &What::Quick(Quick::Main))), Change::Content);
         let m0 = key(&st, &What::Mail);
-        st.mail.folder = smooth_platform::mail::MailFolder::Starred;
+        st.mail.folder = lumo_platform::mail::MailFolder::Starred;
         assert_eq!(change(&m0, &key(&st, &What::Mail)), Change::Content);
         let s0 = key(&st, &What::Start);
         st.start_page = 1;

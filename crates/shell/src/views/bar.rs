@@ -2,15 +2,15 @@
 //! plus the unified standalone/in-pill notification & screenshot toast card.
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::painter::Shared;
-use smooth_compose::{Align, TextStyle};
-use smooth_core::agents::Phase;
-use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Indicator, Island, PillIdle};
-use smooth_core::date::{countdown, minutes, Date};
-use smooth_core::feeds::Sky;
-use smooth_core::i18n::{capital, long_date, plural, span, tr, weekday_short};
-use smooth_core::{rect, Rect};
+use lumo_compose::painter::Shared;
+use lumo_compose::{Align, TextStyle};
+use lumo_core::agents::Phase;
+use lumo_core::color::{rgb, Color, Palette};
+use lumo_core::config::{Ai, Count, Detail, DiskShows, Indicator, Island, PillIdle};
+use lumo_core::date::{countdown, minutes, Date};
+use lumo_core::feeds::Sky;
+use lumo_core::i18n::{capital, long_date, plural, span, tr, weekday_short};
+use lumo_core::{rect, Rect};
 
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
@@ -117,8 +117,8 @@ pub fn draw(ui: &mut Ui, i: Island) {
         let s = ui.spot(a, &whole.0, rad, whole.1);
         s.alt = Act::Open(What::Menu(Menu::Bar));
         s.detail = detail(st, i);
-        // Expanded Toast & Code cards carry their own action buttons; suppress outer capsule hover overlay.
-        if i == Island::Pill && matches!(st.pill(), Pill::Toast | Pill::Code) {
+        // Expanded Toast, Code & Undo pills carry their own action buttons; suppress outer capsule hover overlay.
+        if i == Island::Pill && matches!(st.pill(), Pill::Toast | Pill::Code | Pill::Undo) {
             s.glow = None;
         }
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
@@ -192,6 +192,8 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
             },
+            Pill::Undo => (tr("Undo").into(), Act::UndoDelete),
+            Pill::Shelf => (tr("File Shelf").into(), Act::OpenShelf),
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Update => {
@@ -210,7 +212,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Cpu => w("Processor"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
-        Island::Ai => w("AI limits"),
+        Island::Ai => Some((tr("AI Hub").into(), Act::OpenAi)),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -220,13 +222,13 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
 }
 
 /// The AI accounts on the bar, each with the limit that stands for it.
-fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
-    let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
-    st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+fn on_bar(st: &State) -> impl Iterator<Item = (&lumo_core::usage::Plan, lumo_core::usage::Window)> {
+    let seats = lumo_core::usage::seats(&st.cfg.ai, &st.accounts);
+    st.accounts.iter().zip(seats).filter(|x| x.1 == lumo_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
 }
 
 pub fn percent(v: f32) -> String {
-    smooth_core::i18n::percent((v.clamp(0.0, 1.0) * 100.0).round() as u32)
+    lumo_core::i18n::percent((v.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
 pub fn load_color(c: &Palette, v: f32) -> Color {
     if v > 0.92 {
@@ -278,7 +280,7 @@ pub fn sky_glyph(s: Sky, day: bool) -> char {
     }
 }
 pub fn degrees(st: &State, t: f32) -> String {
-    let t = if st.cfg.weather.units == smooth_core::config::Units::Fahrenheit { t * 1.8 + 32.0 } else { t };
+    let t = if st.cfg.weather.units == lumo_core::config::Units::Fahrenheit { t * 1.8 + 32.0 } else { t };
     format!("{}°", t.round() as i32)
 }
 pub fn net_glyph(st: &State) -> char {
@@ -301,7 +303,7 @@ pub fn volume_glyph(st: &State) -> char {
         _ => g::VOLUME[3],
     }
 }
-pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
+pub fn battery_glyph(b: &lumo_platform::power::Battery) -> char {
     let i = (b.percent as usize + 5) / 10;
     if b.plugged {
         g::CHARGING[i.min(10)]
@@ -389,8 +391,8 @@ fn activity_island(f: &mut Flow, st: &State) {
                     ui.p.image_fit(&b, ir, 1.0);
                 } else {
                     let glyph = match call.info.kind {
-                        smooth_core::live::CallKind::Party => g::GAME,
-                        smooth_core::live::CallKind::VideoCall => g::CAMERA,
+                        lumo_core::live::CallKind::Party => g::GAME,
+                        lumo_core::live::CallKind::VideoCall => g::CAMERA,
                         _ => g::PHONE,
                     };
                     ui.p.circle(ir.cx(), ir.cy(), icon_s / 2.0, call.info.color);
@@ -692,63 +694,69 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
         }
         Island::Ai => {
-            let mut any = false;
-            let cfg = &st.cfg.ai;
-            let working = st.ai_status.any_working;
-            if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
-                f.x = (f.h - 24.0) / 2.0;
-                f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
-                        let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
-                    }
-                    if working {
-                        let dot = rect(r.right() - 7.0, r.y + 4.0, 8.0, 8.0);
-                        ui.out.sprites.push(Sprite {
-                            key: "bar:ai:work".into(),
-                            r: dot,
-                            draw: Drawn::PulseDot { col: c.accent },
-                            magnify: false,
-                            delay_ms: 0,
-                        });
-                    }
+            let items = super::ai::bar_accounts(st);
+            let working_n = items.iter().filter(|(_, w, _)| *w).count();
+            let any_working = st.ai_any_working || working_n > 0;
+            let icon_s = (f.h - 18.0).clamp(16.0, 20.0);
+            let orbit_s = (icon_s + 10.0).min(f.h - 6.0);
+
+            if items.is_empty() {
+                f.add(icon_s + 2.0, |ui, r| {
+                    draw_brand(ui.p, r.center(icon_s, icon_s), Brand::Antigravity);
                 });
-                f.x += (f.h - 24.0) / 2.0;
-                return;
-            }
-            if working {
-                f.add(9.0, |ui, r| {
-                    let dot = r.center(9.0, 9.0);
-                    ui.out.sprites.push(Sprite {
-                        key: "bar:ai:work".into(),
-                        r: dot,
-                        draw: Drawn::PulseDot { col: c.accent },
-                        magnify: false,
-                        delay_ms: 0,
+                f.gap(7.0);
+                f.text(tr("AI"), 13.0, 700, c.text);
+            } else {
+                for (idx, &(brand, is_work, _)) in items.iter().enumerate() {
+                    if idx > 0 {
+                        f.gap(5.0);
+                    }
+                    let b_col = brand_color(brand);
+                    let slot_w = if is_work { orbit_s } else { icon_s + 2.0 };
+                    f.add(slot_w, |ui, r| {
+                        if is_work {
+                            let ring_r = r.center(orbit_s, orbit_s);
+                            ui.ai_orbit_ring(format!("bar:ai:orb:{idx}"), ring_r, b_col, true);
+                            if brand == Brand::Copilot {
+                                draw_brand(ui.p, ring_r.center(icon_s - 2.0, icon_s - 2.0), brand);
+                            } else {
+                                draw_app_brand(ui.p, st, ring_r.center(icon_s - 2.0, icon_s - 2.0), brand);
+                            }
+                        } else if brand == Brand::Copilot {
+                            draw_brand(ui.p, r.center(icon_s, icon_s), brand);
+                        } else {
+                            draw_app_brand(ui.p, st, r.center(icon_s, icon_s), brand);
+                        }
                     });
-                });
-                f.gap(7.0);
-            }
-            for (p, w) in on_bar(st) {
-                let v = w.used / 100.0;
-                let shown = cfg.shown(v);
-                f.gap(if any { 12.0 } else { 0.0 });
-                any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
-                f.gap(7.0);
-                if cfg.detail == Detail::Names {
-                    f.text(&p.name, 12.5, 400, c.dim);
-                    f.gap(5.0);
                 }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
-            }
-            if !any {
-                f.icon(g::SPARKLE, 15.0, if working { c.accent } else { c.dim });
-                f.gap(7.0);
-                if let Some(active) = st.ai_status.agents.iter().find(|a| a.working) {
-                    f.text(&active.name, 12.5, 700, c.text);
-                } else {
-                    f.text(tr("AI limits"), 12.5, 500, c.dim);
+                if any_working {
+                    f.gap(7.0);
+                    let accent = items
+                        .iter()
+                        .find(|(_, w, _)| *w)
+                        .map(|(b, _, _)| brand_color(*b))
+                        .unwrap_or(c.accent);
+                    f.add(20.0, |ui, r| {
+                        ui.ai_thinking_dots("bar:ai:dots", r.center(20.0, 10.0), accent, true);
+                    });
+                    if working_n > 1 {
+                        f.gap(5.0);
+                        f.text(&working_n.to_string(), 12.5, 700, accent);
+                    }
+                } else if let Some(pct) = items
+                    .iter()
+                    .filter_map(|(_, _, p)| *p)
+                    .min_by(|a, b| a.total_cmp(b))
+                {
+                    let pct_s = percent(pct);
+                    let bh = (f.h - 20.0).clamp(18.0, 22.0);
+                    let bw = (f.sh.measure(&pct_s, 11.2, 700, None).0.ceil() + 14.0).max(38.0);
+                    f.gap(7.0);
+                    f.add(bw, |ui, r| {
+                        let pill = r.center(bw, bh);
+                        ui.p.fill(pill, bh * 0.5, c.track);
+                        ui.center(&pct_s, pill, 11.2, 700, c.text);
+                    });
                 }
             }
         }
@@ -793,7 +801,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
 
 /// Seconds since 1970 in UTC; the state keeps local time.
 pub fn utc(_: &State) -> i64 {
-    smooth_platform::util::now()
+    lumo_platform::util::now()
 }
 pub fn level_color(c: &Palette, level: u8) -> Color {
     match level {
@@ -862,7 +870,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
             let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
-            let dom_col = (c.color_theme != smooth_core::color::ColorTheme::Monochrome)
+            let dom_col = (c.color_theme != lumo_core::color::ColorTheme::Monochrome)
                 .then(|| st.icon_color_for_app(&t.id))
                 .flatten();
             if on {
@@ -932,7 +940,7 @@ pub fn doing(p: Phase) -> &'static str {
 }
 pub fn greeting(st: &State) -> String {
     let hour = (minutes(st.now) / 60).rem_euclid(24);
-    let hello = tr(smooth_core::date::greeting_key(hour));
+    let hello = tr(lumo_core::date::greeting_key(hour));
     let name = if st.cfg.general.name.is_empty() { st.user.split(' ').next().unwrap_or("") } else { &st.cfg.general.name };
     if name.is_empty() {
         hello.into()
@@ -1112,6 +1120,66 @@ fn pill(f: &mut Flow, st: &State) {
             let (w, _) = toast_size(st);
             f.add(w, |ui, a| draw_toast_card(ui, a, &toast));
         }
+        Pill::Undo => {
+            let Some(u) = st.active_undo() else { return };
+            let btn_lbl = tr("Undo");
+            let btn_h = (f.h - 14.0).clamp(24.0, 28.0);
+            let close_s = (f.h - 16.0).clamp(22.0, 26.0);
+            let btn_tw = f.sh.measure(btn_lbl, 12.0, 700, None).0.ceil();
+            let btn_w = (14.0 + 5.0 + btn_tw + 22.0).max(74.0);
+            let lbl_w = f.sh.measure(&u.label, 12.8, 700, None).0.ceil().min(190.0) + 2.0;
+
+            f.gap(13.0);
+            f.icon(g::DELETE, 15.5, c.dim);
+            f.gap(8.0);
+            f.add(lbl_w, |ui, r| {
+                ui.text(&u.label, r, 12.8, 700, c.text);
+            });
+            f.gap(11.0);
+            f.add(btn_w, |ui, r| {
+                let b = r.center(btn_w, btn_h);
+                ui.p.fill(b, btn_h * 0.5, c.accent);
+                let content_w = (14.0 + 5.0 + btn_tw).min(b.w - 12.0);
+                let mut inner = b.center(content_w, 16.0);
+                ui.p.icon(g::UNDO, inner.cut_left(14.0), 13.5, c.on_accent);
+                inner.cut_left(5.0);
+                ui.text(btn_lbl, inner, 12.0, 700, c.on_accent);
+                ui.spot(b, btn_lbl, btn_h * 0.5, Act::UndoDelete).tip = Some(format!("{btn_lbl} (Ctrl+Z)"));
+            });
+            f.gap(6.0);
+            f.add(close_s, |ui, r| {
+                let b = r.center(close_s, close_s);
+                ui.p.circle(b.cx(), b.cy(), close_s * 0.5, c.track);
+                ui.p.icon(g::CLOSE, b, 12.0, c.dim);
+                ui.spot(b, tr("Dismiss"), close_s * 0.5, Act::UndoDismiss).tip = Some(tr("Dismiss").into());
+            });
+            f.gap(8.0);
+        }
+        Pill::Shelf => {
+            if st.drag_over_shelf {
+                let lbl = tr("Drop on Shelf");
+                let lw = f.sh.measure(lbl, 13.0, 700, None).0.ceil();
+                let total = 14.0 + 18.0 + 8.0 + lw + 16.0;
+                f.add(total, |ui, r| {
+                    let pill_r = r.inset(1.0, 1.0);
+                    let rad = pill_r.h * 0.5;
+                    ui.p.fill(pill_r, rad, c.accent.alpha(if c.dark { 0.24 } else { 0.16 }));
+                    ui.p.stroke(pill_r, rad, 1.6, c.accent);
+                    let mut inner = pill_r.inset(13.0, 0.0);
+                    ui.p.icon(g::SHELF, inner.cut_left(18.0), 17.0, c.accent);
+                    inner.cut_left(8.0);
+                    ui.text(lbl, inner, 13.0, 700, c.accent);
+                });
+            } else {
+                let count = st.shelf.len();
+                let lbl = lumo_core::i18n::plural(count as u64, "file", "files");
+                f.gap(13.0);
+                f.icon(g::SHELF, 17.0, c.accent);
+                f.gap(8.0);
+                f.text(&lbl, 13.0, 700, c.text);
+                f.gap(14.0);
+            }
+        }
         Pill::Shot => {
             let Some((shot, item, place)) = st.shot.and_then(|s| Some((s, st.stash.get(s.id)?, shot_place(st)?))) else { return };
             let btn = (f.h - 10.0).clamp(26.0, 34.0);
@@ -1176,7 +1244,7 @@ fn pill(f: &mut Flow, st: &State) {
             let Some(osd) = st.active_app_vol_osd() else { return };
             let v = if osd.muted { 0.0 } else { (osd.level as f32 / 100.0).clamp(0.0, 1.0) };
             let fill_col = match c.pack {
-                smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Poster | smooth_core::color::Pack::Glow => c.accent,
+                lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Poster | lumo_core::color::Pack::Glow => c.accent,
                 _ => c.text,
             };
             let icon_s = (f.h - 14.0).clamp(20.0, 26.0);
@@ -1244,14 +1312,14 @@ fn pill(f: &mut Flow, st: &State) {
                 st.sound.volume
             };
             let fill_col = match c.pack {
-                smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Poster | smooth_core::color::Pack::Glow => c.accent,
+                lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Poster | lumo_core::color::Pack::Glow => c.accent,
                 _ => c.text,
             };
             f.gap(15.0);
             f.icon(if is_bright { g::SUN } else { volume_glyph(st) }, 17.5, fill_col);
             f.gap(11.0);
             f.add(136.0, |ui, r| match c.pack {
-                smooth_core::color::Pack::Graphite => {
+                lumo_core::color::Pack::Graphite => {
                     let segs = 16usize;
                     let lit = (v * segs as f32).round() as usize;
                     let gap = 2.5;
@@ -1260,7 +1328,7 @@ fn pill(f: &mut Flow, st: &State) {
                         ui.p.fill(rect(r.x + i as f32 * (sw + gap), r.cy() - 5.5, sw, 11.0), 1.5, if i < lit { fill_col } else { c.track });
                     }
                 }
-                smooth_core::color::Pack::Ink => {
+                lumo_core::color::Pack::Ink => {
                     let b = rect(r.x, r.cy() - 1.5, r.w, 3.0);
                     ui.p.fill(b, 1.5, c.track);
                     ui.p.fill(rect(b.x, b.y, b.w * v, 3.0), 1.5, c.text);
@@ -1334,8 +1402,8 @@ fn draw_toast_card(ui: &mut Ui, a: Rect, toast: &Toast) {
     let (st, c) = (ui.st, ui.c);
     let n = &toast.note;
     let actions = toast_has_actions(toast);
-    let live_badge = smooth_core::live::classify_notification(&n.app, &n.aumid, &n.title, &n.body);
-    let messaging = smooth_core::toast::is_messaging_app(&n.aumid, &n.app);
+    let live_badge = lumo_core::live::classify_notification(&n.app, &n.aumid, &n.title, &n.body);
+    let messaging = lumo_core::toast::is_messaging_app(&n.aumid, &n.app);
     let more = st.toast_more();
 
     let mut r = a.inset(16.0, if actions { 12.0 } else { 11.0 });
@@ -1402,7 +1470,7 @@ fn draw_toast_card(ui: &mut Ui, a: Rect, toast: &Toast) {
             magnify: false,
             delay_ms: 20,
         });
-    } else if let Some(picked) = smooth_core::color::Color::parse(&n.body) {
+    } else if let Some(picked) = lumo_core::color::Color::parse(&n.body) {
         ui.out.sprites.push(Sprite {
             key: badge_key,
             r: icon_slot.center(40.0, 40.0),
@@ -1437,7 +1505,7 @@ fn draw_toast_card(ui: &mut Ui, a: Rect, toast: &Toast) {
             magnify: false,
             delay_ms: 20,
         });
-    } else if n.app == smooth_core::APP {
+    } else if n.app == lumo_core::APP {
         super::welcome::mark(ui, icon_slot.center(32.0, 32.0));
     } else {
         ui.out.sprites.push(Sprite {
@@ -1487,7 +1555,7 @@ fn draw_toast_card(ui: &mut Ui, a: Rect, toast: &Toast) {
     }
 
     let body_line = n.body.replace('\n', " ");
-    let app = if n.app.is_empty() { smooth_core::APP } else { &n.app };
+    let app = if n.app.is_empty() { lumo_core::APP } else { &n.app };
     let meta = if more > 0 { format!("{app} · {}", tr("{} more").replace("{}", &more.to_string())) } else { app.to_string() };
 
     let mut meta_r = rect(top.x, top.y, top.w, 16.0);
@@ -1613,7 +1681,7 @@ mod tests {
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let st = State::new(Default::default(), look);
         assert!(matches!(whole(&st, Island::ShowDesktop), Some((_, Act::ShowDesktop))));
     }
@@ -1628,9 +1696,9 @@ mod tests {
     #[test]
     fn pill_height_expands_for_notifications_and_codes_then_collapses() {
         use super::*;
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        st.cfg.alerts.anchor = smooth_core::config::NotifyAnchor::InPill;
+        st.cfg.alerts.anchor = lumo_core::config::NotifyAnchor::InPill;
         let rest_h = height(&st);
         assert_eq!(pill_height(&st), rest_h);
         let soon = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1639,7 +1707,7 @@ mod tests {
         st.code.as_mut().unwrap().compact = true;
         assert_eq!(pill_height(&st), rest_h);
         st.code = None;
-        let note = smooth_platform::notify::Note { id: 1, app: "WhatsApp".into(), aumid: "WA".into(), title: "Maya".into(), body: "Lunch?".into(), at: 1, face: None, link: None };
+        let note = lumo_platform::notify::Note { id: 1, app: "WhatsApp".into(), aumid: "WA".into(), title: "Maya".into(), body: "Lunch?".into(), at: 1, face: None, link: None };
         st.toast = Some(Toast::new(note.clone(), std::time::Duration::from_secs(6), To::Sender));
         // Notifications and screenshot toasts share the clean buttonless 88 DIP card.
         assert_eq!(pill_height(&st), 88.0);
@@ -1656,11 +1724,11 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        st.battery = Some(smooth_platform::power::Battery { percent: 60, plugged: false, charging: false, saver: false, minutes: Some(180) });
+        st.battery = Some(lumo_platform::power::Battery { percent: 60, plugged: false, charging: false, saver: false, minutes: Some(180) });
         let ctx = Ctx { apps: 6, monitor: 0, w: 1920.0, h: 1080.0 };
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let gfx = lumo_compose::Gfx::new().unwrap();
         let (w, h) = size(&st, &gfx.shared, ctx, Island::Status);
         gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
             p.inner(rect(0.0, 0.0, w, h), |p| {
@@ -1681,15 +1749,15 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let gfx = lumo_compose::Gfx::new().unwrap();
         let mut st = State::new(Default::default(), look);
         let ctx = Ctx { apps: 6, monitor: 0, w: 1920.0, h: 1080.0 };
 
         // 1. Standard non-messaging app: BIG true app icon, no Open/Dismiss buttons.
-        let app_bmp = smooth_compose::Bitmap::new(4, 4, vec![255; 64]);
+        let app_bmp = lumo_compose::Bitmap::new(4, 4, vec![255; 64]);
         st.icons.borrow_mut().insert("MSEdge".into(), Some(app_bmp.clone()));
-        let n1 = smooth_platform::notify::Note { id: 10, app: "Edge".into(), aumid: "MSEdge".into(), title: "Download".into(), body: "Ready".into(), at: 100, face: None, link: None };
+        let n1 = lumo_platform::notify::Note { id: 10, app: "Edge".into(), aumid: "MSEdge".into(), title: "Download".into(), body: "Ready".into(), at: 100, face: None, link: None };
         let t1 = Toast::new(n1.clone(), std::time::Duration::from_secs(6), To::Sender);
         let t1_key = crate::views::key(&st, &What::Toast);
         st.toast = Some(t1);
@@ -1714,18 +1782,18 @@ mod tests {
         .unwrap();
 
         // 2. Messaging app with contact avatar: BIG circular avatar + small circular true app icon badge!
-        let face_bmp = smooth_compose::Bitmap::new(4, 4, vec![200; 64]);
-        let wa_bmp = smooth_compose::Bitmap::new(4, 4, vec![120; 64]);
+        let face_bmp = lumo_compose::Bitmap::new(4, 4, vec![200; 64]);
+        let wa_bmp = lumo_compose::Bitmap::new(4, 4, vec![120; 64]);
         st.icons.borrow_mut().insert(format!("{}maya.png", crate::icons::FACE), Some(face_bmp));
         st.icons.borrow_mut().insert("WhatsApp".into(), Some(wa_bmp));
-        let n2 = smooth_platform::notify::Note {
+        let n2 = lumo_platform::notify::Note {
             id: 10,
             app: "WhatsApp".into(),
             aumid: "WhatsApp".into(),
             title: "Maya".into(),
             body: "Second message same second!".into(),
             at: 100,
-            face: Some(smooth_core::toast::Face { path: "maya.png".into(), round: true }),
+            face: Some(lumo_core::toast::Face { path: "maya.png".into(), round: true }),
             link: None,
         };
         st.toast = Some(Toast::new(n2, std::time::Duration::from_secs(6), To::Sender));
@@ -1752,10 +1820,10 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let gfx = lumo_compose::Gfx::new().unwrap();
         for (bh, icon_sz, gap, show_all) in [(34.0, 30.0, 2.0, false), (44.0, 26.0, 8.0, true), (54.0, 32.0, 16.0, true)] {
-            let mut cfg = smooth_core::config::Config::default();
+            let mut cfg = lumo_core::config::Config::default();
             cfg.bar.height = bh;
             cfg.bar.icon_size = icon_sz;
             cfg.bar.gap = gap;
@@ -1764,31 +1832,31 @@ mod tests {
             cfg.bar.show_clips = show_all;
             cfg.bar.toggle_tray_pin("tray:test");
             let mut st = State::new(cfg, look);
-            st.tasks.push(smooth_core::tasks::Task { id: "app:a".into(), windows: vec![1], pinned: true });
+            st.tasks.push(lumo_core::tasks::Task { id: "app:a".into(), windows: vec![1], pinned: true });
             st.active = 1;
-            let mut ti = smooth_platform::tray::Icon::default();
+            let mut ti = lumo_platform::tray::Icon::default();
             ti.pin_key = "tray:test".into();
-            ti.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+            ti.image = Some(lumo_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
             st.tray.push(ti);
-            st.agents = Some(vec![smooth_core::agents::Agent { id: "a".into(), title: "Fix".into(), project: "Smooth".into(), run: String::new(), phase: Phase::Working }]);
-            st.cfg.alerts.agents = smooth_core::config::Agents::All;
+            st.agents = Some(vec![lumo_core::agents::Agent { id: "a".into(), title: "Fix".into(), project: "Smooth".into(), run: String::new(), phase: Phase::Working }]);
+            st.cfg.alerts.agents = lumo_core::config::Agents::All;
             st.live_call = Some(LiveCall {
-                info: smooth_core::live::CallInfo {
+                info: lumo_core::live::CallInfo {
                     key: "demo:xbox".into(),
                     app: "Xbox Party Chat Host".into(),
                     detail: "In party".into(),
-                    kind: smooth_core::live::CallKind::Party,
+                    kind: lumo_core::live::CallKind::Party,
                     color: rgb(0x22c55e),
                     camera: false,
                 },
-                activity: smooth_platform::privacy::Activity {
+                activity: lumo_platform::privacy::Activity {
                     key: "demo:xbox".into(),
                     icon_key: "demo:xbox".into(),
                     pid: 0,
                     exe: String::new(),
                     aumid: String::new(),
                     name: "Xbox Party Chat Host".into(),
-                    kind: smooth_platform::privacy::ActivityKind::Party,
+                    kind: lumo_platform::privacy::ActivityKind::Party,
                     camera: false,
                     screen: false,
                 },

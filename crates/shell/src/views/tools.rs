@@ -2,10 +2,10 @@
 //! and safe Disk Space Cleanup (`What::Disk`) panels.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::convert::{format_num, Category};
-use smooth_core::i18n::tr;
-use smooth_core::rect;
-use smooth_platform::disk::CleanupKind;
+use lumo_core::convert::{format_num, Category};
+use lumo_core::i18n::tr;
+use lumo_core::rect;
+use lumo_platform::disk::CleanupKind;
 
 const PAD: f32 = 16.0;
 
@@ -35,7 +35,7 @@ pub fn draw_calc(ui: &mut Ui) {
     ui.p.icon(g::COPY, copy_r, 16.0, c.text);
     ui.spot(copy_r, tr("Copy"), 17.0, Act::CalcCopy).tip = Some(tr("Copy").into());
     head.cut_right(8.0);
-    ui.enter_heading("calc:hdr:title", tr("Calculator"), head, 18.5, 700, c.text, smooth_compose::Align::Left);
+    ui.enter_heading("calc:hdr:title", tr("Calculator"), head, 18.5, 700, c.text, lumo_compose::Align::Left);
 
     // Display card (click to copy).
     let disp = a.cut_top(84.0);
@@ -120,7 +120,7 @@ pub fn draw_convert(ui: &mut Ui) {
     ui.p.icon(g::CONVERT, swap_r, 17.0, c.text);
     ui.spot(swap_r, tr("Swap units"), 17.0, Act::ConvertSwap).tip = Some(tr("Swap units").into());
     head.cut_right(8.0);
-    ui.enter_heading("conv:hdr:title", tr("Convert"), head, 18.5, 700, c.text, smooth_compose::Align::Left);
+    ui.enter_heading("conv:hdr:title", tr("Convert"), head, 18.5, 700, c.text, lumo_compose::Align::Left);
 
     // 4×2 category pills (all 8 categories visible cleanly without truncation).
     for (ri, chunk) in Category::ALL.chunks(4).enumerate() {
@@ -237,7 +237,7 @@ pub fn draw_disk(ui: &mut Ui) {
     ui.p.icon(g::REFRESH, ref_r, 16.5, if st.disk_loading { c.accent } else { c.text });
     ui.spot(ref_r, tr("Refresh"), 17.0, Act::DiskRefresh).tip = Some(tr("Refresh").into());
     head.cut_right(8.0);
-    ui.enter_heading("disk:hdr:title", tr("Disk cleanup"), head, 18.5, 700, c.text, smooth_compose::Align::Left);
+    ui.enter_heading("disk:hdr:title", tr("Disk cleanup"), head, 18.5, 700, c.text, lumo_compose::Align::Left);
 
     // Hero storage summary card.
     let hero = a.cut_top(96.0);
@@ -364,7 +364,7 @@ pub fn disk_body(ui: &mut Ui) {
         let sub = if count == 0 {
             tr("Empty").to_string()
         } else {
-            smooth_core::i18n::plural(count, "item", "items")
+            lumo_core::i18n::plural(count, "item", "items")
         };
         ui.text(&sub, rect(r.x, r.y + 26.0, r.w, 16.0), 11.5, 500, c.dim);
     }

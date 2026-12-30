@@ -1,9 +1,9 @@
 //! Alt+Tab: Smooth perspective coverflow carousel of live windows, filtered by typing.
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::Thumb;
-use smooth_core::i18n::tr;
-use smooth_core::{rect, Rect};
+use lumo_compose::Thumb;
+use lumo_core::i18n::tr;
+use lumo_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
 #[cfg(test)]
@@ -187,11 +187,11 @@ pub fn draw(ui: &mut Ui) {
         let pill_w = (tw + 46.0).clamp(110.0, label_area.w);
         let pill = rect(label_area.cx() - pill_w / 2.0, label_area.y + 8.0, pill_w, 32.0);
         let pill_r = match c.pack {
-            smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Ink => c.control_radius,
+            lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Ink => c.control_radius,
             _ => 16.0,
         };
         ui.p.fill(pill, pill_r, c.card);
-        if c.pack == smooth_core::color::Pack::Ink {
+        if c.pack == lumo_core::color::Pack::Ink {
             ui.p.stroke(pill, pill_r, 1.0, c.line);
         }
         let mut p = pill.inset(10.0, 0.0);
@@ -222,16 +222,16 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         for (hwnd, minimized) in [(1, false), (2, true)] {
-            st.wins.push(smooth_platform::wins::Win { hwnd, title: "Files".into(), aumid: String::new(), exe: String::new(), pid: 1, minimized, monitor: 0 });
+            st.wins.push(lumo_platform::wins::Win { hwnd, title: "Files".into(), aumid: String::new(), exe: String::new(), pid: 1, minimized, monitor: 0 });
             st.switch.push(hwnd);
         }
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         let (w, h) = size(&st, ctx);
         let mut shown = vec![];
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let gfx = lumo_compose::Gfx::new().unwrap();
         gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
             p.inner(rect(0.0, 0.0, w, h), |p| {
                 let mut ui = Ui::new(p, &st, ctx);
@@ -249,7 +249,7 @@ mod tests {
         for (mw, mh) in [(1920.0, 1080.0), (1366.0, 768.0), (540.0, 960.0)] {
             let mut st = State::new(Default::default(), look);
             for hwnd in 1..=8 {
-                st.wins.push(smooth_platform::wins::Win { hwnd, title: format!("Win {hwnd}"), aumid: String::new(), exe: String::new(), pid: 1, minimized: false, monitor: 0 });
+                st.wins.push(lumo_platform::wins::Win { hwnd, title: format!("Win {hwnd}"), aumid: String::new(), exe: String::new(), pid: 1, minimized: false, monitor: 0 });
                 st.switch.push(hwnd);
             }
             st.selected = 3;

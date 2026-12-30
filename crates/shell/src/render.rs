@@ -3,24 +3,24 @@
 use crate::state::*;
 use crate::ui::*;
 use crate::{layout, views};
-use smooth_compose::{Bitmap, Gfx, Painter};
-use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Agents, AppGroup, Config, Island};
-use smooth_core::date::Date;
-use smooth_core::edit::TextBox;
-use smooth_core::feeds::{Sky, Town, Weather};
-use smooth_core::i18n::tr;
-use smooth_core::ics::Event;
-use smooth_core::release::{Note, Release, Version};
-use smooth_core::removal::{Entry, Remove};
-use smooth_core::stash::{Picture, Sort, StashKind};
-use smooth_core::store::{Habit, OwnEvent, QuickNote, Todo};
-use smooth_core::tasks::Task;
-use smooth_core::usage::{Plan, Window};
-use smooth_core::{rect, Rect};
-use smooth_platform as os;
-use smooth_platform::image::Pixels;
+use lumo_compose::{Bitmap, Gfx, Painter};
+use lumo_core::agents::{Agent, Phase};
+use lumo_core::color::{rgb, Color, Palette};
+use lumo_core::config::{Agents, AppGroup, Config, Island};
+use lumo_core::date::Date;
+use lumo_core::edit::TextBox;
+use lumo_core::feeds::{Sky, Town, Weather};
+use lumo_core::i18n::tr;
+use lumo_core::ics::Event;
+use lumo_core::release::{Note, Release, Version};
+use lumo_core::removal::{Entry, Remove};
+use lumo_core::stash::{Picture, Sort, StashKind};
+use lumo_core::store::{Habit, OwnEvent, QuickNote, Todo};
+use lumo_core::tasks::Task;
+use lumo_core::usage::{Plan, Window};
+use lumo_core::{rect, Rect};
+use lumo_platform as os;
+use lumo_platform::image::Pixels;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,15 +35,15 @@ pub fn run(args: &[String]) -> Result<()> {
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        smooth_core::i18n::set_language(args.iter().find(|a| smooth_core::i18n::find(a).is_some()).map_or("en", |a| a.as_str()));
+        lumo_core::i18n::set_language(args.iter().find(|a| lumo_core::i18n::find(a).is_some()).map_or("en", |a| a.as_str()));
         let gfx = Gfx::new()?;
-        gfx.shared.set_locale(smooth_core::i18n::tag());
+        gfx.shared.set_locale(lumo_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
-            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && smooth_core::i18n::find(a).is_none() && !a.contains('=')).collect();
+            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && lumo_core::i18n::find(a).is_none() && !a.contains('=')).collect();
             // Sharp enough to be seen from up close.
             crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
             let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -51,9 +51,9 @@ pub fn run(args: &[String]) -> Result<()> {
             icons.insert(format!("{}{}", crate::icons::FACE, val("face").unwrap_or("")), picture("face"));
             let staged = || {
                 let mut st = demo(!has("light"), None, val("accent").and_then(Color::parse));
-                st.notes[0].face = val("face").map(|f| smooth_core::toast::Face { path: f.into(), round: true });
+                st.notes[0].face = val("face").map(|f| lumo_core::toast::Face { path: f.into(), round: true });
                 if let Some(p) = val("cover").and_then(|p| os::image::load(p, 640).ok()) {
-                    let tint = smooth_core::color::accent(&p.rgba());
+                    let tint = lumo_core::color::accent(&p.rgba());
                     st.cover = Some((Arc::new(p.clone()), Bitmap::new(p.w, p.h, p.bgra), tint));
                 }
                 st
@@ -113,6 +113,101 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "bar-music" => {
             st.code = None;
             return Some(vec![]);
+        }
+        "bar-shelf" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            let now = Instant::now();
+            st.shelf_add_paths(
+                vec![
+                    std::path::PathBuf::from(r"C:\Users\Ada\Documents\Q3-Roadmap.pdf"),
+                    std::path::PathBuf::from(r"C:\Users\Ada\Pictures\hero-banner.png"),
+                    std::path::PathBuf::from(r"C:\Users\Ada\Projects\lumo-assets"),
+                ],
+                now,
+            );
+            return Some(vec![]);
+        }
+        "bar-undo" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            st.undo = Some(UndoToast::new(UndoKind::Todos(vec![]), tr("Deleted"), Instant::now()));
+            return Some(vec![]);
+        }
+        "shelf" => {
+            let now = Instant::now();
+            st.shelf.clear();
+            st.shelf_next_id = 1;
+            st.shelf.push(ShelfItem {
+                id: 1,
+                path: Some(std::path::PathBuf::from(r"C:\Users\Ada\Documents\Q3-Roadmap.pdf")),
+                url: None,
+                name: "Q3-Roadmap.pdf".into(),
+                size: 2_480_128,
+                is_dir: false,
+                is_remote: false,
+                ext: "pdf".into(),
+                added_at: now,
+            });
+            st.shelf.push(ShelfItem {
+                id: 2,
+                path: Some(std::path::PathBuf::from(r"C:\Users\Ada\Pictures\hero-banner.png")),
+                url: None,
+                name: "hero-banner.png".into(),
+                size: 1_194_400,
+                is_dir: false,
+                is_remote: false,
+                ext: "png".into(),
+                added_at: now,
+            });
+            st.shelf.push(ShelfItem {
+                id: 3,
+                path: Some(std::path::PathBuf::from(r"C:\Users\Ada\Projects\Release-Assets")),
+                url: None,
+                name: "Release-Assets".into(),
+                size: 0,
+                is_dir: true,
+                is_remote: false,
+                ext: String::new(),
+                added_at: now,
+            });
+            st.shelf.push(ShelfItem::from_text(4, "https://github.com/MAGEXE1000/lumo".into(), now));
+            What::Shelf
+        }
+        "shelf-empty" => {
+            st.shelf.clear();
+            st.drag_over_shelf = false;
+            What::Shelf
+        }
+        "bar-ai" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            seed_demo_ai_accounts(st);
+            return Some(vec![]);
+        }
+        "ai" => {
+            seed_demo_ai_accounts(st);
+            What::Ai
+        }
+        "vault" => {
+            seed_demo_vault(st, true);
+            What::Vault
+        }
+        "vault-locked" => {
+            seed_demo_vault(st, false);
+            What::Vault
+        }
+        "accounts" => {
+            seed_demo_ai_accounts(st);
+            seed_demo_vault(st, true);
+            st.accounts_tab = AccountsTab::Ai;
+            What::Accounts
         }
         "bar-charging" => {
             st.code = None;
@@ -180,23 +275,23 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "home-mono" => {
-            st.cfg.look.set_theme(smooth_core::config::ThemePart::Everywhere, smooth_core::color::ColorTheme::Monochrome);
-            st.pal = Palette::for_theme(st.pal.dark, smooth_core::color::ColorTheme::Monochrome, st.cfg.look.tint, st.cfg.look.panel_look.pack(), st.cfg.look.outline);
+            st.cfg.look.set_theme(lumo_core::config::ThemePart::Everywhere, lumo_core::color::ColorTheme::Monochrome);
+            st.pal = Palette::for_theme(st.pal.dark, lumo_core::color::ColorTheme::Monochrome, st.cfg.look.tint, st.cfg.look.panel_look.pack(), st.cfg.look.outline);
             What::Home
         }
         "settings-mono" => {
-            st.cfg.look.set_theme(smooth_core::config::ThemePart::Everywhere, smooth_core::color::ColorTheme::Monochrome);
-            st.pal = Palette::for_theme(st.pal.dark, smooth_core::color::ColorTheme::Monochrome, st.cfg.look.tint, st.cfg.look.panel_look.pack(), st.cfg.look.outline);
+            st.cfg.look.set_theme(lumo_core::config::ThemePart::Everywhere, lumo_core::color::ColorTheme::Monochrome);
+            st.pal = Palette::for_theme(st.pal.dark, lumo_core::color::ColorTheme::Monochrome, st.cfg.look.tint, st.cfg.look.panel_look.pack(), st.cfg.look.outline);
             What::Settings(Page::Look)
         }
         "home-smooth" | "home-pebbles" | "home-graphite" | "home-ink" | "home-glow" | "home-poster" => {
             let look = match name {
-                "home-smooth" => smooth_core::config::PanelLook::Smooth,
-                "home-pebbles" => smooth_core::config::PanelLook::Pebbles,
-                "home-graphite" => smooth_core::config::PanelLook::Graphite,
-                "home-ink" => smooth_core::config::PanelLook::Ink,
-                "home-glow" => smooth_core::config::PanelLook::Glow,
-                _ => smooth_core::config::PanelLook::Poster,
+                "home-smooth" => lumo_core::config::PanelLook::Smooth,
+                "home-pebbles" => lumo_core::config::PanelLook::Pebbles,
+                "home-graphite" => lumo_core::config::PanelLook::Graphite,
+                "home-ink" => lumo_core::config::PanelLook::Ink,
+                "home-glow" => lumo_core::config::PanelLook::Glow,
+                _ => lumo_core::config::PanelLook::Poster,
             };
             st.cfg.look.panel_look = look;
             st.pal = Palette::for_pack(st.pal.dark, look.pack().default_accent(st.pal.dark), st.cfg.look.tint, look.pack(), st.cfg.look.outline);
@@ -222,9 +317,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "convert" => {
             st.drafts.insert(Field::Convert, TextBox::new("10"));
-            st.convert_cat = smooth_core::convert::Category::Length;
-            st.convert_from = smooth_core::convert::Unit::Km;
-            st.convert_to = smooth_core::convert::Unit::Mi;
+            st.convert_cat = lumo_core::convert::Category::Length;
+            st.convert_from = lumo_core::convert::Unit::Km;
+            st.convert_to = lumo_core::convert::Unit::Mi;
             What::Convert
         }
         "disk" => What::Disk,
@@ -494,7 +589,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     title: "Maya".into(),
                     body: "Are we still on for lunch at 12:30?".into(),
                     at: os::util::now(),
-                    face: Some(smooth_core::toast::Face { path: face_path, round: true }),
+                    face: Some(lumo_core::toast::Face { path: face_path, round: true }),
                     link: None,
                 };
                 st.toast = Some(Toast::new(n, Duration::from_secs(6), To::Sender));
@@ -561,27 +656,27 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Music
         }
         "music-pebbles" => {
-            st.cfg.look.music_style = smooth_core::config::MusicStyle::Pebbles;
+            st.cfg.look.music_style = lumo_core::config::MusicStyle::Pebbles;
             What::Music
         }
         "music-poster" => {
-            st.cfg.look.music_style = smooth_core::config::MusicStyle::Poster;
+            st.cfg.look.music_style = lumo_core::config::MusicStyle::Poster;
             What::Music
         }
         "music-ink" => {
-            st.cfg.look.music_style = smooth_core::config::MusicStyle::Ink;
+            st.cfg.look.music_style = lumo_core::config::MusicStyle::Ink;
             What::Music
         }
         "music-tinted" => {
-            st.cfg.look.music_style = smooth_core::config::MusicStyle::TintedCards;
+            st.cfg.look.music_style = lumo_core::config::MusicStyle::TintedCards;
             What::Music
         }
         "music-vinyl" => {
-            st.cfg.look.music_style = smooth_core::config::MusicStyle::Vinyl;
+            st.cfg.look.music_style = lumo_core::config::MusicStyle::Vinyl;
             What::Music
         }
         "music-mini" => {
-            st.cfg.look.music_style = smooth_core::config::MusicStyle::Mini;
+            st.cfg.look.music_style = lumo_core::config::MusicStyle::Mini;
             What::Music
         }
         "tools" => {
@@ -697,31 +792,31 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "quick-look" => What::Quick(Quick::Look),
         "quick-pebbles" => {
-            let l = smooth_core::config::PanelLook::Pebbles;
+            let l = lumo_core::config::PanelLook::Pebbles;
             st.cfg.look.panel_look = l;
             st.pal = Palette::for_pack(st.pal.dark, l.pack().default_accent(st.pal.dark), st.cfg.look.tint, l.pack(), st.cfg.look.outline);
             What::Quick(Quick::Main)
         }
         "quick-graphite" => {
-            let l = smooth_core::config::PanelLook::Graphite;
+            let l = lumo_core::config::PanelLook::Graphite;
             st.cfg.look.panel_look = l;
             st.pal = Palette::for_pack(st.pal.dark, l.pack().default_accent(st.pal.dark), st.cfg.look.tint, l.pack(), st.cfg.look.outline);
             What::Quick(Quick::Main)
         }
         "quick-ink" => {
-            let l = smooth_core::config::PanelLook::Ink;
+            let l = lumo_core::config::PanelLook::Ink;
             st.cfg.look.panel_look = l;
             st.pal = Palette::for_pack(st.pal.dark, l.pack().default_accent(st.pal.dark), st.cfg.look.tint, l.pack(), st.cfg.look.outline);
             What::Quick(Quick::Main)
         }
         "quick-glow" => {
-            let l = smooth_core::config::PanelLook::Glow;
+            let l = lumo_core::config::PanelLook::Glow;
             st.cfg.look.panel_look = l;
             st.pal = Palette::for_pack(st.pal.dark, l.pack().default_accent(st.pal.dark), st.cfg.look.tint, l.pack(), st.cfg.look.outline);
             What::Quick(Quick::Main)
         }
         "quick-poster" => {
-            let l = smooth_core::config::PanelLook::Poster;
+            let l = lumo_core::config::PanelLook::Poster;
             st.cfg.look.panel_look = l;
             st.pal = Palette::for_pack(st.pal.dark, l.pack().default_accent(st.pal.dark), st.cfg.look.tint, l.pack(), st.cfg.look.outline);
             What::Quick(Quick::Main)
@@ -801,11 +896,11 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 let soon = Instant::now() + Duration::from_secs(60);
                 match mode {
                     "toast" => {
-                        st.cfg.alerts.anchor = smooth_core::config::NotifyAnchor::InPill;
+                        st.cfg.alerts.anchor = lumo_core::config::NotifyAnchor::InPill;
                         st.toast = st.notes.first().map(|n| Toast::new(n.clone(), Duration::from_secs(6), To::Sender));
                     }
                     "party-toast" => {
-                        st.cfg.alerts.anchor = smooth_core::config::NotifyAnchor::InPill;
+                        st.cfg.alerts.anchor = lumo_core::config::NotifyAnchor::InPill;
                         let n = os::notify::Note {
                             id: 9002,
                             app: "Xbox Party".into(),
@@ -1013,7 +1108,7 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.022 } else { 0.008 }));
     }
-    if st.cfg.look.glass == smooth_core::config::Glass::Solid {
+    if st.cfg.look.glass == lumo_core::config::Glass::Solid {
         p.fill(r, radius, st.pal.solid);
     } else {
         p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
@@ -1146,8 +1241,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
                 st.cfg.bar.order.retain(|i| *i != Island::Wallpaper);
             }
             None => {
-                st.accent = smooth_core::color::accent(&p.rgba()).unwrap_or(st.accent);
-                p.blur(smooth_compose::glass::WALLPAPER_BLUR_RADIUS);
+                st.accent = lumo_core::color::accent(&p.rgba()).unwrap_or(st.accent);
+                p.blur(lumo_compose::glass::WALLPAPER_BLUR_RADIUS);
             }
         }
         st.wallpaper = Some(Bitmap::new(p.w, p.h, p.bgra));
@@ -1221,7 +1316,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
     }
     let cover = Arc::new(Pixels { w: 96, h: 96, bgra: cover });
-    let tint = smooth_core::color::accent(&cover.rgba());
+    let tint = lumo_core::color::accent(&cover.rgba());
     st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
         app: "MSEdge".into(),
@@ -1347,7 +1442,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     })
     .collect();
     st.startup_apps = [
-        ("hkcu:Smooth", "Smooth", "Smooth", r"C:\Users\Ada\AppData\Local\Smooth\smooth.exe", true),
+        ("hkcu:Lumo", "Lumo", "Lumo", r"C:\Users\Ada\AppData\Local\Lumo\lumo.exe", true),
         ("hkcu:Notes", "Notes", "Notes", r"C:\Program Files\Notes\notes.exe", true),
         ("hkcu:Terminal", "Terminal", "Windows Terminal", r"C:\Windows\System32\cmd.exe", false),
         ("hklm:Edge", "MSEdge", "Microsoft Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", true),
@@ -1415,7 +1510,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         Habit { id: 3, name: "Stretch 10 min".into(), days: vec![day.add(-4).key(), day.add(-3).key(), day.add(-2).key(), day.add(-1).key(), day.key()] },
     ];
     st.quick_notes = vec![
-        QuickNote { id: 1, title: "Ideas".into(), body: "Compact Smooth bar with calm glass.\nButter-smooth springs, zero lag.".into(), updated: utc - 120 },
+        QuickNote { id: 1, title: "Ideas".into(), body: "Compact Lumo bar with calm glass.\nButter-smooth springs, zero lag.".into(), updated: utc - 120 },
         QuickNote { id: 2, title: "Weekend up north".into(), body: "Leave before six, check the ferry schedule.".into(), updated: utc - 3600 },
         QuickNote { id: 3, title: "Books to find".into(), body: "The one about lighthouses.".into(), updated: utc - 86400 },
     ];
@@ -1516,11 +1611,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
 
 fn demo_call() -> LiveCall {
     LiveCall {
-        info: smooth_core::live::CallInfo {
+        info: lumo_core::live::CallInfo {
             key: "demo:xbox-party".into(),
             app: "Xbox Party Chat Host".into(),
             detail: "In party".into(),
-            kind: smooth_core::live::CallKind::Party,
+            kind: lumo_core::live::CallKind::Party,
             color: rgb(0x22c55e),
             camera: false,
         },
@@ -1543,11 +1638,11 @@ fn demo_call() -> LiveCall {
 
 fn demo_recording() -> LiveCall {
     LiveCall {
-        info: smooth_core::live::CallInfo {
+        info: lumo_core::live::CallInfo {
             key: "demo:recording".into(),
             app: "Snipping Tool".into(),
             detail: "Recording screen".into(),
-            kind: smooth_core::live::CallKind::Recording,
+            kind: lumo_core::live::CallKind::Recording,
             color: rgb(0xef4444),
             camera: false,
         },
@@ -1601,7 +1696,7 @@ fn populate_demo_mail(st: &mut State, setup: bool) {
     st.cfg.feeds.mail = if setup {
         vec![]
     } else {
-        vec![smooth_core::config::MailAccountCfg {
+        vec![lumo_core::config::MailAccountCfg {
             email: "ada@gmail.com".into(),
             host: "imap.gmail.com".into(),
             port: 993,
@@ -1659,7 +1754,7 @@ fn populate_demo_mail(st: &mut State, setup: bool) {
             from_name: "Ada Nowak".into(),
             from_email: "ada@gmail.com".into(),
             subject: "Re: Design review notes".into(),
-            snippet: "Attached the latest Smooth dark and light renders.".into(),
+            snippet: "Attached the latest Lumo dark and light renders.".into(),
             at: utc - 3200,
             unread: false,
             starred: false,
@@ -1685,4 +1780,175 @@ fn populate_demo_mail(st: &mut State, setup: bool) {
         st.mail.set_folder_messages(os::mail::MailFolder::Trash, vec![]);
         st.mail.total_inbox = 18;
     }
+}
+
+fn seed_demo_ai_accounts(st: &mut State) {
+    use lumo_core::config::{AiAccount, AiAuthKind, AiProvider};
+    let utc = os::util::now();
+    st.cfg.ai.show_island = true;
+    st.cfg.ai.connections = vec![
+        AiAccount {
+            id: "ai:antigravity:main".into(),
+            provider: AiProvider::Antigravity,
+            label: "Antigravity".into(),
+            handle: "ada@studio.dev".into(),
+            auth: AiAuthKind::LocalAuto,
+            endpoint: String::new(),
+            enabled: true,
+        },
+        AiAccount {
+            id: "ai:claude:work".into(),
+            provider: AiProvider::Claude,
+            label: "Claude Work".into(),
+            handle: "ada@work.io".into(),
+            auth: AiAuthKind::ApiKey,
+            endpoint: String::new(),
+            enabled: true,
+        },
+        AiAccount {
+            id: "ai:codex:dev".into(),
+            provider: AiProvider::Codex,
+            label: "Codex".into(),
+            handle: "ada@openai.com".into(),
+            auth: AiAuthKind::LocalAuto,
+            endpoint: String::new(),
+            enabled: true,
+        },
+        AiAccount {
+            id: "ai:copilot:personal".into(),
+            provider: AiProvider::Copilot,
+            label: "GitHub Copilot".into(),
+            handle: "@adanowak".into(),
+            auth: AiAuthKind::GitHubDevice,
+            endpoint: String::new(),
+            enabled: true,
+        },
+    ];
+    let mk_plan = |id: &str, name: &str, maker: &str, used: f32, hrs: i64| Plan {
+        id: id.into(),
+        name: name.into(),
+        maker: maker.into(),
+        windows: vec![Window { label: "5h".into(), used, resets_at: utc + hrs * 3600, length: 5 * 3600 }],
+        seen: utc,
+        spare: 0,
+    };
+    st.ai_accounts_status = vec![
+        os::ai_accounts::AccountStatus {
+            account_id: "ai:antigravity:main".into(),
+            provider: AiProvider::Antigravity,
+            label: "Antigravity".into(),
+            handle: "ada@studio.dev".into(),
+            installed: true,
+            running: true,
+            working: true,
+            active_count: 2,
+            plan: Some(mk_plan("ai:antigravity:main", "Antigravity", "Antigravity", 34.0, 3)),
+            error: None,
+        },
+        os::ai_accounts::AccountStatus {
+            account_id: "ai:claude:work".into(),
+            provider: AiProvider::Claude,
+            label: "Claude Work".into(),
+            handle: "ada@work.io".into(),
+            installed: true,
+            running: true,
+            working: false,
+            active_count: 0,
+            plan: Some(mk_plan("ai:claude:work", "Claude Work", "Claude", 62.0, 2)),
+            error: None,
+        },
+        os::ai_accounts::AccountStatus {
+            account_id: "ai:codex:dev".into(),
+            provider: AiProvider::Codex,
+            label: "Codex".into(),
+            handle: "ada@openai.com".into(),
+            installed: true,
+            running: true,
+            working: false,
+            active_count: 0,
+            plan: Some(mk_plan("ai:codex:dev", "Codex", "Codex", 28.0, 4)),
+            error: None,
+        },
+        os::ai_accounts::AccountStatus {
+            account_id: "ai:copilot:personal".into(),
+            provider: AiProvider::Copilot,
+            label: "GitHub Copilot".into(),
+            handle: "@adanowak".into(),
+            installed: true,
+            running: false,
+            working: false,
+            active_count: 0,
+            plan: Some(mk_plan("ai:copilot:personal", "GitHub Copilot", "Copilot", 18.0, 120)),
+            error: None,
+        },
+    ];
+    st.ai_any_working = true;
+}
+
+fn seed_demo_vault(st: &mut State, unlocked: bool) {
+    use lumo_core::config::{VaultAccount, VaultAuthKind, VaultProvider};
+    st.cfg.vault.accounts = vec![
+        VaultAccount {
+            id: "vault:bw:work".into(),
+            provider: VaultProvider::Bitwarden,
+            label: "Work Bitwarden".into(),
+            email: "ada@work.io".into(),
+            server_url: "https://vault.bitwarden.com".into(),
+            auth: VaultAuthKind::BitwardenPassword,
+            enabled: true,
+        },
+        VaultAccount {
+            id: "vault:proton:personal".into(),
+            provider: VaultProvider::ProtonPass,
+            label: "Personal Proton".into(),
+            email: "ada@proton.me".into(),
+            server_url: String::new(),
+            auth: VaultAuthKind::ProtonPassCli,
+            enabled: true,
+        },
+    ];
+    st.vault.proton_cli_available = true;
+    st.vault.unlocked = unlocked;
+    st.vault.items = if unlocked {
+        vec![
+            os::vault::VaultItem {
+                id: "bw-1".into(),
+                account_id: "vault:bw:work".into(),
+                provider: os::vault::VaultProvider::Bitwarden,
+                name: "GitHub".into(),
+                username: "ada@work.io".into(),
+                password: "demo-secret-value".into(),
+                totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+                uris: vec!["https://github.com".into()],
+                notes: String::new(),
+                favorite: true,
+            },
+            os::vault::VaultItem {
+                id: "pp-1".into(),
+                account_id: "vault:proton:personal".into(),
+                provider: os::vault::VaultProvider::ProtonPass,
+                name: "Cloudflare".into(),
+                username: "ada@proton.me".into(),
+                password: "demo-secret-value-2".into(),
+                totp_secret: Some("JBSWY3DPEHPK3PXQ".into()),
+                uris: vec!["https://dash.cloudflare.com".into()],
+                notes: String::new(),
+                favorite: true,
+            },
+            os::vault::VaultItem {
+                id: "bw-2".into(),
+                account_id: "vault:bw:work".into(),
+                provider: os::vault::VaultProvider::Bitwarden,
+                name: "Linear".into(),
+                username: "ada@work.io".into(),
+                password: "demo-secret-value-3".into(),
+                totp_secret: None,
+                uris: vec!["https://linear.app".into()],
+                notes: String::new(),
+                favorite: false,
+            },
+        ]
+    } else {
+        Vec::new()
+    };
 }

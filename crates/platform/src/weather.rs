@@ -1,8 +1,8 @@
 //! Lightweight Open-Meteo weather fetcher + automatic IP location detection.
 //!
 //! Uses `crate::web::get` (WinHTTP TLS, zero extra crates or idle threads) and
-//! `smooth_core::feeds::weather` so temperature, condition label, and sky icon stay in sync.
-use smooth_core::feeds::{self, Sky, Town, Weather};
+//! `lumo_core::feeds::weather` so temperature, condition label, and sky icon stay in sync.
+use lumo_core::feeds::{self, Sky, Town, Weather};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,7 +195,7 @@ pub fn search_towns(query: &str, lang: &str) -> Vec<Town> {
     let lang = lang.split('-').next().unwrap_or("en");
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}",
-        smooth_core::search::encode(query)
+        lumo_core::search::encode(query)
     );
     crate::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default()
 }

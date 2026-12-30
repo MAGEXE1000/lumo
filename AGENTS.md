@@ -1,12 +1,12 @@
-# Smooth — Repository Engineering & Craftsmanship Rules (`AGENTS.md`)
+# Lumo — Repository Engineering & Craftsmanship Rules (`AGENTS.md`)
 
-Every agent or contributor editing `C:\Users\Mauren\Documents\Smooth` MUST follow `DESIGN.md` and the **Zero-Compromise Smooth Craftsmanship & Attention-to-Detail Standard** below on every change, with zero shortcuts.
+Every agent or contributor editing `C:\Users\Mauren\Documents\Smooth` MUST follow `docs/DESIGN.md` and the **Zero-Compromise Lumo Craftsmanship & Attention-to-Detail Standard** below on every change, with zero shortcuts.
 
 ## Permanent Non-Negotiable Quality Gates
 
 1. **Zero Legacy Branding**
-   - Brand name is strictly **Smooth** across every UI string, Settings copy, doc, installer text, and all 15 `crates/core/src/lang/*.txt` catalogs.
-   - A case-insensitive sweep for legacy product names across `crates/`, `setup/`, `DESIGN.md`, `README.md`, `AGENTS.md`, and `.agents/` must return **0** user-facing matches (only the single backwards-compatible serde alias in `crates/core/src/config.rs` and its unit test).
+   - Brand name is strictly **Lumo** across every UI string, Settings copy, doc, and all 15 `crates/core/src/lang/*.txt` catalogs.
+   - A case-insensitive sweep for legacy product names across `crates/`, `docs/DESIGN.md`, `README.md`, `AGENTS.md`, and `.agents/` must return **0** user-facing matches (only the single backwards-compatible serde alias in `crates/core/src/config.rs` and its unit test).
 
 2. **100% Unified Theme & Contrast Consistency**
    - All 8 flagship `ColorTheme` themes (`PureBlack`, `Ocean`, `Sunset`, `Silk`, `Aurora`, `Forest`, `Pebbles`, `Ember`) must style the **entire** app cohesively via `Palette::for_theme_with_accent` and `Palette::toggle_colors(on)`.
@@ -36,8 +36,8 @@ Every agent or contributor editing `C:\Users\Mauren\Documents\Smooth` MUST follo
 6. **Zero Clipping, Full 15-Language Parity, Zero Warnings & `< 20 MB` Single-Process RAM**
    - **0** `does not fit` warnings across ALL Dark and Light `scale=1.5` `--render` outputs, visually verified via image inspection.
    - Every `tr("...")` key exists across all 15 `crates/core/src/lang/*.txt` catalogs (`catalogs_are_whole` and `everything_has_a_translation` MUST pass).
-   - `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --manifest-path setup/Cargo.toml --all-targets -- -D warnings`, and `cargo test --workspace` MUST exit `0` with **0 warnings / 0 failures**.
-   - Live `releases\smooth.exe --try` (`SMOOTH_TEST=1`) MUST stay strictly **1 process** with `WorkingSetPrivate < 20 MB` (trimmed `PrivateBytes`), `--quit` leaving `0` processes and NO `crash.txt`, and `releases\smooth.exe` + `releases\Smooth-Setup.exe` matching `releases\SHA256SUMS.txt` byte-for-byte.
+   - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` MUST exit `0` with **0 warnings / 0 failures**.
+   - Live `releases\lumo.exe --try` (`SMOOTH_TEST=1`) MUST stay strictly **1 process** with `WorkingSetPrivate < 20 MB` (trimmed `PrivateBytes`), `--quit` leaving `0` processes and NO `crash.txt`, and standalone `releases\lumo.exe` matching `releases\SHA256SUMS.txt` byte-for-byte.
 
 ## Workspace Skill
 Read `.agents/skills/smooth-craftsmanship/SKILL.md` before starting any UI, motion, platform, shell, or release task in this repository.

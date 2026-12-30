@@ -3,19 +3,18 @@
 //! visual style picker (`Panels`), 7 visual Music player cards (`Music`), 6 procedural Wallpapers
 //! (`Wallpaper`), plus clean `General`, `Bar`, `Notifications`, `Windows`, `Everyday`, `Shortcuts`,
 //! `Gaming`, `Privacy`, and `About` pages (100% Smooth branding).
-use super::bar::{degrees, greeting, limit, music_color, net_glyph, sky_glyph, utc, volume_glyph};
+use super::bar::{degrees, greeting, music_color, net_glyph, sky_glyph, volume_glyph};
 use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::Align;
-use smooth_core::color::{rgb, Color, Pack};
-use smooth_core::config::*;
-use smooth_core::date::{countdown, minutes, Date};
-use smooth_core::i18n::{capital, long_date, plural, tr, weekday_short};
-use smooth_core::release::Version;
-use smooth_core::usage::seats;
-use smooth_core::{rect, Rect};
-use smooth_platform::wallpaper::Preset as WallPreset;
+use lumo_compose::Align;
+use lumo_core::color::{rgb, Color, Pack};
+use lumo_core::config::*;
+use lumo_core::date::{countdown, minutes, Date};
+use lumo_core::i18n::{capital, long_date, tr, weekday_short};
+use lumo_core::release::Version;
+use lumo_core::{rect, Rect};
+use lumo_platform::wallpaper::Preset as WallPreset;
 use std::rc::Rc;
 
 pub const W: f32 = 940.0;
@@ -232,7 +231,7 @@ impl List<'_, '_, '_> {
         let c = self.ui.c;
         let rad = c.card_radius.min(ROW_RADIUS + 3.0);
         self.ui.p.fill(r, rad, c.card);
-        if c.pack == smooth_core::color::Pack::Ink {
+        if c.pack == lumo_core::color::Pack::Ink {
             self.ui.p.stroke(r, rad, 1.0, c.line);
         }
         let q = r.inset(ROW_PAD, 0.0);
@@ -272,7 +271,7 @@ impl List<'_, '_, '_> {
             let c = self.ui.c;
             let rad = c.card_radius.min(ROW_RADIUS + 3.0);
             self.ui.p.fill(r, rad, c.card);
-            if c.pack == smooth_core::color::Pack::Ink {
+            if c.pack == lumo_core::color::Pack::Ink {
                 self.ui.p.stroke(r, rad, 1.0, c.line);
             }
             let mut q = r.inset(ROW_PAD, 10.0);
@@ -369,8 +368,8 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
 
             l.section(tr("Language"));
-            let all = smooth_core::i18n::locales();
-            let label = smooth_core::i18n::find(&cfg.general.language).map_or(tr("Auto"), |l| l.name());
+            let all = lumo_core::i18n::locales();
+            let label = lumo_core::i18n::find(&cfg.general.language).map_or(tr("Auto"), |l| l.name());
             let widest = all.iter().map(|l| l.name()).chain([tr("Auto")]).map(|n| l.ui.p.measure(n, 13.0, 600)).fold(0.0, f32::max);
             l.select(tr("Language"), tr("Auto follows Windows"), label, widest, Menu::Language);
             l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
@@ -678,10 +677,10 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
             l.section(tr("What goes online"));
             l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
-            l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
+            l.button(tr("Your data"), "", tr("Open folder"), Act::Url(lumo_platform::util::data_dir().to_string_lossy().into_owned()));
         }
         Page::About => {
-            l.section(smooth_core::APP);
+            l.section(lumo_core::APP);
             let u = &st.update;
             let title = format!("{} {}", tr("Version"), Version::own());
             let last = || u.looked.map_or(String::new(), |t| tr("looked at {}").replace("{}", &st.clock(minutes(t))));
@@ -761,65 +760,72 @@ fn feeds_rows(l: &mut List) {
 fn ai_rows(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
-    l.section(tr("AI limits"));
-    let ag_agent = st.ai_status.agents.iter().find(|a| a.provider == smooth_platform::agents::Provider::Antigravity);
-    let ag_sub = match ag_agent {
-        Some(a) if a.working => tr("Working right now on this PC"),
-        Some(a) if a.running => tr("Running on this PC"),
-        Some(a) if a.installed => tr("Detected on this PC"),
-        _ => tr("Tracks active Antigravity sessions and limits locally"),
-    };
-    l.toggle("Antigravity", ag_sub, cfg.ai.antigravity, |c| c.ai.antigravity ^= true);
-    match st.found.t3 {
-        Some(n) => {
-            let sub = format!("{} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits"));
-            l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true)
-        }
-        None => {
-            l.row("T3 Code", tr("Not on this PC. It knows the limits of all accounts you use in it"), 0.0);
-        }
-    }
-    let (now, sub) = match (cfg.ai.claude, st.claude_ready, st.found.claude) {
-        (true, true, _) => (Claude::Code, tr("Connected: limits update while you use it")),
-        (true, _, true) => (Claude::App, tr("Claude Code also tells when limits start over")),
-        (false, _, true) => (Claude::Off, tr("Nothing is read")),
-        _ => (Claude::Off, tr("Reads your limits from Claude Code, never your account")),
-    };
-    let mut ways = vec![(tr("Off"), Claude::Off), (tr("App"), Claude::App), ("Claude Code", Claude::Code)];
-    ways.retain(|w| w.1 != Claude::App || st.found.claude);
-    l.choose("Claude", sub, &ways.into_iter().map(|(n, c)| (n.to_string(), now == c, Act::Claude(c))).collect::<Vec<_>>());
-    l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
-    for (i, s) in cfg.ai.sources.iter().enumerate() {
-        let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
-        let sub = match st.found.own.get(i) {
-            Some(0) => tr("No limits in there").to_string(),
-            Some(n) => plural(*n as u64, "account with limits", "accounts with limits"),
-            None => String::new(),
-        };
-        let gone = s.clone();
-        l.button(&name, &sub, tr("Remove"), Act::Set(Rc::new(move |c| c.ai.sources.retain(|x| *x != gone))));
-    }
-    l.field(tr("Something else"), tr("A JSON file or an https:// address"), Field::Limits, "C:\\…\\limits.json");
-    l.button(tr("Example of such a file"), tr("Any program or script can write one"), tr("Copy"), Act::Copy(EXAMPLE.into()));
-    if !st.accounts.is_empty() {
-        l.section(tr("Accounts"));
-        for (p, seat) in st.accounts.iter().zip(seats(&cfg.ai, &st.accounts)) {
-            let used = p.main(cfg.ai.number, utc(st)).map_or(String::new(), |w| limit(&cfg.ai, w.used));
-            let sub = if p.maker == p.name { used } else { format!("{}, {used}", p.maker) };
-            let to = |s: Seat| -> Change {
-                let id = p.id.clone();
-                Rc::new(move |c: &mut Config| {
-                    c.ai.accounts.insert(id.clone(), s);
-                })
-            };
-            l.pick(&p.name, &sub, &[(tr("On the bar"), Seat::Bar), (tr("In the panel"), Seat::Panel), (tr("Hidden"), Seat::Hidden)].map(|(n, s)| (n, seat == s, to(s))));
-        }
-    }
-    let on = cfg.bar.order.contains(&Island::Ai);
-    l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Ai) } else { c.bar.order.push(Island::Ai) })));
-}
+    l.section(tr("Connected accounts"));
 
-const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+    // Unified Connected Accounts summary card with authentic original-brand chips + Manage accounts CTA.
+    if l.matches(tr("Connected accounts"), "AI Passwords Mail Antigravity Claude Codex Copilot Gemini Bitwarden Proton Pass accounts") {
+        let card = l.a.cut_top(76.0).inset(0.0, 4.0);
+        if !l.dry {
+            let c = l.ui.c;
+            let rad = c.card_radius.min(ROW_RADIUS);
+            l.ui.p.fill(card, rad, c.card);
+            if c.pack == Pack::Ink {
+                l.ui.p.stroke(card, rad, 1.0, c.line);
+            }
+            let mut inner = card.inset(ROW_PAD, 10.0);
+            let btn_lbl = tr("Manage accounts");
+            let bw = (l.ui.p.measure(btn_lbl, 12.5, 700).ceil() + 28.0).clamp(132.0, 210.0);
+            let btn = inner.cut_right(bw).center(bw, 34.0);
+            l.ui.p.fill(btn, 17.0, c.accent);
+            l.ui.center(btn_lbl, btn, 12.5, 700, c.on_accent);
+            l.ui.spot(btn, btn_lbl, 17.0, Act::OpenAccounts(AccountsTab::Ai));
+            inner.cut_right(12.0);
+
+            let mut brands: Vec<Brand> = cfg.ai.connections.iter().map(|a| brand_for_ai(a.provider)).collect();
+            for v in &cfg.vault.accounts {
+                brands.push(brand_for_vault(v.provider));
+            }
+            if brands.is_empty() {
+                brands = vec![Brand::Antigravity, Brand::Claude, Brand::Codex, Brand::Copilot, Brand::Bitwarden, Brand::ProtonPass];
+            }
+            let top = inner.cut_top(24.0);
+            let mut bx = top.x;
+            for b in brands.into_iter().take(7) {
+                if bx + 24.0 > top.right() {
+                    break;
+                }
+                let slot = rect(bx, top.y, 24.0, 24.0);
+                l.ui.p.fill(slot, 7.5, brand_color(b).alpha(if c.dark { 0.18 } else { 0.12 }));
+                if b == Brand::Copilot {
+                    draw_brand(l.ui.p, slot.center(16.0, 16.0), b);
+                } else {
+                    draw_app_brand(l.ui.p, st, slot.center(16.0, 16.0), b);
+                }
+                bx += 28.0;
+            }
+            inner.cut_top(4.0);
+            let total = cfg.ai.connections.len() + cfg.vault.accounts.len() + st.mail_accounts().len();
+            let sub = if total == 0 {
+                tr("AI, Bitwarden, Proton Pass, and Mail in one place").to_string()
+            } else {
+                format!(
+                    "{} · {} · {}",
+                    tr("AI"),
+                    tr("Passwords"),
+                    tr("Mail")
+                )
+            };
+            l.ui.text(&sub, inner, 12.0, 500, c.dim);
+        }
+    }
+
+    l.switch(
+        tr("Show AI island"),
+        tr("Animated floating island with live working status and limits"),
+        cfg.ai.show_island,
+        Act::ToggleAiIsland,
+    );
+}
 
 /// Paint single-line text strictly within `r.w` (truncating with `…` if needed) so miniature
 /// live illustrations never emit `does not fit` warnings at any DPI scale or locale.
@@ -947,7 +953,7 @@ fn bar_surface_colors(ui: &Ui) -> (Color, Color) {
     (fill, stroke)
 }
 
-fn bar_island_radius(c: &smooth_core::color::Palette, h: f32) -> f32 {
+fn bar_island_radius(c: &lumo_core::color::Palette, h: f32) -> f32 {
     match c.pack {
         Pack::Graphite | Pack::Poster => (h * 0.28).clamp(5.0, 9.0),
         Pack::Ink => (h * 0.34).clamp(6.0, 10.0),
@@ -1513,7 +1519,7 @@ fn theme_studio(l: &mut List) {
     let target = l.ui.st.theme_target;
     let rad = c.card_radius.min(ROW_RADIUS + 3.0);
     l.ui.p.fill(card, rad, c.card);
-    if c.pack == smooth_core::color::Pack::Ink {
+    if c.pack == lumo_core::color::Pack::Ink {
         l.ui.p.stroke(card, rad, 1.0, c.line);
     }
 
@@ -2375,7 +2381,7 @@ fn notification_placement_picker(l: &mut List) {
     let c = l.ui.c;
     let rad = c.card_radius.min(ROW_RADIUS + 4.0);
     l.ui.p.fill(card, rad, c.card);
-    if c.pack == smooth_core::color::Pack::Ink {
+    if c.pack == lumo_core::color::Pack::Ink {
         l.ui.p.stroke(card, rad, 1.0, c.line);
     }
 
@@ -2468,8 +2474,8 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let gfx = lumo_compose::Gfx::new().unwrap();
         let ctx = Ctx { apps: 6, monitor: 0, w: 1920.0, h: 1080.0 };
 
         let mut st = State::new(Default::default(), look);

@@ -74,14 +74,14 @@ impl PanelLook {
         PanelLook::Glow,
         PanelLook::Poster,
     ];
-    pub const fn pack(self) -> smooth_shapes::color::Pack {
+    pub const fn pack(self) -> lumo_shapes::color::Pack {
         match self {
-            PanelLook::Smooth => smooth_shapes::color::Pack::Smooth,
-            PanelLook::Pebbles => smooth_shapes::color::Pack::Pebbles,
-            PanelLook::Graphite => smooth_shapes::color::Pack::Graphite,
-            PanelLook::Ink => smooth_shapes::color::Pack::Ink,
-            PanelLook::Glow => smooth_shapes::color::Pack::Glow,
-            PanelLook::Poster => smooth_shapes::color::Pack::Poster,
+            PanelLook::Smooth => lumo_shapes::color::Pack::Smooth,
+            PanelLook::Pebbles => lumo_shapes::color::Pack::Pebbles,
+            PanelLook::Graphite => lumo_shapes::color::Pack::Graphite,
+            PanelLook::Ink => lumo_shapes::color::Pack::Ink,
+            PanelLook::Glow => lumo_shapes::color::Pack::Glow,
+            PanelLook::Poster => lumo_shapes::color::Pack::Poster,
         }
     }
 }
@@ -162,14 +162,14 @@ impl PanelStyle {
             PanelStyle::Columns => "Columns",
         }
     }
-    pub const fn pack(self) -> smooth_shapes::color::Pack {
+    pub const fn pack(self) -> lumo_shapes::color::Pack {
         match self {
-            PanelStyle::Original | PanelStyle::Workshop | PanelStyle::Columns => smooth_shapes::color::Pack::Smooth,
-            PanelStyle::Pebbles => smooth_shapes::color::Pack::Pebbles,
-            PanelStyle::Graphite => smooth_shapes::color::Pack::Graphite,
-            PanelStyle::Ink => smooth_shapes::color::Pack::Ink,
-            PanelStyle::Glow => smooth_shapes::color::Pack::Glow,
-            PanelStyle::Poster => smooth_shapes::color::Pack::Poster,
+            PanelStyle::Original | PanelStyle::Workshop | PanelStyle::Columns => lumo_shapes::color::Pack::Smooth,
+            PanelStyle::Pebbles => lumo_shapes::color::Pack::Pebbles,
+            PanelStyle::Graphite => lumo_shapes::color::Pack::Graphite,
+            PanelStyle::Ink => lumo_shapes::color::Pack::Ink,
+            PanelStyle::Glow => lumo_shapes::color::Pack::Glow,
+            PanelStyle::Poster => lumo_shapes::color::Pack::Poster,
         }
     }
     pub const fn from_panel_look(look: PanelLook) -> PanelStyle {
@@ -535,6 +535,8 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub vault: VaultConfig,
+    pub mail: MailConfig,
     pub spaces: SpacesCfg,
 }
 
@@ -775,6 +777,89 @@ pub struct MailAccountCfg {
     pub provider: String,
 }
 
+/// Multi-account Mail entry in `cfg.mail.accounts` (passwords stay strictly in Windows Credential Manager).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailAccount {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub email: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub enabled: bool,
+}
+
+impl Default for MailAccount {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider: String::new(),
+            label: String::new(),
+            email: String::new(),
+            imap_host: String::new(),
+            imap_port: 993,
+            smtp_host: String::new(),
+            smtp_port: 587,
+            enabled: true,
+        }
+    }
+}
+
+impl MailAccount {
+    pub fn from_legacy(old: &MailAccountCfg) -> Self {
+        let email = old.email.trim().to_string();
+        let id = if email.is_empty() {
+            "mail:default".into()
+        } else {
+            format!("mail:{}", email.to_ascii_lowercase())
+        };
+        let label = email.split('@').next().unwrap_or(&email).to_string();
+        Self {
+            id,
+            provider: old.provider.clone(),
+            label,
+            email,
+            imap_host: old.host.clone(),
+            imap_port: if old.port != 0 { old.port } else { 993 },
+            smtp_host: String::new(),
+            smtp_port: 587,
+            enabled: true,
+        }
+    }
+    pub fn to_legacy(&self) -> MailAccountCfg {
+        MailAccountCfg {
+            email: self.email.clone(),
+            host: self.imap_host.clone(),
+            port: self.imap_port,
+            provider: self.provider.clone(),
+        }
+    }
+}
+
+/// Multi-account Mail configuration (`[mail]` section in `config.toml`).
+/// Automatically migrates any legacy `[feeds].mail` entries or single `[mail]` fields on load.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailConfig {
+    pub accounts: Vec<MailAccount>,
+    /// Legacy single-account fields kept for seamless migration if a user placed them under `[mail]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Feeds {
@@ -784,24 +869,158 @@ pub struct Feeds {
     pub mail: Vec<MailAccountCfg>,
 }
 
+choice!(
+    /// Supported AI providers for the unified multi-account AI Hub and AI Island.
+    AiProvider { Antigravity, Claude, Codex, Copilot, Gemini, Cursor, T3Code, Custom }
+);
+
+impl AiProvider {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            AiProvider::Antigravity => "Antigravity",
+            AiProvider::Claude => "Claude",
+            AiProvider::Codex => "Codex",
+            AiProvider::Copilot => "GitHub Copilot",
+            AiProvider::Gemini => "Gemini",
+            AiProvider::Cursor => "Cursor",
+            AiProvider::T3Code => "T3 Code",
+            AiProvider::Custom => "Custom",
+        }
+    }
+    pub fn default_auth(self) -> AiAuthKind {
+        match self {
+            AiProvider::Copilot => AiAuthKind::GitHubDevice,
+            AiProvider::Custom => AiAuthKind::CustomUrl,
+            AiProvider::Gemini => AiAuthKind::ApiKey,
+            AiProvider::Antigravity | AiProvider::Claude | AiProvider::Codex | AiProvider::Cursor | AiProvider::T3Code => AiAuthKind::LocalAuto,
+        }
+    }
+}
+
+choice!(
+    /// Authentication / connection method for an `AiAccount` (secrets live strictly in Windows Credential Manager).
+    AiAuthKind { LocalAuto, ApiKey, OAuthToken, GitHubDevice, CustomUrl }
+);
+
+/// One connected AI account inside `cfg.ai.connections` (supports multiple accounts per provider).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiAccount {
+    pub id: String,
+    pub provider: AiProvider,
+    pub label: String,
+    pub handle: String,
+    pub auth: AiAuthKind,
+    pub endpoint: String,
+    pub enabled: bool,
+}
+
+impl Default for AiAccount {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider: AiProvider::Antigravity,
+            label: String::new(),
+            handle: String::new(),
+            auth: AiAuthKind::LocalAuto,
+            endpoint: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+choice!(
+    /// Supported native password manager providers (`Bitwarden` / Vaultwarden and `ProtonPass`).
+    VaultProvider { Bitwarden, ProtonPass }
+);
+
+impl VaultProvider {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            VaultProvider::Bitwarden => "Bitwarden",
+            VaultProvider::ProtonPass => "Proton Pass",
+        }
+    }
+}
+
+choice!(
+    /// Authentication method for a `VaultAccount` (master passwords, tokens & API keys stay in Windows Credential Manager).
+    VaultAuthKind { BitwardenPassword, BitwardenApiKey, ProtonPassCli, ProtonEncryptedImport }
+);
+
+/// One connected Password Manager account inside `cfg.vault.accounts` (multi-account across Bitwarden & Proton Pass).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultAccount {
+    pub id: String,
+    pub provider: VaultProvider,
+    pub label: String,
+    pub email: String,
+    pub server_url: String,
+    pub auth: VaultAuthKind,
+    pub enabled: bool,
+}
+
+impl Default for VaultAccount {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider: VaultProvider::Bitwarden,
+            label: String::new(),
+            email: String::new(),
+            server_url: "https://vault.bitwarden.com".into(),
+            auth: VaultAuthKind::BitwardenPassword,
+            enabled: true,
+        }
+    }
+}
+
+/// Multi-account Password Vault configuration (`[vault]` section in `config.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultConfig {
+    pub accounts: Vec<VaultAccount>,
+    /// Auto-lock decrypted in-memory vaults after this many idle minutes (`1..=120`, default `5`).
+    pub lock_minutes: u16,
+    /// Automatically wipe copied vault passwords from clipboard after this many seconds (`5..=120`, default `20`).
+    pub clear_clipboard_secs: u16,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            accounts: Vec::new(),
+            lock_minutes: 5,
+            clear_clipboard_secs: 20,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ai {
-    /// Read Antigravity local status and usage limits.
+    /// Show the dedicated animated AI Island on the bar when any AI account or local agent is active.
+    #[serde(default = "yes")]
+    pub show_island: bool,
+    /// Multi-account AI connections across Antigravity, Claude, Codex, Copilot, Gemini, Cursor, T3 Code, and Custom.
+    #[serde(default)]
+    pub connections: Vec<AiAccount>,
+    /// Read Antigravity local status and usage limits (legacy toggle kept for seamless config migration).
     #[serde(default = "yes")]
     pub antigravity: bool,
-    /// Read what T3 Code knows.
+    /// Read what T3 Code knows (legacy toggle kept for seamless config migration).
     pub t3: bool,
-    /// Read what the Claude app and Claude Code tell.
+    /// Read what the Claude app and Claude Code tell (legacy toggle kept for seamless config migration).
     pub claude: bool,
     pub codex: bool,
-    /// Files and https addresses with numbers of one's own.
+    /// Files and https addresses with numbers of one's own (migrated into `connections` with `CustomUrl`).
     pub sources: Vec<String>,
     pub number: Number,
     pub count: Count,
     pub detail: Detail,
     pub warn: bool,
-    /// By account. For the others see `usage::seats`.
+    /// Per-account bar/panel/hidden placement seat map (`account_id -> Seat`).
+    #[serde(default)]
     pub accounts: BTreeMap<String, Seat>,
 }
 
@@ -928,7 +1147,20 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { antigravity: true, t3: true, claude: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self {
+            show_island: true,
+            connections: Vec::new(),
+            antigravity: true,
+            t3: true,
+            claude: true,
+            codex: true,
+            sources: vec![],
+            number: Number::Fullest,
+            count: Count::Left,
+            detail: Detail::Rings,
+            warn: true,
+            accounts: BTreeMap::new(),
+        }
     }
 }
 impl Ai {
@@ -937,6 +1169,66 @@ impl Ai {
         match self.count {
             Count::Left => 1.0 - used,
             Count::Used => used,
+        }
+    }
+    /// All enabled AI accounts, synthesizing default local auto-detected connections from legacy
+    /// toggles (`antigravity`, `claude`, `codex`, `t3`, `sources`) whenever `connections` is empty
+    /// or lacks an explicit entry for a legacy source.
+    pub fn effective_connections(&self) -> Vec<AiAccount> {
+        if !self.connections.is_empty() {
+            return self.connections.clone();
+        }
+        let mut out = Vec::new();
+        for (enabled, id, provider, label) in [
+            (self.antigravity, "local:antigravity", AiProvider::Antigravity, "Antigravity"),
+            (self.claude, "local:claude", AiProvider::Claude, "Claude"),
+            (self.codex, "local:codex", AiProvider::Codex, "Codex"),
+            (self.t3, "local:t3code", AiProvider::T3Code, "T3 Code"),
+        ] {
+            if enabled {
+                out.push(AiAccount {
+                    id: id.into(),
+                    provider,
+                    label: label.into(),
+                    handle: "Local".into(),
+                    auth: AiAuthKind::LocalAuto,
+                    endpoint: String::new(),
+                    enabled: true,
+                });
+            }
+        }
+        for (idx, src) in self.sources.iter().enumerate() {
+            let trimmed = src.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            out.push(AiAccount {
+                id: format!("custom:{}", idx + 1),
+                provider: AiProvider::Custom,
+                label: format!("Custom {}", idx + 1),
+                handle: String::new(),
+                auth: AiAuthKind::CustomUrl,
+                endpoint: trimmed.to_string(),
+                enabled: true,
+            });
+        }
+        out
+    }
+    /// Sync legacy boolean toggles when migrating an older config that had custom `sources`
+    /// or explicit `connections`.
+    pub fn migrate_legacy(&mut self) {
+        if self.connections.is_empty() && !self.sources.is_empty() {
+            self.connections = self.effective_connections();
+        }
+        for acct in &mut self.connections {
+            if acct.id.trim().is_empty() {
+                let p = format!("{:?}", acct.provider).to_ascii_lowercase();
+                let h = acct.handle.trim().to_ascii_lowercase();
+                acct.id = if h.is_empty() { format!("ai:{p}") } else { format!("ai:{p}:{h}") };
+            }
+            if acct.label.trim().is_empty() {
+                acct.label = acct.provider.display_name().into();
+            }
         }
     }
 }
@@ -971,6 +1263,8 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            vault: section(&t, "vault"),
+            mail: section(&t, "mail"),
             spaces: section(&t, "spaces"),
         };
         c.repair();
@@ -1006,6 +1300,63 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.vault.lock_minutes = self.vault.lock_minutes.clamp(1, 120);
+        self.vault.clear_clipboard_secs = self.vault.clear_clipboard_secs.clamp(5, 120);
+        for v in &mut self.vault.accounts {
+            if v.id.trim().is_empty() {
+                let p = format!("{:?}", v.provider).to_ascii_lowercase();
+                let e = v.email.trim().to_ascii_lowercase();
+                v.id = if e.is_empty() { format!("vault:{p}") } else { format!("vault:{p}:{e}") };
+            }
+            if v.label.trim().is_empty() {
+                v.label = if !v.email.trim().is_empty() {
+                    v.email.trim().to_string()
+                } else {
+                    v.provider.display_name().into()
+                };
+            }
+            if v.provider == VaultProvider::Bitwarden && v.server_url.trim().is_empty() {
+                v.server_url = "https://vault.bitwarden.com".into();
+            }
+        }
+        self.ai.migrate_legacy();
+        // Seamlessly migrate legacy single `[mail]` or `[feeds].mail` entries into `cfg.mail.accounts`
+        // while keeping `cfg.feeds.mail` mirrored so existing shell call sites stay 100% compatible.
+        if !self.mail.email.trim().is_empty() {
+            let legacy = MailAccountCfg {
+                email: std::mem::take(&mut self.mail.email),
+                host: std::mem::take(&mut self.mail.host),
+                port: std::mem::take(&mut self.mail.port),
+                provider: std::mem::take(&mut self.mail.provider),
+            };
+            if !self.mail.accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&legacy.email)) {
+                self.mail.accounts.push(MailAccount::from_legacy(&legacy));
+            }
+        }
+        for legacy in &self.feeds.mail {
+            if !legacy.email.trim().is_empty() && !self.mail.accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&legacy.email)) {
+                self.mail.accounts.push(MailAccount::from_legacy(legacy));
+            }
+        }
+        for m in &mut self.mail.accounts {
+            if m.id.trim().is_empty() && !m.email.trim().is_empty() {
+                m.id = format!("mail:{}", m.email.trim().to_ascii_lowercase());
+            }
+            if m.label.trim().is_empty() {
+                m.label = m.email.split('@').next().unwrap_or(&m.email).to_string();
+            }
+            if m.imap_port == 0 {
+                m.imap_port = 993;
+            }
+            if m.smtp_port == 0 {
+                m.smtp_port = 587;
+            }
+        }
+        // Mirror enabled `cfg.mail.accounts` back into `cfg.feeds.mail` when `feeds.mail` is empty
+        // so callers reading either field always see every connected Mail account.
+        if self.feeds.mail.is_empty() && !self.mail.accounts.is_empty() {
+            self.feeds.mail = self.mail.accounts.iter().filter(|a| a.enabled).map(MailAccount::to_legacy).collect();
+        }
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -1280,5 +1631,112 @@ mod tests {
         let bad = Config::parse("[look.wallpaper]\npreset = \"dunes\"\ncolor = \"not-a-hex\"\n");
         assert_eq!(bad.look.wallpaper.preset.as_deref(), Some("dunes"));
         assert_eq!(bad.look.wallpaper.color, None);
+    }
+
+    #[test]
+    fn unified_multi_account_ai_vault_and_mail_config_round_trip_and_migration() {
+        // 1. Legacy config with old `[feeds].mail` and `[ai]` toggles migrates seamlessly.
+        let legacy = Config::parse(
+            r#"
+[feeds]
+[[feeds.mail]]
+email = "ada@gmail.com"
+host = "imap.gmail.com"
+port = 993
+provider = "gmail"
+
+[ai]
+claude = true
+codex = false
+sources = ["https://example.com/quota.json"]
+"#,
+        );
+        assert_eq!(legacy.mail.accounts.len(), 1);
+        assert_eq!(legacy.mail.accounts[0].email, "ada@gmail.com");
+        assert_eq!(legacy.mail.accounts[0].imap_port, 993);
+        assert!(legacy.ai.show_island);
+        assert!(legacy.ai.connections.iter().any(|a| a.provider == AiProvider::Claude));
+        assert!(!legacy.ai.connections.iter().any(|a| a.provider == AiProvider::Codex));
+        assert!(legacy.ai.connections.iter().any(|a| a.provider == AiProvider::Custom && a.endpoint == "https://example.com/quota.json"));
+
+        // 2. Multi-account AI, Vault (Bitwarden + Proton Pass), and Mail round-trip cleanly.
+        let mut c = Config::default();
+        c.ai.show_island = true;
+        c.ai.connections = vec![
+            AiAccount {
+                id: "ai:claude:work".into(),
+                provider: AiProvider::Claude,
+                label: "Work Claude".into(),
+                handle: "ada@work.io".into(),
+                auth: AiAuthKind::ApiKey,
+                endpoint: String::new(),
+                enabled: true,
+            },
+            AiAccount {
+                id: "ai:copilot:personal".into(),
+                provider: AiProvider::Copilot,
+                label: "Personal Copilot".into(),
+                handle: "@ada".into(),
+                auth: AiAuthKind::GitHubDevice,
+                endpoint: String::new(),
+                enabled: true,
+            },
+        ];
+        c.vault.lock_minutes = 10;
+        c.vault.clear_clipboard_secs = 25;
+        c.vault.accounts = vec![
+            VaultAccount {
+                id: "vault:bw:work".into(),
+                provider: VaultProvider::Bitwarden,
+                label: "Work Vaultwarden".into(),
+                email: "ada@work.io".into(),
+                server_url: "https://vw.work.io".into(),
+                auth: VaultAuthKind::BitwardenPassword,
+                enabled: true,
+            },
+            VaultAccount {
+                id: "vault:pp:personal".into(),
+                provider: VaultProvider::ProtonPass,
+                label: "Personal Proton".into(),
+                email: "ada@proton.me".into(),
+                server_url: String::new(),
+                auth: VaultAuthKind::ProtonPassCli,
+                enabled: true,
+            },
+        ];
+        c.mail.accounts = vec![
+            MailAccount {
+                id: "mail:work".into(),
+                provider: "gmail".into(),
+                label: "Work".into(),
+                email: "ada@work.io".into(),
+                imap_host: "imap.gmail.com".into(),
+                imap_port: 993,
+                smtp_host: "smtp.gmail.com".into(),
+                smtp_port: 465,
+                enabled: true,
+            },
+            MailAccount {
+                id: "mail:personal".into(),
+                provider: "icloud".into(),
+                label: "Personal".into(),
+                email: "ada@icloud.com".into(),
+                imap_host: "imap.mail.me.com".into(),
+                imap_port: 993,
+                smtp_host: "smtp.mail.me.com".into(),
+                smtp_port: 587,
+                enabled: true,
+            },
+        ];
+        let rt = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(rt.ai.connections, c.ai.connections);
+        assert_eq!(rt.vault, c.vault);
+        assert_eq!(rt.mail.accounts, c.mail.accounts);
+        assert_eq!(rt.feeds.mail.len(), 2);
+
+        // 3. Vault clamping guards out-of-range lock / clipboard durations.
+        let clamped = Config::parse("[vault]\nlock_minutes = 0\nclear_clipboard_secs = 999\n");
+        assert_eq!(clamped.vault.lock_minutes, 1);
+        assert_eq!(clamped.vault.clear_clipboard_secs, 120);
     }
 }

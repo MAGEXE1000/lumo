@@ -5,7 +5,7 @@
 use crate::apps::{self, App};
 use crate::util::{process_path, reg_delete, reg_delete_tree, reg_text, text};
 use crate::Post;
-use smooth_core::removal::{self, Entry, Remove};
+use lumo_core::removal::{self, Entry, Remove};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
@@ -1109,7 +1109,7 @@ fn json_escape(s: &str) -> String {
 }
 
 /// Serialize an `UninstallJob` + status/report file paths into a compact line-oriented manifest
-/// (zero serde dependency inside `smooth-platform`, trivial deterministic parsing).
+/// (zero serde dependency inside `lumo-platform`, trivial deterministic parsing).
 fn serialize_helper_job(job: &UninstallJob, status_path: &Path, report_path: &Path) -> String {
     let mut lines = Vec::new();
     lines.push(format!("app_id={}", json_escape(&job.app_id)));

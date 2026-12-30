@@ -2,9 +2,9 @@
 //! 4-column tray app tile grid, quick open / context-menu / quit, and "What uses memory" shortcut.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::Island;
-use smooth_core::i18n::tr;
-use smooth_core::rect;
+use lumo_core::config::Island;
+use lumo_core::i18n::tr;
+use lumo_core::rect;
 
 const W: f32 = 368.0;
 const PAD: f32 = 16.0;
@@ -62,7 +62,7 @@ pub fn draw(ui: &mut Ui) {
     pr.cut_left(6.0);
     ui.text(pin_lbl, pr, 13.0, 700, c.text);
     ui.spot(pin_r, pin_lbl, 16.0, Act::Open(What::Quick(Quick::Tray)));
-    ui.enter_heading("bg:hdr:title", tr("In background"), head, 17.5, 700, c.text, smooth_compose::Align::Left);
+    ui.enter_heading("bg:hdr:title", tr("In background"), head, 17.5, 700, c.text, lumo_compose::Align::Left);
     a.cut_top(12.0);
 
     // Bottom "What uses memory" navigation card (morphs cleanly to Memory panel).
@@ -108,7 +108,7 @@ pub fn body(ui: &mut Ui) {
             ui.p.text(
                 &name,
                 rect(cell.x, tile.bottom() + 5.0, cell.w, 30.0),
-                smooth_compose::TextStyle { size: 11.8, weight: 600, align: smooth_compose::Align::Center, color: c.dim, wrap: true },
+                lumo_compose::TextStyle { size: 11.8, weight: 600, align: lumo_compose::Align::Center, color: c.dim, wrap: true },
             );
             let s = ui.spot(cell.inset(1.0, 1.0), &name, 16.0, Act::Tray(i));
             s.alt = Act::TrayMenu(i);

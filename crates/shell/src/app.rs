@@ -8,21 +8,21 @@ use crate::surface::{Place, Poke, LEAP};
 use crate::update::Answer;
 use crate::views::topic;
 use crate::win::{self, Call, Ev};
-use smooth_compose::{Bitmap, Gfx};
-use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::Palette;
-use smooth_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MailAccountCfg, MotionSpeed, MotionStyle, NotifyAnchor, Seat, Theme};
-use smooth_core::edit::TextBox;
-use smooth_core::i18n::tr;
-use smooth_core::release::{Memory, News, Version};
-use smooth_core::stash::StashKind;
-use smooth_core::store::{self, KeptTimer};
-use smooth_core::tray_menu::{self, Foreground, MenuFocus};
-use smooth_core::usage::{self, Turn};
-use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, Speed, Style};
-use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
+use lumo_compose::{Bitmap, Gfx};
+use lumo_core::agents::{Agent, Phase};
+use lumo_core::color::Palette;
+use lumo_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MailAccountCfg, MotionSpeed, MotionStyle, NotifyAnchor, Seat, Theme};
+use lumo_core::edit::TextBox;
+use lumo_core::i18n::tr;
+use lumo_core::release::{Memory, News, Version};
+use lumo_core::stash::StashKind;
+use lumo_core::store::{self, KeptTimer};
+use lumo_core::tray_menu::{self, Foreground, MenuFocus};
+use lumo_core::usage::{self, Turn};
+use lumo_core::{rect, Rect};
+use lumo_motion::{Motion, Speed, Style};
+use lumo_platform as os;
+use lumo_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -99,6 +99,12 @@ pub enum Tick {
     GameDebounce,
     /// Fires the `island_absorb_pulse` welcome bounce right as a `ClipDrop` copy droplet lands.
     ClipAbsorb,
+    /// Polls GitHub Copilot OAuth Device Flow while `st.ai_device_flow` is active (cancelled immediately on finish).
+    CopilotDevicePoll,
+    /// Periodic idle auto-lock check for unlocked Password Vault (fires ONLY while `st.vault.unlocked`).
+    VaultAutoLock,
+    /// Clears the brief vault "Copied" confirmation hint and updates live TOTP countdown ONLY while `What::Vault` is open & unlocked.
+    VaultTotp,
 }
 
 struct TrayMenu {
@@ -248,9 +254,9 @@ pub struct App {
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
-    pub shots: smooth_core::stash::ShotOffers,
+    pub shots: lumo_core::stash::ShotOffers,
     /// What Windows shows the volume in, and whether the pill does it instead.
-    bubble: (isize, smooth_core::bubble::Bubble),
+    bubble: (isize, lumo_core::bubble::Bubble),
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
@@ -536,7 +542,7 @@ impl App {
         a.at(Tick::Minute, now);
         a.at(Tick::Look, now);
         if a.st.cfg.weather.town.is_some()
-            || matches!(a.st.cfg.bar.idle, smooth_core::config::PillIdle::Weather | smooth_core::config::PillIdle::DateWeather)
+            || matches!(a.st.cfg.bar.idle, lumo_core::config::PillIdle::Weather | lumo_core::config::PillIdle::DateWeather)
         {
             a.at(Tick::Weather, now);
         }
@@ -790,11 +796,12 @@ impl App {
         let now = Instant::now();
         let code_collapse = self.st.code.as_ref().and_then(|c| (!c.compact).then_some(c.copied_at? + Duration::from_millis(750)));
         let toast_end = self.st.toast.as_ref().filter(|t| !t.is_paused()).map(|t| t.until);
+        let undo_end = self.st.undo.as_ref().map(|u| u.until);
         let demo_call_end = self.st.live_call.as_ref().and_then(|c| c.demo_until);
         let demo_rec_end = self.st.live_recording.as_ref().and_then(|c| c.demo_until);
         let bright_end = self.st.brightness_osd.map(|(_, t)| t);
         let app_vol_end = self.st.app_vol_osd.as_ref().map(|o| o.until);
-        let ends = [self.st.volume_until, app_vol_end, bright_end, toast_end, self.st.code.as_ref().map(|c| c.until), code_collapse, self.st.shot.map(|s| s.until), demo_call_end, demo_rec_end];
+        let ends = [self.st.volume_until, app_vol_end, bright_end, undo_end, toast_end, self.st.code.as_ref().map(|c| c.until), code_collapse, self.st.shot.map(|s| s.until), demo_call_end, demo_rec_end];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -863,6 +870,9 @@ impl App {
                 }
                 if self.st.brightness_osd.is_some_and(|(_, t)| t <= now) {
                     self.st.brightness_osd = None;
+                }
+                if self.st.undo.as_ref().is_some_and(|u| u.until <= now) {
+                    self.expire_undo();
                 }
                 if self.st.toast.as_ref().is_some_and(|t| !t.is_paused() && t.until <= now) {
                     self.advance_toast();
@@ -978,7 +988,7 @@ impl App {
                 self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
             }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
-                let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
+                let now = lumo_platform::agents::root().and_then(|r| lumo_platform::agents::stamp(&r));
                 if now != self.agents_at {
                     self.agents_at = now;
                     jobs::agents(&self.link);
@@ -1078,11 +1088,15 @@ impl App {
                 }
             }
             Tick::AiStatus => {
-                let want = self.panel() == Some(&What::Widget(Island::Ai))
-                    || (self.visible && !self.game && self.st.cfg.bar.order.contains(&Island::Ai));
+                let want = matches!(self.panel(), Some(What::Ai | What::Accounts | What::Widget(Island::Ai)))
+                    || (self.visible && !self.game && (self.st.cfg.bar.order.contains(&Island::Ai) || self.st.cfg.ai.show_island));
                 if want {
                     jobs::ai_status(&self.link);
-                    self.after(Tick::AiStatus, 2000);
+                    let conns = self.st.cfg.ai.effective_connections();
+                    if !conns.is_empty() {
+                        jobs::poll_ai_accounts(&self.link, conns, false);
+                    }
+                    self.after(Tick::AiStatus, if self.st.ai_any_working { 2000 } else { 5000 });
                 }
             }
             Tick::Lyrics => {
@@ -1118,6 +1132,32 @@ impl App {
                 }
                 if let Some(next) = self.pending_clip_absorb.iter().map(|x| x.2).min() {
                     self.at(Tick::ClipAbsorb, next);
+                }
+            }
+            Tick::CopilotDevicePoll => {
+                if let Some(df) = self.st.ai_device_flow.clone() {
+                    jobs::copilot_device_poll(&self.link, df.account_id, df.label, df.device_code);
+                }
+            }
+            Tick::VaultAutoLock => {
+                if self.st.vault.unlocked {
+                    let limit = Duration::from_secs(self.st.cfg.vault.lock_minutes.max(1) as u64 * 60);
+                    if self.st.vault.last_activity.elapsed() >= limit {
+                        self.lock_vault();
+                    } else {
+                        let left = limit.saturating_sub(self.st.vault.last_activity.elapsed());
+                        self.after(Tick::VaultAutoLock, left.as_millis().clamp(1000, 60_000) as u64);
+                    }
+                }
+            }
+            Tick::VaultTotp => {
+                let now = Instant::now();
+                if self.st.vault.copied_hint.as_ref().is_some_and(|(_, t)| *t <= now) {
+                    self.st.vault.copied_hint = None;
+                }
+                if self.panel() == Some(&What::Vault) && self.st.vault.unlocked {
+                    self.dirty |= topic::VIEW;
+                    self.later(Tick::VaultTotp, 1000);
                 }
             }
         }
@@ -1342,7 +1382,7 @@ impl App {
                 match new {
                     Some(p) => {
                         if !st.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.0, &p)) {
-                            let tint = smooth_core::color::accent(&p.rgba());
+                            let tint = lumo_core::color::accent(&p.rgba());
                             st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
                         }
                     }
@@ -1811,6 +1851,181 @@ impl App {
                     self.limits();
                 }
             }
+            Msg::AiAccountsPolled(statuses, plans, any_working) => {
+                self.st.ai_accounts_status = statuses;
+                self.st.ai_any_working = any_working || self.st.ai_status.any_working;
+                if !plans.is_empty() {
+                    let mut merged = self.st.accounts.clone();
+                    merged.extend(plans);
+                    merged = usage::merge(merged);
+                    if merged != self.st.accounts {
+                        self.st.accounts = merged;
+                        self.limits();
+                    }
+                }
+                self.dirty |= topic::LIMITS | topic::PILL | topic::VIEW;
+            }
+            Msg::CopilotDeviceStarted { account_id, label, res } => match res {
+                Ok(flow) => {
+                    let _ = self.copy(&flow.user_code);
+                    let uri = flow.verification_uri.clone();
+                    let interval = flow.interval_secs.max(5);
+                    self.st.ai_device_flow = Some(DeviceFlowState {
+                        account_id,
+                        label,
+                        user_code: flow.user_code.clone(),
+                        verification_uri: flow.verification_uri,
+                        device_code: flow.device_code,
+                        interval_secs: interval,
+                        status_msg: tr("Code copied — paste in browser to authorize").into(),
+                    });
+                    util::thread("copilot-auth-url", move || {
+                        let _ = util::open(&uri);
+                    });
+                    self.later(Tick::CopilotDevicePoll, interval * 1000);
+                    self.dirty |= topic::VIEW;
+                }
+                Err(e) => {
+                    if let Some(d) = &mut self.st.ai_connect {
+                        d.error = Some(e);
+                    }
+                    self.st.ai_device_flow = None;
+                    self.dirty |= topic::VIEW;
+                }
+            },
+            Msg::CopilotDevicePolled { account_id, label, status } => {
+                use os::ai_accounts::DevicePollStatus as S;
+                match status {
+                    S::Pending => {
+                        let secs = self.st.ai_device_flow.as_ref().map_or(5, |d| d.interval_secs).max(5);
+                        self.later(Tick::CopilotDevicePoll, secs * 1000);
+                    }
+                    S::SlowDown(secs) => {
+                        let secs = secs.max(10);
+                        if let Some(df) = &mut self.st.ai_device_flow {
+                            df.interval_secs = secs;
+                        }
+                        self.later(Tick::CopilotDevicePoll, secs * 1000);
+                    }
+                    S::Authorized { access_token, handle } => {
+                        self.cancel(Tick::CopilotDevicePoll);
+                        self.st.ai_device_flow = None;
+                        self.st.ai_connect = None;
+                        let _ = os::ai_accounts::save_token(&account_id, &label, &access_token);
+                        let acct = lumo_core::config::AiAccount {
+                            id: account_id.clone(),
+                            provider: lumo_core::config::AiProvider::Copilot,
+                            label: if label.is_empty() { "GitHub Copilot".into() } else { label },
+                            handle,
+                            auth: lumo_core::config::AiAuthKind::GitHubDevice,
+                            endpoint: String::new(),
+                            enabled: true,
+                        };
+                        self.set(|c| {
+                            c.ai.show_island = true;
+                            c.ai.connections.retain(|a| a.id != acct.id);
+                            c.ai.connections.push(acct);
+                        });
+                        let conns = self.st.cfg.ai.effective_connections();
+                        jobs::poll_ai_accounts(&self.link, conns, true);
+                        self.say("GitHub Copilot", tr("Connected"));
+                        self.dirty |= topic::LIMITS | topic::VIEW;
+                    }
+                    S::Expired => {
+                        self.cancel(Tick::CopilotDevicePoll);
+                        self.st.ai_device_flow = None;
+                        if let Some(d) = &mut self.st.ai_connect {
+                            d.error = Some(tr("Device code expired — try again").into());
+                        }
+                        self.dirty |= topic::VIEW;
+                    }
+                    S::Denied => {
+                        self.cancel(Tick::CopilotDevicePoll);
+                        self.st.ai_device_flow = None;
+                        if let Some(d) = &mut self.st.ai_connect {
+                            d.error = Some(tr("Authorization was cancelled").into());
+                        }
+                        self.dirty |= topic::VIEW;
+                    }
+                    S::Error(e) => {
+                        self.cancel(Tick::CopilotDevicePoll);
+                        self.st.ai_device_flow = None;
+                        if let Some(d) = &mut self.st.ai_connect {
+                            d.error = Some(e);
+                        }
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Msg::ProtonCliDetected(avail) => {
+                self.st.vault.proton_cli_available = avail;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::VaultSynced { account_id, res } => {
+                self.st.vault.syncing = false;
+                self.st.vault.last_activity = Instant::now();
+                match res {
+                    Ok(items) => {
+                        self.st.vault.items.retain(|it| it.account_id != account_id);
+                        self.st.vault.items.extend(items);
+                        self.st.vault.unlocked = true;
+                        self.st.vault.error = None;
+                        self.st.vault.two_factor_account = None;
+                        self.st.vault.unlock_target = None;
+                        self.st.vault.adding = None;
+                        self.st.drafts.remove(&Field::VaultPassword);
+                        self.st.drafts.remove(&Field::Vault2FA);
+                        self.st.drafts.remove(&Field::VaultApiSecret);
+                        let mins = self.st.cfg.vault.lock_minutes.max(1) as u64;
+                        self.after(Tick::VaultAutoLock, mins * 60_000);
+                        if self.panel() == Some(&What::Vault) {
+                            self.later(Tick::VaultTotp, 1000);
+                        }
+                    }
+                    Err(os::vault::VaultError::TwoFactorRequired(providers)) => {
+                        self.st.vault.two_factor_account = Some((account_id, providers));
+                        self.st.vault.error = Some(tr("Enter your two-factor code").into());
+                        self.set_field(Some(Field::Vault2FA));
+                    }
+                    Err(e) => {
+                        self.st.vault.error = Some(e.to_string());
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::VaultImported { account_id, label, res } => {
+                self.st.vault.syncing = false;
+                self.st.vault.last_activity = Instant::now();
+                match res {
+                    Ok(items) => {
+                        let acct = lumo_core::config::VaultAccount {
+                            id: account_id.clone(),
+                            provider: lumo_core::config::VaultProvider::ProtonPass,
+                            label: if label.is_empty() { "Proton Pass".into() } else { label },
+                            email: self.st.draft(Field::VaultEmail).trim().to_string(),
+                            server_url: String::new(),
+                            auth: lumo_core::config::VaultAuthKind::ProtonEncryptedImport,
+                            enabled: true,
+                        };
+                        self.set(|c| {
+                            c.vault.accounts.retain(|a| a.id != acct.id);
+                            c.vault.accounts.push(acct);
+                        });
+                        self.st.vault.items.retain(|it| it.account_id != account_id);
+                        self.st.vault.items.extend(items);
+                        self.st.vault.unlocked = true;
+                        self.st.vault.adding = None;
+                        self.st.vault.error = None;
+                        let mins = self.st.cfg.vault.lock_minutes.max(1) as u64;
+                        self.after(Tick::VaultAutoLock, mins * 60_000);
+                        self.say("Proton Pass", tr("Imported"));
+                    }
+                    Err(e) => {
+                        self.st.vault.error = Some(e.to_string());
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
             Msg::Lyrics(res) => {
                 if res.gen == st.lyrics_gen && res.key == st.lyrics_key {
                     st.lyrics_loading = false;
@@ -1829,7 +2044,7 @@ impl App {
                 } else {
                     HashMap::new()
                 };
-                let accent = accent.unwrap_or(smooth_core::color::rgb(0x38bdf8));
+                let accent = accent.unwrap_or(lumo_core::color::rgb(0x38bdf8));
                 let glass = !self.walls.is_empty();
                 let changed = accent != st.accent || glass;
                 if changed {
@@ -1865,9 +2080,9 @@ impl App {
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
-        smooth_core::i18n::set_language(smooth_core::i18n::resolve(&cfg.general.language, sys.language));
-        smooth_core::i18n::set_typed(&util::typed_languages());
-        self.gfx.shared.set_locale(smooth_core::i18n::tag());
+        lumo_core::i18n::set_language(lumo_core::i18n::resolve(&cfg.general.language, sys.language));
+        lumo_core::i18n::set_typed(&util::typed_languages());
+        self.gfx.shared.set_locale(lumo_core::i18n::tag());
         let dark = match cfg.look.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -1889,9 +2104,9 @@ impl App {
         };
         let custom_accent = match cfg.look.accent.as_str() {
             "" => None,
-            "windows" => sys.accent.map(smooth_core::color::rgb),
+            "windows" => sys.accent.map(lumo_core::color::rgb),
             "wallpaper" => Some(self.st.accent),
-            hex => smooth_core::color::Color::parse(hex),
+            hex => lumo_core::color::Color::parse(hex),
         };
         self.st.pal = Palette::for_theme_with_accent(dark, cfg.look.color_theme, custom_accent, cfg.look.tint, pack, cfg.look.outline);
     }
@@ -1924,14 +2139,14 @@ impl App {
         let now = Instant::now();
         let make_live = |a: &os::privacy::Activity, started: Instant, dismissed: bool| -> LiveCall {
             let kind = match a.kind {
-                os::privacy::ActivityKind::Party => smooth_core::live::CallKind::Party,
-                os::privacy::ActivityKind::VoiceCall => smooth_core::live::CallKind::VoiceCall,
-                os::privacy::ActivityKind::VideoCall => smooth_core::live::CallKind::VideoCall,
-                os::privacy::ActivityKind::Recording => smooth_core::live::CallKind::Recording,
+                os::privacy::ActivityKind::Party => lumo_core::live::CallKind::Party,
+                os::privacy::ActivityKind::VoiceCall => lumo_core::live::CallKind::VoiceCall,
+                os::privacy::ActivityKind::VideoCall => lumo_core::live::CallKind::VideoCall,
+                os::privacy::ActivityKind::Recording => lumo_core::live::CallKind::Recording,
             };
-            let color = smooth_core::live::activity_color(&a.key, &a.name, a.is_recording());
+            let color = lumo_core::live::activity_color(&a.key, &a.name, a.is_recording());
             let detail = kind.status_label().to_string();
-            let info = smooth_core::live::CallInfo { key: a.icon_key.clone(), app: a.name.clone(), detail, kind, color, camera: a.camera };
+            let info = lumo_core::live::CallInfo { key: a.icon_key.clone(), app: a.name.clone(), detail, kind, color, camera: a.camera };
             LiveCall { info, activity: a.clone(), started, dismissed, demo_until: None }
         };
 
@@ -1977,7 +2192,7 @@ impl App {
                             app: ended.info.app.clone(),
                             aumid: String::new(),
                             title: format!("{} ended", ended.info.app),
-                            body: format!("Duration {}", smooth_core::date::countdown(secs)),
+                            body: format!("Duration {}", lumo_core::date::countdown(secs)),
                             at: util::now(),
                             face: None,
                             link: None,
@@ -2199,7 +2414,7 @@ impl App {
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| {
-            let mended = smooth_core::tasks::mend(v, &st.shortcuts, &apps);
+            let mended = lumo_core::tasks::mend(v, &st.shortcuts, &apps);
             os::apps::dedup_pins(&mended, &st.shortcuts, &st.apps)
         };
         let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
@@ -2215,7 +2430,7 @@ impl App {
             return;
         }
         let mut changed = false;
-        let resolved: Vec<smooth_core::config::Space> = self
+        let resolved: Vec<lumo_core::config::Space> = self
             .st
             .cfg
             .spaces
@@ -2252,17 +2467,17 @@ impl App {
         let mut owner = HashMap::new();
         for w in &list {
             let id = os::apps::match_window_to_pin(w, &pins, &st.shortcuts, &st.apps)
-                .unwrap_or_else(|| smooth_core::tasks::match_window(&w.aumid, &w.exe, &pins, &st.shortcuts, &apps));
+                .unwrap_or_else(|| lumo_core::tasks::match_window(&w.aumid, &w.exe, &pins, &st.shortcuts, &apps));
             owner.insert(w.hwnd, id);
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
         if st.cfg.bar.pins.is_none() && self.pins_were != pins {
             // The taskbar's pins arrive after the first look at the windows, and again with better ids. An arrangement
             // of one's own is in the settings.
-            smooth_core::tasks::pins_first(&mut st.order, &pins);
+            lumo_core::tasks::pins_first(&mut st.order, &pins);
             self.pins_were.clone_from(&pins);
         }
-        let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
+        let tasks = lumo_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
         let open_unique: std::collections::HashSet<&str> = list
             .iter()
             .filter(|w| !w.minimized)
@@ -2275,7 +2490,7 @@ impl App {
                 jobs::describe(&self.link, id.clone());
             }
         }
-        for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
+        for t in lumo_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
             // Its picture was looked for while there was no window to ask.
             self.to.loader.load(t.id.clone(), t.windows.first().copied());
         }
@@ -2456,7 +2671,9 @@ impl App {
         let toast = in_pill && st.toast.as_ref().is_some_and(|t| t.shot_id.is_none() && t.active(now));
         let live = st.cfg.alerts.keep_live_visible && st.active_live().is_some();
         let app_vol = has_pill && st.app_vol_osd.as_ref().is_some_and(|o| o.until > now);
-        (has_pill && (app_vol || st.volume_until.is_some_and(|t| t > now) || st.brightness_level().is_some())) || !full && (toast || code || live)
+        let undo = has_pill && st.undo.as_ref().is_some_and(|u| u.active(now));
+        let shelf_drag = has_pill && st.drag_over_shelf;
+        (has_pill && (app_vol || st.volume_until.is_some_and(|t| t > now) || st.brightness_level().is_some())) || !full && (toast || code || live || undo || shelf_drag)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -2713,6 +2930,31 @@ impl App {
             What::Background => {
                 jobs::background(&self.link, self.st.tray.clone());
             }
+            What::Ai | What::Widget(Island::Ai) => {
+                jobs::ai_status(&self.link);
+                let conns = self.st.cfg.ai.effective_connections();
+                if !conns.is_empty() {
+                    jobs::poll_ai_accounts(&self.link, conns, true);
+                }
+                self.after(Tick::Limits, 0);
+                self.after(Tick::AiStatus, 2500);
+            }
+            What::Accounts => {
+                jobs::detect_proton_cli(&self.link);
+                let conns = self.st.cfg.ai.effective_connections();
+                if !conns.is_empty() {
+                    jobs::poll_ai_accounts(&self.link, conns, false);
+                }
+            }
+            What::Vault => {
+                self.st.vault.last_activity = Instant::now();
+                self.st.vault.error = None;
+                jobs::detect_proton_cli(&self.link);
+                if self.st.vault.unlocked {
+                    self.set_field(Some(Field::VaultSearch));
+                    self.later(Tick::VaultTotp, 1000);
+                }
+            }
             What::Mail => {
                 self.st.mail.error = None;
                 if self.st.mail_accounts().is_empty() {
@@ -2757,10 +2999,6 @@ impl App {
             What::Widget(Island::Wallpaper) => {
                 self.wallpaper();
                 jobs::wallpapers(&self.link);
-            }
-            What::Widget(Island::Ai) => {
-                self.after(Tick::Limits, 0);
-                self.after(Tick::AiStatus, 0);
             }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -2847,6 +3085,16 @@ impl App {
         }
         if p.what == What::Uninstall && self.st.uninstall.as_ref().is_none_or(|u| !u.running) {
             self.st.uninstall = None;
+        }
+        if p.what == What::Vault {
+            self.st.vault.revealed_id = None;
+            self.st.drafts.remove(&Field::VaultPassword);
+            self.st.drafts.remove(&Field::Vault2FA);
+            self.st.drafts.remove(&Field::VaultApiSecret);
+            self.cancel(Tick::VaultTotp);
+        }
+        if matches!(p.what, What::Ai | What::Accounts) {
+            self.st.drafts.remove(&Field::AiSecret);
         }
         if matches!(p.what, What::Settings(_)) {
             self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::WALL_PRESET));
@@ -3049,7 +3297,7 @@ impl App {
         }
         let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
         if self.st.cfg.alerts.codes {
-            if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
+            if let Some(d) = lumo_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
                 self.keep(StashKind::Code { code: d.clone(), from: from.clone() });
                 self.st.code = Some(Code { digits: d, from, copied: false, copied_at: None, compact: false, until: Instant::now() + CODE });
@@ -3101,7 +3349,7 @@ impl App {
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
-        let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
+        let n = notify::Note { id: 0, app: lumo_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
         self.enqueue_toast(Toast::new(n, Duration::from_secs(self.st.cfg.alerts.seconds as u64), To::Sender), false);
         crate::uia::announce(self, &format!("{title} {body}"));
     }
@@ -3222,7 +3470,7 @@ impl App {
                 match t {
                     Turn::NearlyOut if w.resets_at > now => self.say(
                         &format!("{name}: {}", tr("limit nearly used up")),
-                        &format!("{what}: {}, {}", limit(w.used), tr("resets in {}").replace("{}", &smooth_core::i18n::span(w.resets_at - now))),
+                        &format!("{what}: {}, {}", limit(w.used), tr("resets in {}").replace("{}", &lumo_core::i18n::span(w.resets_at - now))),
                     ),
                     Turn::NearlyOut => self.say(&format!("{name}: {}", tr("limit nearly used up")), &format!("{what}: {}", limit(w.used))),
                     Turn::Fresh => self.say(&format!("{name}: {}", tr("limit is back")), &what),
@@ -3235,7 +3483,7 @@ impl App {
         let was = std::mem::replace(&mut self.st.agents, now);
         self.dirty |= topic::APPS | topic::PILL;
         let (Some(was), Some(now)) = (was, &self.st.agents) else { return };
-        let mut news = smooth_core::agents::news(&was, now);
+        let mut news = lumo_core::agents::news(&was, now);
         news.retain(|a| a.phase.wanted(self.st.cfg.alerts.agents));
         let Some(a) = news.into_iter().max_by_key(|a| (a.phase.waits(), a.phase == Phase::Failed)).cloned() else { return };
         let app = self.st.t3().map_or(String::new(), |a| a.id.clone());
@@ -3372,7 +3620,7 @@ impl App {
         unsafe {
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
         }
-        let len = smooth_core::i18n::exact(t.total);
+        let len = lumo_core::i18n::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
         self.dirty |= topic::TIMER;
     }
@@ -3439,7 +3687,7 @@ impl App {
         }
         if was.weather.town != now.weather.town
             || (was.bar.idle != now.bar.idle
-                && matches!(now.bar.idle, smooth_core::config::PillIdle::Weather | smooth_core::config::PillIdle::DateWeather)
+                && matches!(now.bar.idle, lumo_core::config::PillIdle::Weather | lumo_core::config::PillIdle::DateWeather)
                 && self.st.current_weather.is_none())
         {
             if was.weather.town != now.weather.town {
@@ -3776,6 +4024,7 @@ impl App {
         if panel != Some(What::Disk) {
             self.st.disk_report = None;
         }
+        self.st.release_shelf_icons_if_empty();
         if panel.is_none() {
             let mut keep: std::collections::HashSet<String> = self.st.tasks.iter().map(|t| t.id.clone()).collect();
             for id in self.st.cfg.bar.icons.values() {
@@ -3913,7 +4162,7 @@ impl App {
         for m in messages {
             let is_new = self.seen_mail_otp_uids.insert(m.uid);
             if is_new && m.unread && self.st.cfg.alerts.codes && found.is_none() {
-                if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", m.subject, m.snippet)) {
+                if let Some(d) = lumo_core::codes::find(&format!("{}\n{}", m.subject, m.snippet)) {
                     let from = if !m.from_name.trim().is_empty() { m.from_name.clone() } else { m.subject.clone() };
                     found = Some((d, from));
                 }
@@ -4301,10 +4550,23 @@ impl App {
                         os::mail::Provider::Fastmail => "fastmail",
                         os::mail::Provider::Custom => "custom",
                     };
-                    let entry = MailAccountCfg { email: acct.email.clone(), host: acct.host, port: acct.port, provider: prov.into() };
+                    let entry = MailAccountCfg { email: acct.email.clone(), host: acct.host.clone(), port: acct.port, provider: prov.into() };
+                    let multi = lumo_core::config::MailAccount {
+                        id: format!("mail:{}", acct.email.trim().to_ascii_lowercase()),
+                        provider: prov.into(),
+                        label: acct.email.split('@').next().unwrap_or(&acct.email).to_string(),
+                        email: acct.email.clone(),
+                        imap_host: acct.host,
+                        imap_port: acct.port,
+                        smtp_host: String::new(),
+                        smtp_port: 587,
+                        enabled: true,
+                    };
                     self.set(|c| {
                         c.feeds.mail.retain(|a| !a.email.eq_ignore_ascii_case(&entry.email));
                         c.feeds.mail.push(entry);
+                        c.mail.accounts.retain(|a| !a.email.eq_ignore_ascii_case(&multi.email));
+                        c.mail.accounts.push(multi);
                     });
                     self.st.mail.setup = false;
                     self.st.drafts.remove(&Field::MailPassword);
@@ -4520,6 +4782,117 @@ impl App {
         self.after(Tick::Windows, 200);
     }
 
+    /// Lock the native Password Vault immediately, zeroizing all decrypted secrets in RAM
+    /// and trimming process working set so locked vaults use 0 KB of secret memory.
+    pub fn lock_vault(&mut self) {
+        self.cancel(Tick::VaultAutoLock);
+        self.cancel(Tick::VaultTotp);
+        self.st.vault.lock();
+        self.st.drafts.remove(&Field::VaultPassword);
+        self.st.drafts.remove(&Field::Vault2FA);
+        self.st.drafts.remove(&Field::VaultApiSecret);
+        util::trim_memory();
+        self.dirty |= topic::VIEW;
+    }
+
+    /// Arm the 4.5-second Undo toast (`Pill::Undo` + `Ctrl+Z`).
+    /// If a previous clipboard Undo toast held deferred image deletions, clean up those orphaned
+    /// stash pictures immediately before replacing it.
+    pub fn arm_undo(&mut self, kind: UndoKind, label: impl Into<String>) {
+        self.cleanup_replaced_undo();
+        let toast = UndoToast::new(kind, label, Instant::now());
+        self.st.undo = Some(toast);
+        self.dirty |= topic::PILL | topic::VIEW;
+    }
+
+    /// Expire the active Undo toast cleanly after 4.5 s (zero background polling once cleared).
+    pub fn expire_undo(&mut self) {
+        self.cleanup_replaced_undo();
+        self.dirty |= topic::PILL | topic::VIEW;
+    }
+
+    /// Dismiss the active Undo toast immediately without restoring.
+    pub fn dismiss_undo(&mut self) {
+        self.expire_undo();
+    }
+
+    fn cleanup_replaced_undo(&mut self) {
+        let Some(prev) = self.st.undo.take() else { return };
+        if let UndoKind::Clipboard(items) = prev.kind {
+            let ours = file("stash");
+            let mut stale = Vec::new();
+            for item in items {
+                if let lumo_core::stash::StashKind::Image(p) = item.kind {
+                    let still_used = self.st.stash.items.iter().any(|cur| matches!(&cur.kind, lumo_core::stash::StashKind::Image(cp) if cp == &p));
+                    if !still_used && std::path::Path::new(&p).starts_with(&ours) {
+                        stale.push(p);
+                    }
+                }
+            }
+            if !stale.is_empty() {
+                self.forget_pictures(stale);
+            }
+        }
+    }
+
+    /// Restore the items snapshotted in `st.undo` (`Ctrl+Z` or clicking Undo on `Pill::Undo`).
+    pub fn perform_undo(&mut self) {
+        let Some(toast) = self.st.undo.take() else { return };
+        if !toast.active(Instant::now()) {
+            return;
+        }
+        match toast.kind {
+            UndoKind::Clipboard(items) => {
+                let restored_kinds: Vec<_> = items.iter().map(|i| i.kind.clone()).collect();
+                self.clip_delete_guard.forget(&restored_kinds);
+                for item in items.into_iter().rev() {
+                    if !self.st.stash.items.iter().any(|cur| cur.id == item.id || cur.kind == item.kind) {
+                        self.st.stash.items.insert(0, item);
+                    }
+                }
+                self.st.clips = self.st.stash.find(self.st.draft(Field::Clips), self.st.sort);
+                self.unsaved.stash = true;
+                self.later(Tick::Save, 250);
+                self.dirty |= topic::LISTS | topic::PILL | topic::VIEW;
+            }
+            UndoKind::Todos(todos) => {
+                for todo in todos.into_iter().rev() {
+                    self.st.todos.insert(0, todo);
+                }
+                self.unsaved.todos = true;
+                self.later(Tick::Save, 250);
+                self.dirty |= topic::LISTS | topic::PILL | topic::VIEW;
+            }
+            UndoKind::Note(note) => {
+                let id = note.id;
+                if !self.st.quick_notes.iter().any(|n| n.id == id) {
+                    self.st.quick_notes.insert(0, note);
+                }
+                self.st.active_note = Some(id);
+                self.load_note_drafts();
+                self.unsaved.notes = true;
+                self.later(Tick::Save, 250);
+                self.dirty |= topic::LISTS | topic::EDIT | topic::PILL | topic::VIEW;
+            }
+            UndoKind::Shelf(items) => {
+                for item in items.into_iter().rev() {
+                    let key = item.dedup_key();
+                    if !self.st.shelf.iter().any(|cur| cur.dedup_key() == key) {
+                        self.st.shelf.insert(0, item);
+                    }
+                }
+                if self.st.shelf.len() > SHELF_CAP {
+                    self.st.shelf.truncate(SHELF_CAP);
+                }
+                self.dirty |= topic::LISTS | topic::PILL | topic::VIEW;
+            }
+        }
+        // Crisp spring pop on the center pill confirming restoration.
+        for s in &self.screens {
+            s.absorb_pulse(Island::Pill, self.motion);
+        }
+    }
+
     // For the parts of the program that live in other files.
 
     pub fn link_host(&self) -> isize {
@@ -4688,16 +5061,16 @@ mod tests {
     #[test]
     fn clipboard_single_store_delete_and_recapture_guard_never_resurrect() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        st.stash.push(smooth_core::stash::StashKind::Text("first".into()), 10, None);
-        st.stash.push(smooth_core::stash::StashKind::Text("second".into()), 20, None);
-        st.stash.push(smooth_core::stash::StashKind::Text("third".into()), 30, None);
-        let ids: Vec<u64> = st.stash.find("", smooth_core::stash::Sort::All);
+        st.stash.push(lumo_core::stash::StashKind::Text("first".into()), 10, None);
+        st.stash.push(lumo_core::stash::StashKind::Text("second".into()), 20, None);
+        st.stash.push(lumo_core::stash::StashKind::Text("third".into()), 30, None);
+        let ids: Vec<u64> = st.stash.find("", lumo_core::stash::Sort::All);
         assert_eq!(ids.len(), 3);
 
         // Single delete removes immediately from the sole authoritative store.
         let removed_kind = st.stash.get(ids[0]).unwrap().kind.clone();
         st.stash.remove(ids[0]);
-        assert_eq!(st.stash.find("", smooth_core::stash::Sort::All).len(), 2);
+        assert_eq!(st.stash.find("", lumo_core::stash::Sort::All).len(), 2);
 
         // Stray duplicate WM_CLIPBOARDUPDATE right after delete is suppressed; intentional re-copy later succeeds.
         let t0 = Instant::now();
@@ -4707,10 +5080,40 @@ mod tests {
         assert!(!guard.should_suppress(&removed_kind, t0 + Duration::from_secs(2)));
 
         // Select-All delete leaves zero items with no secondary clip_history fallback to resurrect them.
-        for id in st.stash.find("", smooth_core::stash::Sort::All) {
+        for id in st.stash.find("", lumo_core::stash::Sort::All) {
             st.stash.remove(id);
         }
         assert!(st.stash.items.is_empty());
-        assert!(st.stash.find("", smooth_core::stash::Sort::All).is_empty());
+        assert!(st.stash.find("", lumo_core::stash::Sort::All).is_empty());
+    }
+
+    #[test]
+    fn undo_clipboard_restore_clears_delete_guard_and_restores_item() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let kind = lumo_core::stash::StashKind::Text("important snippet".into());
+        st.stash.push(kind.clone(), 100, None);
+        let removed = st.stash.items[0].clone();
+        st.stash.remove(removed.id);
+        assert!(st.stash.items.is_empty());
+
+        let t0 = Instant::now();
+        let mut guard = crate::clips::ClipDeleteGuard::default();
+        guard.record(kind.clone(), t0);
+        assert!(guard.should_suppress(&kind, t0 + Duration::from_millis(200)));
+
+        // Arming 4.5s UndoToast and executing restore clears delete guard + puts item back.
+        let toast = UndoToast::new(UndoKind::Clipboard(vec![removed.clone()]), "Deleted", t0);
+        assert!(toast.active(t0 + Duration::from_secs(4)));
+        assert!(!toast.active(t0 + Duration::from_secs(5)));
+        if let UndoKind::Clipboard(items) = toast.kind {
+            let kinds: Vec<_> = items.iter().map(|i| i.kind.clone()).collect();
+            guard.forget(&kinds);
+            for item in items {
+                st.stash.items.insert(0, item);
+            }
+        }
+        assert!(!guard.should_suppress(&kind, t0 + Duration::from_millis(200)));
+        assert_eq!(st.stash.items.len(), 1);
+        assert_eq!(st.stash.items[0].kind, kind);
     }
 }

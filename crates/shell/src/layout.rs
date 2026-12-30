@@ -2,10 +2,10 @@
 use crate::state::State;
 use crate::ui::Ctx;
 use crate::views::bar;
-use smooth_compose::painter::Shared;
-use smooth_core::config::{Edge, Island, NotifyAnchor};
-use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
-use smooth_core::{rect, Rect};
+use lumo_compose::painter::Shared;
+use lumo_core::config::{Edge, Island, NotifyAnchor};
+use lumo_core::layout::{fit_apps, grow, row, Item, Placed};
+use lumo_core::{rect, Rect};
 use std::cmp::Ordering;
 
 pub const MARGIN: f32 = 8.0;
@@ -24,7 +24,7 @@ pub fn strip(st: &State) -> f32 {
 /// or inserts it right after `Island::Pill` for older configs that omit `activity` from `order`.
 pub fn effective_order(st: &State, grown: Option<(Island, (f32, f32))>) -> Vec<Island> {
     let active = st.has_activity_pill() || grown.is_some_and(|(i, _)| i == Island::Activity);
-    if st.cfg.bar.order.contains(&Island::Activity) {
+    let mut order: Vec<Island> = if st.cfg.bar.order.contains(&Island::Activity) {
         if active {
             st.cfg.bar.order.clone()
         } else {
@@ -37,7 +37,21 @@ pub fn effective_order(st: &State, grown: Option<(Island, (f32, f32))>) -> Vec<I
             order.insert(at, Island::Activity);
         }
         order
+    };
+    // Dedicated animated AI Island: show when `cfg.ai.show_island` is enabled and any AI account
+    // or local agent is active (or when `What::Ai` / `What::Widget(Island::Ai)` is grown).
+    let show_ai = st.has_ai_island() || grown.is_some_and(|(i, _)| i == Island::Ai);
+    if !order.contains(&Island::Ai) && show_ai {
+        let at = order
+            .iter()
+            .position(|i| *i == Island::Activity)
+            .or_else(|| order.iter().position(|i| *i == Island::Pill))
+            .map_or(order.len(), |k| k + 1);
+        order.insert(at, Island::Ai);
+    } else if order.contains(&Island::Ai) && !st.cfg.ai.show_island && grown.is_none_or(|(i, _)| i != Island::Ai) {
+        order.retain(|i| *i != Island::Ai);
     }
+    order
 }
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`
@@ -312,9 +326,9 @@ pub fn toast(st: &State, ctx: Ctx, s: (f32, f32), bar_here: bool, bar_bounds: Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smooth_compose::Gfx;
+    use lumo_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {
@@ -327,9 +341,9 @@ mod tests {
         let original = islands(&st, &sh, &mut ctx, None);
         st.cfg.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(islands(&st, &sh, &mut ctx, None), original);
-        let mut icon = smooth_platform::tray::Icon::default();
+        let mut icon = lumo_platform::tray::Icon::default();
         icon.pin_key = "app:chat:1".into();
-        icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        icon.image = Some(lumo_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
         st.tray.push(icon);
         let shown = islands(&st, &sh, &mut ctx, None);
         assert!(shown.iter().any(|(i, r)| *i == Island::Tray && r.w > 0.0));

@@ -5,11 +5,11 @@ use super::home::ago;
 use crate::icons::BIG;
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::{Align, TextStyle};
-use smooth_core::color::Color;
-use smooth_core::i18n::{plural, tr};
-use smooth_core::stash::{Sort, StashItem, StashKind};
-use smooth_core::{rect, Rect};
+use lumo_compose::{Align, TextStyle};
+use lumo_core::color::Color;
+use lumo_core::i18n::{plural, tr};
+use lumo_core::stash::{Sort, StashItem, StashKind};
+use lumo_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
 const TOP: f32 = 44.0;
@@ -478,7 +478,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
         StashKind::Text(t) => match i.color() {
             Some(col) => {
                 ui.p.fill(a, 12.0, col);
-                let ink = if col.luminance() > 0.4 { smooth_core::color::Color::BLACK } else { smooth_core::color::Color::WHITE };
+                let ink = if col.luminance() > 0.4 { lumo_core::color::Color::BLACK } else { lumo_core::color::Color::WHITE };
                 ui.center(t.trim(), a, 22.0, 600, ink);
             }
             None if i.link().is_some() => {
@@ -523,7 +523,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
 }
 
 /// A picture as large as fits, but a small one is not blown up much.
-fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
+fn framed(ui: &Ui, b: &lumo_compose::Bitmap, a: Rect) {
     let (w, h) = (b.w as f32, b.h as f32);
     let k = (a.w / w).min(a.h / h).min(2.0);
     let r = a.center((w * k).round(), (h * k).round());

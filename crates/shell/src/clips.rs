@@ -10,15 +10,15 @@ use crate::take::{self, Load};
 use crate::ui::{g, Ui};
 use crate::views::{clips, topic};
 use crate::win;
-use smooth_compose::{Bitmap, ClipDropKind};
-use smooth_core::color::Color;
-use smooth_core::config::Island;
-use smooth_core::edit::TextBox;
-use smooth_core::i18n::tr;
-use smooth_core::rect;
-use smooth_core::stash::{is_shot, Picture, Sort, StashKind};
-use smooth_platform::image::Pixels;
-use smooth_platform::{apps, clipboard, keys, util, wins};
+use lumo_compose::{Bitmap, ClipDropKind};
+use lumo_core::color::Color;
+use lumo_core::config::Island;
+use lumo_core::edit::TextBox;
+use lumo_core::i18n::tr;
+use lumo_core::rect;
+use lumo_core::stash::{is_shot, Picture, Sort, StashKind};
+use lumo_platform::image::Pixels;
+use lumo_platform::{apps, clipboard, keys, util, wins};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -79,6 +79,11 @@ impl ClipDeleteGuard {
     pub fn should_suppress(&mut self, kind: &StashKind, now: Instant) -> bool {
         self.prune(now);
         self.recent.iter().any(|(k, _)| k == kind)
+    }
+
+    /// Clear restored items from the suppression guard when the user triggers Undo (`Ctrl+Z`).
+    pub fn forget(&mut self, kinds: &[StashKind]) {
+        self.recent.retain(|(k, _)| !kinds.contains(k));
     }
 
     fn prune(&mut self, now: Instant) {
@@ -166,33 +171,74 @@ impl App {
         self.forget_pictures(gone);
     }
     /// Delete one or more clipboard items from the single authoritative `st.stash` store on the
-    /// first try, suppressing any stray `WM_CLIPBOARDUPDATE` re-capture and persisting promptly.
+    /// first try, arming a 4.5s Undo toast (`Ctrl+Z`), suppressing any stray `WM_CLIPBOARDUPDATE`
+    /// re-capture, and persisting promptly.
     pub fn delete_clips(&mut self, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
         let now = Instant::now();
+        let mut removed_items = Vec::new();
         let mut gone = Vec::new();
         for &id in ids {
-            if let Some(item) = self.st.stash.get(id) {
+            if let Some(item) = self.st.stash.get(id).cloned() {
                 self.clip_delete_guard.record(item.kind.clone(), now);
+                removed_items.push(item);
             }
             self.st.clips_selected.remove(&id);
             gone.extend(self.st.stash.remove(id));
         }
+        if !removed_items.is_empty() {
+            let label = if removed_items.len() == 1 {
+                tr("Deleted").to_string()
+            } else {
+                lumo_core::i18n::plural(removed_items.len() as u64, "item deleted", "items deleted")
+            };
+            self.arm_undo(UndoKind::Clipboard(removed_items), label);
+        }
+        // Keep picture files on disk during the 4.5s Undo window when backed by an active Undo
+        // toast, OR clean up immediately if they aren't referenced by the Undo snapshot.
+        let keep_paths: std::collections::HashSet<String> = self
+            .st
+            .undo
+            .as_ref()
+            .and_then(|u| match &u.kind {
+                UndoKind::Clipboard(items) => Some(items),
+                _ => None,
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|i| match &i.kind {
+                StashKind::Image(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        gone.retain(|p| !keep_paths.contains(p));
         self.forget_pictures(gone);
     }
-    /// Clear all unpinned clipboard items from `st.stash` cleanly in one step.
+    /// Clear all unpinned clipboard items from `st.stash` cleanly in one step, arming 4.5s Undo.
     pub fn clear_clips(&mut self) {
         let now = Instant::now();
+        let mut removed_items = Vec::new();
         for item in &self.st.stash.items {
             if !item.pinned {
                 self.clip_delete_guard.record(item.kind.clone(), now);
+                removed_items.push(item.clone());
             }
         }
-        let gone = self.st.stash.clear();
+        let mut gone = self.st.stash.clear();
         self.st.clips_selecting = false;
         self.st.clips_selected.clear();
+        if !removed_items.is_empty() {
+            let label = if removed_items.len() == 1 {
+                tr("Deleted").to_string()
+            } else {
+                lumo_core::i18n::plural(removed_items.len() as u64, "item deleted", "items deleted")
+            };
+            self.arm_undo(UndoKind::Clipboard(removed_items), label);
+            // Defer removing image files owned by the active Undo snapshot until Undo expires.
+            gone.clear();
+        }
         self.forget_pictures(gone);
     }
     /// The list has changed, and these pictures are no longer in it.
@@ -449,9 +495,9 @@ impl App {
                 resolved
             }
         } else {
-            smooth_core::APP.into()
+            lumo_core::APP.into()
         };
-        let note = smooth_platform::notify::Note {
+        let note = lumo_platform::notify::Note {
             id: 0,
             app: app_label,
             aumid: snip_id,
@@ -531,8 +577,8 @@ impl App {
         let Some(item) = self.st.stash.get(id).cloned() else { return };
         let load = match &item.kind {
             StashKind::Text(t) | StashKind::Code { code: t, .. } => Load::Text(t.clone()),
-            StashKind::Files(f) => Load::Files(f.clone()),
-            StashKind::Image(p) => Load::Files(vec![p.clone()]),
+            StashKind::Files(f) => Load::Files(f.iter().map(std::path::PathBuf::from).collect()),
+            StashKind::Image(p) => Load::Files(vec![std::path::PathBuf::from(p)]),
         };
         // What hangs on the pointer: the picture, or a scrap with the text or the name on it.
         let face = item.face().and_then(|p| [BIG, "preview:"].iter().find_map(|k| self.st.icons.borrow().get(&format!("{k}{p}")).cloned().flatten()));
@@ -555,7 +601,7 @@ impl App {
                 None => {
                     let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
                     let c = ui.c;
-                    ui.p.fill(a, 13.0, if c.dark { smooth_core::color::rgb(0x26262b) } else { smooth_core::color::rgb(0xf6f6f8) });
+                    ui.p.fill(a, 13.0, if c.dark { lumo_core::color::rgb(0x26262b) } else { lumo_core::color::rgb(0xf6f6f8) });
                     let mut r = a.inset(7.0, 7.0);
                     clips::tile(&ui, &item, r.cut_left(30.0), 9.0);
                     r.cut_left(9.0);
@@ -575,6 +621,84 @@ impl App {
             self.dirty |= topic::PILL;
         }
         self.taking = Some(Taking { id, look: Bitmap::new(pw, ph, bgra), size: (w, h), face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
+        self.aside();
+        self.hang();
+        if self.run.hands_off || !take::start(&self.link, load) {
+            self.taken(false);
+        }
+    }
+    /// Start native Windows OLE drag-out for a single File Shelf item (`id`) or all items (`None`).
+    /// Keeps Lumo's 120Hz GPU floating card physics while `lumo_platform::drag` drives `DoDragDrop`.
+    pub fn take_out_shelf(&mut self, item_id: Option<u64>, scale: f32) {
+        let items: Vec<ShelfItem> = match item_id {
+            Some(id) => self.st.shelf.iter().find(|it| it.id == id).cloned().into_iter().collect(),
+            None => self.st.shelf.clone(),
+        };
+        if items.is_empty() {
+            return;
+        }
+        let paths: Vec<std::path::PathBuf> = items.iter().filter_map(|it| it.path.clone()).collect();
+        let load = if !paths.is_empty() {
+            Load::Files(paths)
+        } else {
+            let joined = items
+                .iter()
+                .filter_map(|it| it.url.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined.is_empty() {
+                return;
+            }
+            Load::Text(joined)
+        };
+        let label = if items.len() == 1 {
+            items[0].name.clone()
+        } else {
+            lumo_core::i18n::plural(items.len() as u64, "item", "items")
+        };
+        let w = (self.gfx.shared.measure(&label, 13.0, 600, None).0 + 62.0).clamp(108.0, 280.0);
+        let h = 44.0;
+        let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        let (st, monitor) = (&self.st, self.st.monitor);
+        let first_is_dir = items.len() == 1 && items[0].is_dir;
+        let first_is_url = items.len() == 1 && items[0].path.is_none();
+        let drawn = self.gfx.offscreen(pw, ph, scale, |p| {
+            let a = p.area();
+            let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
+            let c = ui.c;
+            ui.p.fill(a, 13.0, if c.dark { lumo_core::color::rgb(0x26262b) } else { lumo_core::color::rgb(0xf6f6f8) });
+            ui.p.stroke(a, 13.0, 1.0, c.line);
+            let mut r = a.inset(7.0, 7.0);
+            let icon_box = r.cut_left(30.0);
+            ui.p.fill(icon_box, 9.0, c.accent.alpha(0.18));
+            let gl = if items.len() > 1 {
+                g::SHELF
+            } else if first_is_dir {
+                g::FOLDER
+            } else if first_is_url {
+                g::LINK
+            } else {
+                g::FILE
+            };
+            ui.p.icon(gl, icon_box, 16.0, c.accent);
+            r.cut_left(9.0);
+            ui.text(&label, rect(r.x, r.y, r.w, r.h), 13.0, 600, c.text);
+            ui.out = Default::default();
+        });
+        let Ok(bgra) = drawn else { return };
+        win::capture(None);
+        // Return focus to the target application while dragging out of the Shelf.
+        self.close(true);
+        self.taking = Some(Taking {
+            id: 0,
+            look: Bitmap::new(pw, ph, bgra),
+            size: (w, h),
+            face: None,
+            at: self.pointer(),
+            when: Instant::now(),
+            speed: 0.0,
+            lean: 0.0,
+        });
         self.aside();
         self.hang();
         if self.run.hands_off || !take::start(&self.link, load) {

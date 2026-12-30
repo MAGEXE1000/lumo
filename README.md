@@ -112,7 +112,7 @@ Replacing a part of the system is only acceptable if it can never leave you with
 
 ## Getting it
 
-Download `lumo.exe` or `Lumo-Setup.exe` from the [latest release](https://github.com/MAGEXE1000/lumo/releases/latest). It is one file:
+Download standalone `lumo.exe` from the [latest release](https://github.com/MAGEXE1000/lumo/releases/latest). It is one single native file — no installer needed:
 
 ```
 lumo.exe --try        beside the Windows taskbar, no keys taken

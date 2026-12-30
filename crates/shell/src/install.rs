@@ -1,10 +1,10 @@
 //! Everything written outside the data folder: starting with Windows, the installed copy, and
 //! the connection to Claude Code. All of it belongs to the current user and can be undone.
 use crate::win::{call, Call};
-use smooth_core::i18n::tr;
-use smooth_core::store::write_atomic;
-use smooth_core::APP;
-use smooth_platform::{apps, taskbar, util};
+use lumo_core::i18n::tr;
+use lumo_core::store::write_atomic;
+use lumo_core::APP;
+use lumo_platform::{apps, taskbar, util};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -74,8 +74,34 @@ fn stop(file: &Path) -> Done {
     Err(wrong(tr("Lumo is still running")))
 }
 
+/// Parsed command-line options accepted alongside `--install`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallOpts {
+    /// Skip automatically spawning the installed `lumo.exe` after copying.
+    pub no_launch: bool,
+    /// Optional explicit override for Windows login autostart (`Some(true)` = enable, `Some(false)` = disable, `None` = preserve/migrate).
+    pub autostart: Option<bool>,
+}
+
+impl InstallOpts {
+    pub fn parse(args: &[String]) -> Self {
+        let mut opts = Self::default();
+        for a in args {
+            match a.as_str() {
+                "--no-launch" => opts.no_launch = true,
+                "--autostart" => opts.autostart = Some(true),
+                "--no-autostart" => opts.autostart = Some(false),
+                _ => {}
+            }
+        }
+        opts
+    }
+}
+
 /// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
-pub fn install() -> Done {
+/// Supports optional `--no-launch`, `--autostart`, and `--no-autostart` flags.
+pub fn install(args: &[String]) -> Done {
+    let opts = InstallOpts::parse(args);
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("lumo.exe"));
@@ -102,15 +128,26 @@ pub fn install() -> Done {
     for (k, v) in [("EstimatedSize", size), ("NoModify", 1), ("NoRepair", 1)] {
         util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, k, v)?;
     }
-    if from != to {
-        // Migrate legacy Smooth autostart seamlessly to Lumo.
-        let had_run = util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
-            || util::reg_text(HKEY_CURRENT_USER, RUN, LEGACY_APP).is_some();
-        util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
-        util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
-        if had_run {
+    // Always retire legacy Smooth autostart keys cleanly.
+    let had_run = util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+        || util::reg_text(HKEY_CURRENT_USER, RUN, LEGACY_APP).is_some();
+    util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
+    util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
+    match opts.autostart {
+        Some(true) => {
+            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+            util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        }
+        Some(false) => {
+            util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+            util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        }
+        None if from != to && had_run => {
             util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
         }
+        None => {}
+    }
+    if from != to && !opts.no_launch {
         Command::new(&to).spawn().map_err(wrong)?;
     }
     Ok(())
@@ -154,7 +191,7 @@ pub fn uninstall() -> Done {
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
         let _ = std::fs::remove_dir_all(util::data_dir());
     } else if ours {
-        smooth_core::store::forget(&util::data_dir());
+        lumo_core::store::forget(&util::data_dir());
     }
     ask(tr("Lumo has been removed."), MB_OK | MB_ICONINFORMATION);
     if exe() == to {
@@ -283,7 +320,7 @@ fn git_bash() -> Option<PathBuf> {
 pub fn claude_line() {
     let mut json = String::new();
     let _ = std::io::stdin().read_to_string(&mut json);
-    let plan = smooth_core::usage::claude(&json, util::now());
+    let plan = lumo_core::usage::claude(&json, util::now());
     if plan.is_some() {
         let _ = write_atomic(&crate::jobs::claude_file(), json.as_bytes());
     }
@@ -301,8 +338,8 @@ pub fn claude_line() {
         }
     }
     let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let ai = smooth_core::config::Config::load(&crate::app::file("config.toml")).ai;
-    let left = if ai.count == smooth_core::config::Count::Left { " left" } else { "" };
+    let ai = lumo_core::config::Config::load(&crate::app::file("config.toml")).ai;
+    let left = if ai.count == lumo_core::config::Count::Left { " left" } else { "" };
     let mut out = v.pointer("/model/display_name").and_then(|m| m.as_str()).unwrap_or("Claude").to_string();
     for w in plan.iter().flat_map(|p| &p.windows) {
         out += &format!(" · {} {:.0}%{left}", if w.length < 86400 { "5h" } else { "7d" }, ai.shown(w.used / 100.0) * 100.0);
@@ -312,8 +349,24 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::copy;
+    use super::{copy, InstallOpts};
     use std::path::Path;
+
+    #[test]
+    fn install_opts_parse_no_launch_and_autostart_flags() {
+        assert_eq!(InstallOpts::parse(&[]), InstallOpts { no_launch: false, autostart: None });
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(InstallOpts::parse(&args(&["--no-launch"])), InstallOpts { no_launch: true, autostart: None });
+        assert_eq!(InstallOpts::parse(&args(&["--autostart"])), InstallOpts { no_launch: false, autostart: Some(true) });
+        assert_eq!(
+            InstallOpts::parse(&args(&["--no-launch", "--no-autostart"])),
+            InstallOpts { no_launch: true, autostart: Some(false) }
+        );
+        assert_eq!(
+            InstallOpts::parse(&args(&["--no-autostart", "--autostart", "--no-launch"])),
+            InstallOpts { no_launch: true, autostart: Some(true) }
+        );
+    }
 
     #[test]
     fn knows_which_copy_a_status_line_runs() {

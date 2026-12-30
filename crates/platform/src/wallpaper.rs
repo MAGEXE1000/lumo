@@ -1,7 +1,7 @@
 //! The desktop picture: which it is, what it looks like, procedural wallpapers, and changing it.
 use crate::image::{self, Pixels};
 use crate::util::take;
-use smooth_core::color::Color;
+use lumo_core::color::Color;
 use std::path::PathBuf;
 use windows::core::*;
 use windows::Win32::Foundation::RECT;
@@ -71,12 +71,12 @@ impl Preset {
     /// Signature default accent color when the user selects Auto (`A`).
     pub const fn default_accent(self) -> Color {
         match self {
-            Preset::Horizon => smooth_core::color::rgb(0x38BDF8),
-            Preset::Dunes => smooth_core::color::rgb(0xFB7A5A),
-            Preset::Silk => smooth_core::color::rgb(0xA78BFA),
-            Preset::Pebbles => smooth_core::color::rgb(0x64748B),
-            Preset::Contours => smooth_core::color::rgb(0x34D399),
-            Preset::Aurora => smooth_core::color::rgb(0x34D399),
+            Preset::Horizon => lumo_core::color::rgb(0x38BDF8),
+            Preset::Dunes => lumo_core::color::rgb(0xFB7A5A),
+            Preset::Silk => lumo_core::color::rgb(0xA78BFA),
+            Preset::Pebbles => lumo_core::color::rgb(0x64748B),
+            Preset::Contours => lumo_core::color::rgb(0x34D399),
+            Preset::Aurora => lumo_core::color::rgb(0x34D399),
         }
     }
 }
@@ -595,8 +595,8 @@ mod tests {
             assert!(hashes.insert(sum), "{preset:?} produced duplicate pixels");
         }
         // Custom accent changes the output cleanly.
-        let a = preview_preset(Preset::Horizon, Some(smooth_core::color::rgb(0x38BDF8)));
-        let b = preview_preset(Preset::Horizon, Some(smooth_core::color::rgb(0xFB7A5A)));
+        let a = preview_preset(Preset::Horizon, Some(lumo_core::color::rgb(0x38BDF8)));
+        let b = preview_preset(Preset::Horizon, Some(lumo_core::color::rgb(0xFB7A5A)));
         assert_ne!(a.bgra, b.bgra);
     }
 }

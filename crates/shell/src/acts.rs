@@ -5,14 +5,14 @@ use crate::overlay::{grows_from, panel_owner, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
-use smooth_core::config::{Edge, Hide, Space, SpaceApp, SpaceIcon, SpaceLayout};
-use smooth_core::edit::TextBox;
-use smooth_core::i18n::tr;
-use smooth_core::removal::Remove;
-use smooth_core::stash::StashKind;
-use smooth_core::store::{Habit, OwnEvent, QuickNote, Todo};
-use smooth_core::{quickadd, rect, Rect};
-use smooth_platform::{apps, audio, clipboard, desktop, media, net, notify, power, startup, taskbar, tray, util, wallpaper, wins};
+use lumo_core::config::{Edge, Hide, Space, SpaceApp, SpaceIcon, SpaceLayout};
+use lumo_core::edit::TextBox;
+use lumo_core::i18n::tr;
+use lumo_core::removal::Remove;
+use lumo_core::stash::StashKind;
+use lumo_core::store::{Habit, OwnEvent, QuickNote, Todo};
+use lumo_core::{quickadd, rect, Rect};
+use lumo_platform::{apps, audio, clipboard, desktop, media, net, notify, power, startup, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -51,10 +51,10 @@ impl App {
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(w) => {
                 if w == What::Mail {
-                    self.st.mail_owner = if matches!(at.slot, Slot::Bar(smooth_core::config::Island::Pill)) || matches!(self.panel(), Some(What::Home | What::Tools)) {
-                        smooth_core::config::Island::Pill
+                    self.st.mail_owner = if matches!(at.slot, Slot::Bar(lumo_core::config::Island::Pill)) || matches!(self.panel(), Some(What::Home | What::Tools)) {
+                        lumo_core::config::Island::Pill
                     } else {
-                        smooth_core::config::Island::Clock
+                        lumo_core::config::Island::Clock
                     };
                 }
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
@@ -62,16 +62,16 @@ impl App {
             }
             Act::Toggle(w) => {
                 if w == What::Mail {
-                    self.st.mail_owner = if matches!(at.slot, Slot::Bar(smooth_core::config::Island::Pill)) || matches!(self.panel(), Some(What::Home | What::Tools)) {
-                        smooth_core::config::Island::Pill
+                    self.st.mail_owner = if matches!(at.slot, Slot::Bar(lumo_core::config::Island::Pill)) || matches!(self.panel(), Some(What::Home | What::Tools)) {
+                        lumo_core::config::Island::Pill
                     } else {
-                        smooth_core::config::Island::Clock
+                        lumo_core::config::Island::Clock
                     };
                 }
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&self.st, &w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&self.st, &w).is_some() || matches!(w, What::Widget(lumo_core::config::Island::Apps))).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -161,14 +161,14 @@ impl App {
                     force,
                     recycle_bin: true,
                     plan: None,
-                    stage: smooth_platform::uninstall::UninstallStage::Inspecting,
+                    stage: lumo_platform::uninstall::UninstallStage::Inspecting,
                     detail: tr("Scanning installed files and leftovers…").into(),
                     report: None,
                     inspecting: true,
                     running: false,
                 });
                 self.open(What::Uninstall, Some(at.monitor), None);
-                smooth_platform::uninstall::inspect_async(app, self.link.post(crate::jobs::Msg::Uninstall));
+                lumo_platform::uninstall::inspect_async(app, self.link.post(crate::jobs::Msg::Uninstall));
             }
             Act::UninstallToggleForce => {
                 if let Some(u) = self.st.uninstall.as_mut().filter(|u| !u.running && u.report.is_none()) {
@@ -202,7 +202,7 @@ impl App {
                         return None;
                     }
                     let needs_elevation = plan.needs_elevation || plan.remnants.iter().any(|r| r.selected && r.needs_elevation);
-                    let job = smooth_platform::uninstall::UninstallJob {
+                    let job = lumo_platform::uninstall::UninstallJob {
                         app_id: plan.app_id.clone(),
                         app_name: plan.app_name.clone(),
                         remove: plan.remove.clone(),
@@ -215,12 +215,12 @@ impl App {
                     };
                     u.running = true;
                     u.report = None;
-                    u.stage = smooth_platform::uninstall::UninstallStage::ClosingProcesses;
+                    u.stage = lumo_platform::uninstall::UninstallStage::ClosingProcesses;
                     u.detail = tr("Preparing uninstall…").into();
                     Some(job)
                 });
                 if let Some(job) = job {
-                    smooth_platform::uninstall::run_uninstall_async(job, self.link.post(crate::jobs::Msg::Uninstall));
+                    lumo_platform::uninstall::run_uninstall_async(job, self.link.post(crate::jobs::Msg::Uninstall));
                     self.dirty |= topic::VIEW;
                 }
             }
@@ -394,7 +394,7 @@ impl App {
                     }
                     "B" => {
                         self.st.calc_expr.pop();
-                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                        self.st.calc_result = lumo_core::calc::eval_live(&self.st.calc_expr, false).map(lumo_core::calc::show).unwrap_or_default();
                     }
                     "+/-" => {
                         if self.st.calc_expr.starts_with('-') {
@@ -402,18 +402,18 @@ impl App {
                         } else if !self.st.calc_expr.is_empty() {
                             self.st.calc_expr.insert(0, '-');
                         }
-                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                        self.st.calc_result = lumo_core::calc::eval_live(&self.st.calc_expr, false).map(lumo_core::calc::show).unwrap_or_default();
                     }
                     "()" => {
                         let opens = self.st.calc_expr.chars().filter(|&c| c == '(').count();
                         let closes = self.st.calc_expr.chars().filter(|&c| c == ')').count();
                         let last_val = self.st.calc_expr.chars().last().is_some_and(|c| c.is_ascii_digit() || c == ')' || c == '%');
                         self.st.calc_expr.push(if opens > closes && last_val { ')' } else { '(' });
-                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                        self.st.calc_result = lumo_core::calc::eval_live(&self.st.calc_expr, false).map(lumo_core::calc::show).unwrap_or_default();
                     }
                     "=" => {
-                        if let Some(v) = smooth_core::calc::eval_live(&self.st.calc_expr, false) {
-                            self.st.calc_expr = smooth_core::calc::show(v);
+                        if let Some(v) = lumo_core::calc::eval_live(&self.st.calc_expr, false) {
+                            self.st.calc_expr = lumo_core::calc::show(v);
                             self.st.calc_result.clear();
                         }
                     }
@@ -425,7 +425,7 @@ impl App {
                     }
                     s => {
                         self.st.calc_expr.push_str(s);
-                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                        self.st.calc_result = lumo_core::calc::eval_live(&self.st.calc_expr, false).map(lumo_core::calc::show).unwrap_or_default();
                     }
                 }
                 self.dirty |= topic::VIEW;
@@ -482,9 +482,9 @@ impl App {
                     self.st
                         .convert_from
                         .convert(val, self.st.convert_to)
-                        .map(|r| format!("{} {}", smooth_core::convert::format_num(r), self.st.convert_to.symbol()))
+                        .map(|r| format!("{} {}", lumo_core::convert::format_num(r), self.st.convert_to.symbol()))
                 } else {
-                    smooth_core::convert::eval_with_preset(self.st.draft(Field::Convert), self.st.convert_preset).map(|r| r.rhs())
+                    lumo_core::convert::eval_with_preset(self.st.draft(Field::Convert), self.st.convert_preset).map(|r| r.rhs())
                 };
                 if let Some(out) = out {
                     if self.copy(&out) {
@@ -594,7 +594,10 @@ impl App {
                 }
             }
             Act::NoteRemove(id) => {
-                self.st.quick_notes.retain(|n| n.id != id);
+                if let Some(pos) = self.st.quick_notes.iter().position(|n| n.id == id) {
+                    let removed = self.st.quick_notes.remove(pos);
+                    self.arm_undo(UndoKind::Note(removed), tr("Note deleted"));
+                }
                 if self.st.active_note == Some(id) {
                     self.st.active_note = self.st.quick_notes.first().map(|n| n.id);
                     self.load_note_drafts();
@@ -617,7 +620,7 @@ impl App {
                 }
             }
             Act::LookStep(delta) => {
-                let all = smooth_core::config::PanelLook::ALL;
+                let all = lumo_core::config::PanelLook::ALL;
                 let cur = all.iter().position(|x| *x == self.st.cfg.look.panel_look).unwrap_or(0) as i32;
                 let next = all[(cur + delta).rem_euclid(all.len() as i32) as usize];
                 self.st.look_dir = delta.signum() as i8;
@@ -653,7 +656,7 @@ impl App {
                             .find(|w| (act.pid != 0 && w.pid == act.pid) || w.exe.eq_ignore_ascii_case(&fallback_key) || w.aumid.eq_ignore_ascii_case(&fallback_key))
                             .map(|w| w.hwnd);
                         util::thread("call-open", move || {
-                            if !smooth_platform::privacy::open_activity(&act) {
+                            if !lumo_platform::privacy::open_activity(&act) {
                                 if let Some(h) = fallback_hwnd {
                                     wins::activate(h);
                                 }
@@ -669,7 +672,7 @@ impl App {
                         self.st.call_cooldown = Some((call.activity.key.clone(), call.activity.pid, Instant::now() + Duration::from_millis(5000)));
                         let act = call.activity.clone();
                         util::thread("call-hangup", move || {
-                            let _ = smooth_platform::privacy::hang_up(&act);
+                            let _ = lumo_platform::privacy::hang_up(&act);
                         });
                     }
                 }
@@ -685,7 +688,7 @@ impl App {
                     } else {
                         let act = rec.activity.clone();
                         util::thread("rec-stop", move || {
-                            let _ = smooth_platform::privacy::stop_recording(&act);
+                            let _ = lumo_platform::privacy::stop_recording(&act);
                         });
                     }
                 }
@@ -734,22 +737,22 @@ impl App {
             }
             Act::PreviewCall => {
                 let now = Instant::now();
-                let info = smooth_core::live::CallInfo {
+                let info = lumo_core::live::CallInfo {
                     key: "demo:xbox-party".into(),
                     app: "Xbox Party Chat Host".into(),
                     detail: tr("Squad Party · 3 players").into(),
-                    kind: smooth_core::live::CallKind::Party,
-                    color: smooth_core::color::rgb(0x22c55e),
+                    kind: lumo_core::live::CallKind::Party,
+                    color: lumo_core::color::rgb(0x22c55e),
                     camera: false,
                 };
-                let activity = smooth_platform::privacy::Activity {
+                let activity = lumo_platform::privacy::Activity {
                     key: "demo:xbox-party".into(),
                     icon_key: "Microsoft.XboxGamingOverlay".into(),
                     pid: 0,
                     exe: String::new(),
                     aumid: "Microsoft.XboxGamingOverlay".into(),
                     name: "Xbox Party Chat Host".into(),
-                    kind: smooth_platform::privacy::ActivityKind::Party,
+                    kind: lumo_platform::privacy::ActivityKind::Party,
                     camera: false,
                     screen: false,
                 };
@@ -759,22 +762,22 @@ impl App {
             }
             Act::PreviewRecording => {
                 let now = Instant::now();
-                let info = smooth_core::live::CallInfo {
+                let info = lumo_core::live::CallInfo {
                     key: "demo:recording".into(),
                     app: "Snipping Tool".into(),
                     detail: tr("Recording screen").into(),
-                    kind: smooth_core::live::CallKind::Recording,
-                    color: smooth_core::color::rgb(0xef4444),
+                    kind: lumo_core::live::CallKind::Recording,
+                    color: lumo_core::color::rgb(0xef4444),
                     camera: false,
                 };
-                let activity = smooth_platform::privacy::Activity {
+                let activity = lumo_platform::privacy::Activity {
                     key: "demo:recording".into(),
                     icon_key: "Microsoft.ScreenSketch_8wekyb3d8bbwe!App".into(),
                     pid: 0,
                     exe: String::new(),
                     aumid: "Microsoft.ScreenSketch_8wekyb3d8bbwe!App".into(),
                     name: "Snipping Tool".into(),
-                    kind: smooth_platform::privacy::ActivityKind::Recording,
+                    kind: lumo_platform::privacy::ActivityKind::Recording,
                     camera: false,
                     screen: true,
                 };
@@ -890,7 +893,7 @@ impl App {
                 let mut pins = crate::views::start::pinned(&self.st);
                 let to = (idx as isize + delta).clamp(0, pins.len().saturating_sub(1) as isize) as usize;
                 if idx < pins.len() && idx != to {
-                    smooth_core::layout::move_item(&mut pins, idx, to);
+                    lumo_core::layout::move_item(&mut pins, idx, to);
                     self.set(|c| c.bar.start_pins = Some(pins));
                 }
             }
@@ -1023,7 +1026,7 @@ impl App {
                         .cloned()
                         .or_else(|| (!w.aumid.is_empty()).then_some(w.aumid.clone()))
                         .unwrap_or_else(|| w.exe.clone());
-                    let key = smooth_core::tasks::canonical_path(&target);
+                    let key = lumo_core::tasks::canonical_path(&target);
                     if key.is_empty() || !seen.insert(key) {
                         continue;
                     }
@@ -1138,7 +1141,7 @@ impl App {
                     if idx < n && n > 1 {
                         let to = (idx as isize + delta).clamp(0, (n - 1) as isize) as usize;
                         if to != idx {
-                            smooth_core::layout::move_item(&mut d.apps, idx, to);
+                            lumo_core::layout::move_item(&mut d.apps, idx, to);
                         }
                     }
                 }
@@ -1265,7 +1268,7 @@ impl App {
             }
             Act::CloseExe(exe) => {
                 util::thread("close-exe", move || {
-                    let _ = smooth_platform::stats::close_exe(&exe);
+                    let _ = lumo_platform::stats::close_exe(&exe);
                 });
                 self.after(Tick::Stats, 350);
             }
@@ -1302,7 +1305,7 @@ impl App {
             }
             Act::MailLoadImage(uid, url) => {
                 if !self.st.mail.images.contains_key(&url) && self.st.mail.loading_images.insert(url.clone()) {
-                    smooth_platform::mail::fetch_mail_image_async(uid, url, self.link.post(crate::jobs::Msg::Mail));
+                    lumo_platform::mail::fetch_mail_image_async(uid, url, self.link.post(crate::jobs::Msg::Mail));
                 }
             }
             Act::MailMarkUnread(uid, unread) => self.mail_mark_unread(uid, unread),
@@ -1323,7 +1326,7 @@ impl App {
             }
             Act::MailProvider(p) => {
                 self.st.mail.provider = Some(p);
-                self.st.mail.detected = Some(smooth_platform::mail::ProviderPreset {
+                self.st.mail.detected = Some(lumo_platform::mail::ProviderPreset {
                     provider: p,
                     host: p.default_host(),
                     port: p.default_port(),
@@ -1331,7 +1334,7 @@ impl App {
                     setup_label: p.setup_label(),
                     hint: p.hint(),
                 });
-                self.st.mail.custom_imap = p == smooth_platform::mail::Provider::Custom;
+                self.st.mail.custom_imap = p == lumo_platform::mail::Provider::Custom;
                 if !p.default_host().is_empty() {
                     self.st.drafts.insert(Field::MailHost, TextBox::new(p.default_host()));
                 }
@@ -1343,19 +1346,484 @@ impl App {
                 self.dirty |= topic::MAIL | topic::VIEW;
             }
             Act::MailRemove(email) => {
-                smooth_platform::mail::delete_password(&email);
+                lumo_platform::mail::delete_password(&email);
                 let target = email.to_ascii_lowercase();
                 self.st.mail.messages.retain(|m| !m.account.eq_ignore_ascii_case(&target));
                 for list in self.st.mail.messages_by_folder.values_mut() {
                     list.retain(|m| !m.account.eq_ignore_ascii_case(&target));
                 }
-                self.set(|c| c.feeds.mail.retain(|a| !a.email.eq_ignore_ascii_case(&target)));
-                if self.st.cfg.feeds.mail.is_empty() {
+                self.set(|c| {
+                    c.feeds.mail.retain(|a| !a.email.eq_ignore_ascii_case(&target));
+                    c.mail.accounts.retain(|a| !a.email.eq_ignore_ascii_case(&target) && !a.id.eq_ignore_ascii_case(&target));
+                });
+                if self.st.mail.active_account.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&target)) {
+                    self.st.mail.active_account = None;
+                }
+                if self.st.mail_accounts().is_empty() {
                     self.st.mail.messages_by_folder.clear();
                     self.st.mail.folder_synced.clear();
                     self.st.mail.setup = true;
                 }
                 self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailSelectAccount(acct) => {
+                self.st.mail.active_account = acct;
+                self.st.mail.clear_reader();
+                self.st.mail.clear_selection();
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailAddAccount => {
+                self.st.mail.setup = true;
+                self.st.mail.error = None;
+                self.st.drafts.insert(Field::MailEmail, TextBox::default());
+                self.st.drafts.insert(Field::MailPassword, TextBox::default());
+                self.open(What::Mail, Some(at.monitor), None);
+                self.set_field(Some(Field::MailEmail));
+                self.dirty |= topic::MAIL | topic::EDIT | topic::VIEW;
+            }
+            Act::MailRemoveAccount(id_or_email) => {
+                let email = self
+                    .st
+                    .cfg
+                    .mail
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == id_or_email || a.email.eq_ignore_ascii_case(&id_or_email))
+                    .map(|a| a.email.clone())
+                    .unwrap_or(id_or_email);
+                self.act(Act::MailRemove(email), at);
+            }
+            Act::OpenAi => {
+                let target = What::Ai;
+                if self.is_open(&target, at.monitor) {
+                    self.close(true);
+                } else {
+                    self.open(target, Some(at.monitor), None);
+                }
+            }
+            Act::OpenAccounts(tab) => {
+                self.st.accounts_tab = tab;
+                self.open(What::Accounts, Some(at.monitor), None);
+                self.dirty |= topic::VIEW;
+            }
+            Act::AiConnectStart(provider) => {
+                let auth = provider.default_auth();
+                self.st.ai_connect = Some(AiConnectDraft { provider, auth, error: None });
+                self.st.drafts.insert(Field::AiLabel, TextBox::new(provider.display_name()));
+                self.st.drafts.insert(Field::AiHandle, TextBox::default());
+                self.st.drafts.insert(Field::AiSecret, TextBox::default());
+                self.st.drafts.insert(Field::AiEndpoint, TextBox::default());
+                self.set_field(Some(Field::AiLabel));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::AiConnectCancel => {
+                self.st.ai_connect = None;
+                self.st.drafts.remove(&Field::AiSecret);
+                self.set_field(None);
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::AiConnectAuth(auth) => {
+                if let Some(d) = &mut self.st.ai_connect {
+                    d.auth = auth;
+                    d.error = None;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::AiConnectSubmit => {
+                let Some(draft) = self.st.ai_connect.clone() else { return };
+                let label = self.st.draft(Field::AiLabel).trim().to_string();
+                let handle = self.st.draft(Field::AiHandle).trim().to_string();
+                let secret = self.st.draft(Field::AiSecret).trim().to_string();
+                let endpoint = self.st.draft(Field::AiEndpoint).trim().to_string();
+                if matches!(draft.auth, lumo_core::config::AiAuthKind::ApiKey | lumo_core::config::AiAuthKind::OAuthToken) && secret.is_empty() {
+                    if let Some(d) = &mut self.st.ai_connect {
+                        d.error = Some(tr("Enter your API key or token").into());
+                    }
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                if draft.auth == lumo_core::config::AiAuthKind::CustomUrl && endpoint.is_empty() {
+                    if let Some(d) = &mut self.st.ai_connect {
+                        d.error = Some(tr("Enter a file path or https URL").into());
+                    }
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                let final_label = if label.is_empty() { draft.provider.display_name().to_string() } else { label };
+                let slug = if !handle.is_empty() {
+                    handle.to_ascii_lowercase()
+                } else {
+                    format!("{}-{}", final_label.to_ascii_lowercase().replace(' ', "-"), util::now())
+                };
+                let id = format!("ai:{:?}:{slug}", draft.provider).to_ascii_lowercase();
+                if !secret.is_empty() {
+                    if let Err(e) = lumo_platform::ai_accounts::save_token(&id, &final_label, &secret) {
+                        if let Some(d) = &mut self.st.ai_connect {
+                            d.error = Some(e);
+                        }
+                        self.dirty |= topic::VIEW;
+                        return;
+                    }
+                }
+                let acct = lumo_core::config::AiAccount {
+                    id,
+                    provider: draft.provider,
+                    label: final_label.clone(),
+                    handle,
+                    auth: draft.auth,
+                    endpoint,
+                    enabled: true,
+                };
+                self.set(|c| {
+                    c.ai.show_island = true;
+                    c.ai.connections.retain(|a| a.id != acct.id);
+                    c.ai.connections.push(acct);
+                });
+                self.st.ai_connect = None;
+                self.st.drafts.remove(&Field::AiSecret);
+                self.set_field(None);
+                let conns = self.st.cfg.ai.effective_connections();
+                crate::jobs::poll_ai_accounts(&self.link, conns, true);
+                self.say(&final_label, tr("Connected"));
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Act::AiConnectCopilotDevice => {
+                let label_in = self.st.draft(Field::AiLabel).trim().to_string();
+                let label = if label_in.is_empty() { "GitHub Copilot".to_string() } else { label_in };
+                let id = format!("ai:copilot:{}", util::now());
+                crate::jobs::copilot_device_start(&self.link, id, label);
+                self.dirty |= topic::VIEW;
+            }
+            Act::AiCancelDeviceFlow => {
+                self.cancel(Tick::CopilotDevicePoll);
+                self.st.ai_device_flow = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::AiToggleAccount(id) => {
+                self.set(|c| {
+                    if c.ai.connections.is_empty() {
+                        c.ai.connections = c.ai.effective_connections();
+                    }
+                    if let Some(a) = c.ai.connections.iter_mut().find(|a| a.id == id) {
+                        a.enabled ^= true;
+                    }
+                });
+                let conns = self.st.cfg.ai.effective_connections();
+                crate::jobs::poll_ai_accounts(&self.link, conns, false);
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Act::AiRemoveAccount(id) => {
+                lumo_platform::ai_accounts::delete_token(&id);
+                self.set(|c| {
+                    c.ai.connections.retain(|a| a.id != id);
+                    c.ai.accounts.remove(&id);
+                });
+                self.st.ai_accounts_status.retain(|s| s.account_id != id);
+                self.st.accounts.retain(|p| p.id != id);
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Act::AiRefreshNow => {
+                crate::jobs::ai_status(&self.link);
+                let conns = self.st.cfg.ai.effective_connections();
+                if !conns.is_empty() {
+                    crate::jobs::poll_ai_accounts(&self.link, conns, true);
+                }
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Act::ToggleAiIsland => {
+                self.set(|c| c.ai.show_island ^= true);
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Act::OpenVault => {
+                let target = What::Vault;
+                if self.is_open(&target, at.monitor) {
+                    self.close(true);
+                } else {
+                    self.open(target, Some(at.monitor), None);
+                }
+            }
+            Act::VaultSelectAccount(acct) => {
+                self.st.vault.active_account = acct;
+                self.st.vault.last_activity = Instant::now();
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultAddStart(provider) => {
+                let auth = match provider {
+                    lumo_core::config::VaultProvider::Bitwarden => lumo_core::config::VaultAuthKind::BitwardenPassword,
+                    lumo_core::config::VaultProvider::ProtonPass => {
+                        if self.st.vault.proton_cli_available {
+                            lumo_core::config::VaultAuthKind::ProtonPassCli
+                        } else {
+                            lumo_core::config::VaultAuthKind::ProtonEncryptedImport
+                        }
+                    }
+                };
+                self.st.vault.adding = Some(provider);
+                self.st.vault.add_auth = auth;
+                self.st.vault.unlock_target = None;
+                self.st.vault.error = None;
+                self.st.drafts.insert(Field::VaultLabel, TextBox::new(provider.display_name()));
+                self.st.drafts.insert(Field::VaultEmail, TextBox::default());
+                self.st.drafts.insert(Field::VaultPassword, TextBox::default());
+                self.st.drafts.insert(Field::VaultServer, TextBox::new("https://vault.bitwarden.com"));
+                self.st.drafts.insert(Field::Vault2FA, TextBox::default());
+                self.st.drafts.insert(Field::VaultApiClient, TextBox::default());
+                self.st.drafts.insert(Field::VaultApiSecret, TextBox::default());
+                self.set_field(Some(Field::VaultEmail));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::VaultAddCancel => {
+                self.st.vault.adding = None;
+                self.st.vault.unlock_target = None;
+                self.st.vault.two_factor_account = None;
+                self.st.vault.error = None;
+                self.st.drafts.remove(&Field::VaultPassword);
+                self.st.drafts.remove(&Field::Vault2FA);
+                self.st.drafts.remove(&Field::VaultApiSecret);
+                self.set_field(None);
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::VaultAddAuth(auth) => {
+                self.st.vault.add_auth = auth;
+                self.st.vault.error = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultUnlockBitwarden(account_id) => {
+                let Some(acct) = self.st.cfg.vault.accounts.iter().find(|a| a.id == account_id).cloned() else { return };
+                let pw = self.st.draft(Field::VaultPassword).to_string();
+                if pw.is_empty() {
+                    self.st.vault.unlock_target = Some(account_id);
+                    self.st.vault.adding = None;
+                    self.st.vault.error = None;
+                    self.st.drafts.insert(Field::VaultPassword, TextBox::default());
+                    self.set_field(Some(Field::VaultPassword));
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                    return;
+                }
+                let server = if acct.server_url.trim().is_empty() { "https://vault.bitwarden.com".to_string() } else { acct.server_url };
+                let auth = lumo_platform::vault::BitwardenAuth::Password {
+                    email: acct.email,
+                    password: pw,
+                    two_factor: None,
+                };
+                self.st.vault.syncing = true;
+                self.st.vault.error = None;
+                crate::jobs::vault_bitwarden_sync(&self.link, account_id, server, auth);
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultConnectBitwarden => {
+                let email = self.st.draft(Field::VaultEmail).trim().to_string();
+                let pw = self.st.draft(Field::VaultPassword).to_string();
+                let server_in = self.st.draft(Field::VaultServer).trim().to_string();
+                let server = if server_in.is_empty() { "https://vault.bitwarden.com".into() } else { server_in };
+                let label_in = self.st.draft(Field::VaultLabel).trim().to_string();
+                let label = if label_in.is_empty() { email.clone() } else { label_in };
+                if email.is_empty() || pw.is_empty() {
+                    self.st.vault.error = Some(tr("Enter email and master password").into());
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                let id = format!("vault:bw:{}", email.to_ascii_lowercase());
+                let auth_kind = self.st.vault.add_auth;
+                let auth = if auth_kind == lumo_core::config::VaultAuthKind::BitwardenApiKey {
+                    let client_id = self.st.draft(Field::VaultApiClient).trim().to_string();
+                    let client_secret = self.st.draft(Field::VaultApiSecret).trim().to_string();
+                    if client_id.is_empty() || client_secret.is_empty() {
+                        self.st.vault.error = Some(tr("Enter API client ID and secret").into());
+                        self.dirty |= topic::VIEW;
+                        return;
+                    }
+                    lumo_platform::vault::BitwardenAuth::ApiKey {
+                        client_id,
+                        client_secret,
+                        email: email.clone(),
+                        master_password: pw,
+                    }
+                } else {
+                    lumo_platform::vault::BitwardenAuth::Password {
+                        email: email.clone(),
+                        password: pw,
+                        two_factor: None,
+                    }
+                };
+                let acct = lumo_core::config::VaultAccount {
+                    id: id.clone(),
+                    provider: lumo_core::config::VaultProvider::Bitwarden,
+                    label,
+                    email,
+                    server_url: server.clone(),
+                    auth: auth_kind,
+                    enabled: true,
+                };
+                self.set(|c| {
+                    c.vault.accounts.retain(|a| a.id != acct.id);
+                    c.vault.accounts.push(acct);
+                });
+                self.st.vault.syncing = true;
+                self.st.vault.error = None;
+                crate::jobs::vault_bitwarden_sync(&self.link, id, server, auth);
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultSubmit2FA(account_id) => {
+                let code = self.st.draft(Field::Vault2FA).trim().to_string();
+                let pw = self.st.draft(Field::VaultPassword).to_string();
+                let Some(acct) = self.st.cfg.vault.accounts.iter().find(|a| a.id == account_id).cloned() else { return };
+                if code.is_empty() || pw.is_empty() {
+                    self.st.vault.error = Some(tr("Enter your two-factor code").into());
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                let provider = self
+                    .st
+                    .vault
+                    .two_factor_account
+                    .as_ref()
+                    .and_then(|(_, list)| list.first().copied())
+                    .unwrap_or(0);
+                let server = if acct.server_url.trim().is_empty() { "https://vault.bitwarden.com".into() } else { acct.server_url };
+                let auth = lumo_platform::vault::BitwardenAuth::Password {
+                    email: acct.email,
+                    password: pw,
+                    two_factor: Some((provider, code)),
+                };
+                self.st.vault.syncing = true;
+                self.st.vault.error = None;
+                crate::jobs::vault_bitwarden_sync(&self.link, account_id, server, auth);
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultConnectProtonCli => {
+                let email = self.st.draft(Field::VaultEmail).trim().to_string();
+                let label_in = self.st.draft(Field::VaultLabel).trim().to_string();
+                let label = if label_in.is_empty() {
+                    if email.is_empty() { "Proton Pass".into() } else { email.clone() }
+                } else {
+                    label_in
+                };
+                let id = if email.is_empty() {
+                    "vault:proton:cli".into()
+                } else {
+                    format!("vault:proton:{}", email.to_ascii_lowercase())
+                };
+                let acct = lumo_core::config::VaultAccount {
+                    id: id.clone(),
+                    provider: lumo_core::config::VaultProvider::ProtonPass,
+                    label,
+                    email: email.clone(),
+                    server_url: String::new(),
+                    auth: lumo_core::config::VaultAuthKind::ProtonPassCli,
+                    enabled: true,
+                };
+                self.set(|c| {
+                    c.vault.accounts.retain(|a| a.id != acct.id);
+                    c.vault.accounts.push(acct);
+                });
+                self.st.vault.syncing = true;
+                self.st.vault.error = None;
+                crate::jobs::vault_proton_sync(&self.link, id, email, true);
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultLaunchProtonLogin => {
+                util::thread("proton-login", || {
+                    let _ = lumo_platform::vault::launch_proton_pass_login();
+                });
+                self.say("Proton Pass", tr("Complete sign-in in the terminal"));
+            }
+            Act::VaultImportProtonJson => {
+                let email = self.st.draft(Field::VaultEmail).trim().to_string();
+                let label_in = self.st.draft(Field::VaultLabel).trim().to_string();
+                let label = if label_in.is_empty() { "Proton Pass".into() } else { label_in };
+                let id = if email.is_empty() {
+                    format!("vault:proton:import:{}", util::now())
+                } else {
+                    format!("vault:proton:{}", email.to_ascii_lowercase())
+                };
+                self.st.vault.syncing = true;
+                self.st.vault.error = None;
+                crate::jobs::vault_import_proton_json(&self.link, id, label);
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultSyncAll => {
+                self.st.vault.last_activity = Instant::now();
+                let accts = self.st.cfg.vault.accounts.clone();
+                let mut started = false;
+                for a in accts.into_iter().filter(|a| a.enabled) {
+                    if a.provider == lumo_core::config::VaultProvider::ProtonPass {
+                        let use_cli = a.auth == lumo_core::config::VaultAuthKind::ProtonPassCli;
+                        crate::jobs::vault_proton_sync(&self.link, a.id, a.email, use_cli);
+                        started = true;
+                    }
+                }
+                if started {
+                    self.st.vault.syncing = true;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultLock => self.lock_vault(),
+            Act::VaultRemoveAccount(id) => {
+                lumo_platform::vault::delete_secret(&id);
+                lumo_platform::vault::delete_dpapi_vault(&id);
+                self.st.vault.items.retain(|it| it.account_id != id);
+                if self.st.vault.active_account.as_deref() == Some(id.as_str()) {
+                    self.st.vault.active_account = None;
+                }
+                self.set(|c| c.vault.accounts.retain(|a| a.id != id));
+                if self.st.cfg.vault.accounts.is_empty() {
+                    self.lock_vault();
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultCopyUser(item_id) => {
+                self.st.vault.last_activity = Instant::now();
+                if let Some(it) = self.st.vault.items.iter().find(|it| it.id == item_id).cloned() {
+                    if !it.username.is_empty() && self.copy(&it.username) {
+                        self.st.vault.copied_hint = Some((tr("Username copied").into(), Instant::now() + Duration::from_secs(2)));
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Act::VaultCopyPassword(item_id) => {
+                self.st.vault.last_activity = Instant::now();
+                if let Some(it) = self.st.vault.items.iter().find(|it| it.id == item_id).cloned() {
+                    if !it.password.is_empty() {
+                        let secs = self.st.cfg.vault.clear_clipboard_secs;
+                        if self.run.hands_off || lumo_platform::vault::copy_secret_to_clipboard(&it.password, secs) {
+                            self.st.vault.copied_hint = Some((
+                                tr("Password copied · clears in {}s").replace("{}", &secs.to_string()),
+                                Instant::now() + Duration::from_secs(2),
+                            ));
+                            self.dirty |= topic::VIEW;
+                        }
+                    }
+                }
+            }
+            Act::VaultCopyTotp(item_id) => {
+                self.st.vault.last_activity = Instant::now();
+                if let Some(it) = self.st.vault.items.iter().find(|it| it.id == item_id).cloned() {
+                    if let Some(sec) = &it.totp_secret {
+                        if let Some(totp) = lumo_platform::vault::compute_totp(sec, lumo_platform::vault::now_unix_secs()) {
+                            let secs = self.st.cfg.vault.clear_clipboard_secs;
+                            if self.run.hands_off || lumo_platform::vault::copy_secret_to_clipboard(&totp.code, secs) {
+                                self.st.vault.copied_hint = Some((tr("Code copied").into(), Instant::now() + Duration::from_secs(2)));
+                                self.dirty |= topic::VIEW;
+                            }
+                        }
+                    }
+                }
+            }
+            Act::VaultToggleReveal(item_id) => {
+                self.st.vault.last_activity = Instant::now();
+                if self.st.vault.revealed_id.as_deref() == Some(item_id.as_str()) {
+                    self.st.vault.revealed_id = None;
+                } else {
+                    self.st.vault.revealed_id = Some(item_id);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::VaultOpenUri(uri) => {
+                self.st.vault.last_activity = Instant::now();
+                if !uri.trim().is_empty() {
+                    self.act(Act::Url(uri), at);
+                }
             }
             Act::MailFolder(folder) => self.mail_switch_folder(folder),
             Act::MailDelete(uid) => self.mail_delete(vec![uid]),
@@ -1442,7 +1910,7 @@ impl App {
                 {
                     self.st.mail.reply_sending = true;
                     self.st.mail.reply_status = None;
-                    smooth_platform::mail::send_reply_async(acct, uid, to, subject, in_reply_to, body, self.link.post(crate::jobs::Msg::Mail));
+                    lumo_platform::mail::send_reply_async(acct, uid, to, subject, in_reply_to, body, self.link.post(crate::jobs::Msg::Mail));
                     self.dirty |= topic::MAIL | topic::VIEW;
                 }
             }
@@ -1506,7 +1974,7 @@ impl App {
                 {
                     self.st.mail.forward_sending = true;
                     self.st.mail.forward_status = None;
-                    smooth_platform::mail::send_forward_async(
+                    lumo_platform::mail::send_forward_async(
                         acct,
                         uid,
                         to,
@@ -1547,7 +2015,7 @@ impl App {
                 {
                     self.st.mail.unsubscribing = true;
                     self.st.mail.unsub_status = None;
-                    smooth_platform::mail::unsubscribe_async(
+                    lumo_platform::mail::unsubscribe_async(
                         acct,
                         uid,
                         rich.list_unsubscribe_url,
@@ -1621,6 +2089,72 @@ impl App {
                     self.dirty |= topic::LISTS | topic::VIEW;
                 }
             }
+            Act::OpenShelf => {
+                let target = What::Shelf;
+                if self.is_open(&target, at.monitor) {
+                    self.close(true);
+                } else {
+                    self.open(target, Some(at.monitor), None);
+                }
+            }
+            Act::ShelfDragItem(id) => {
+                let scale = self.screen(at.monitor).map_or(1.0, |s| s.scale);
+                self.take_out_shelf(Some(id), scale);
+            }
+            Act::ShelfDragAll => {
+                let scale = self.screen(at.monitor).map_or(1.0, |s| s.scale);
+                self.take_out_shelf(None, scale);
+            }
+            Act::ShelfCopy(id) => {
+                if let Some(item) = self.st.shelf.iter().find(|it| it.id == id).cloned() {
+                    let copied = if let Some(p) = &item.path {
+                        let s = p.to_string_lossy().to_string();
+                        self.copy(&s)
+                    } else if let Some(u) = &item.url {
+                        self.copy(u)
+                    } else {
+                        false
+                    };
+                    if copied {
+                        self.say(tr("Copied"), &item.name);
+                    }
+                }
+            }
+            Act::ShelfOpen(id) => {
+                if let Some(item) = self.st.shelf.iter().find(|it| it.id == id).cloned() {
+                    let target = item.path.map(|p| p.to_string_lossy().to_string()).or(item.url);
+                    if let Some(t) = target {
+                        self.act(Act::Url(t), at);
+                    }
+                }
+            }
+            Act::ShelfRemove(id) => {
+                if let Some(pos) = self.st.shelf.iter().position(|it| it.id == id) {
+                    let removed = self.st.shelf.remove(pos);
+                    self.st.release_shelf_icons_if_empty();
+                    self.arm_undo(UndoKind::Shelf(vec![removed]), tr("Removed from shelf"));
+                    if self.st.shelf.is_empty() {
+                        util::trim_memory();
+                    }
+                    self.dirty |= topic::PILL | topic::LISTS | topic::VIEW;
+                }
+            }
+            Act::ShelfClear => {
+                if !self.st.shelf.is_empty() {
+                    let removed = std::mem::take(&mut self.st.shelf);
+                    let label = if removed.len() == 1 {
+                        tr("Removed from shelf").to_string()
+                    } else {
+                        tr("Shelf cleared").to_string()
+                    };
+                    self.st.release_shelf_icons_if_empty();
+                    self.arm_undo(UndoKind::Shelf(removed), label);
+                    util::trim_memory();
+                    self.dirty |= topic::PILL | topic::LISTS | topic::VIEW;
+                }
+            }
+            Act::UndoDelete => self.perform_undo(),
+            Act::UndoDismiss => self.dismiss_undo(),
             Act::TodoDone(i) => {
                 if let Some(t) = self.st.todos.get_mut(i) {
                     t.done ^= true;
@@ -1629,7 +2163,8 @@ impl App {
             }
             Act::TodoDelete(i) => {
                 if i < self.st.todos.len() {
-                    self.st.todos.remove(i);
+                    let removed = self.st.todos.remove(i);
+                    self.arm_undo(UndoKind::Todos(vec![removed]), tr("Task deleted"));
                 }
                 self.todos_changed();
             }
@@ -1638,7 +2173,7 @@ impl App {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
                 }
-                if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
+                if let Some(link) = lumo_platform::agents::root().and_then(|r| lumo_platform::agents::link(&r, &id)) {
                     self.act(Act::Url(link), at);
                 }
             }
@@ -1812,13 +2347,13 @@ impl App {
                 self.close(false);
                 let shot = u.starts_with("ms-screenclip:");
                 if shot {
-                    smooth_platform::keys::mark_snip();
+                    lumo_platform::keys::mark_snip();
                 }
                 util::thread("open", move || {
                     if shot {
                         // Our own panel should not be in the picture.
                         std::thread::sleep(Duration::from_millis(350));
-                        smooth_platform::keys::mark_snip();
+                        lumo_platform::keys::mark_snip();
                     }
                     util::open(&u);
                 });
@@ -1851,8 +2386,8 @@ impl App {
                 self.set(|c| c.look.set_theme(part, theme));
             }
             Act::SetThemeGlobal(theme) => {
-                self.st.theme_target = smooth_core::config::ThemePart::Everywhere;
-                self.set(|c| c.look.set_theme(smooth_core::config::ThemePart::Everywhere, theme));
+                self.st.theme_target = lumo_core::config::ThemePart::Everywhere;
+                self.set(|c| c.look.set_theme(lumo_core::config::ThemePart::Everywhere, theme));
             }
             Act::ResetPartTheme(part) => {
                 self.set(|c| c.look.reset_part(part));
@@ -1875,7 +2410,7 @@ impl App {
                     .wallpaper
                     .color
                     .as_deref()
-                    .and_then(smooth_core::color::Color::parse)
+                    .and_then(lumo_core::color::Color::parse)
                     .or(Some(self.st.pal.accent));
                 let preset_id = preset.id().to_string();
                 self.set(|c| c.look.wallpaper.preset = Some(preset_id));
@@ -1887,8 +2422,8 @@ impl App {
                 });
             }
             Act::SetWallpaperAccent(hex) => {
-                let clean = hex.filter(|s| !s.is_empty() && smooth_core::color::Color::parse(s).is_some());
-                let accent = clean.as_deref().and_then(smooth_core::color::Color::parse).or(Some(self.st.pal.accent));
+                let clean = hex.filter(|s| !s.is_empty() && lumo_core::color::Color::parse(s).is_some());
+                let accent = clean.as_deref().and_then(lumo_core::color::Color::parse).or(Some(self.st.pal.accent));
                 let active_preset = self.st.cfg.look.wallpaper.preset.as_deref().and_then(wallpaper::Preset::from_id);
                 // Evict stale procedural previews so Settings -> Wallpaper immediately re-renders with the new accent.
                 self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::WALL_PRESET));
@@ -2132,7 +2667,7 @@ impl App {
         let mut popped_key: Option<String> = None;
 
         // Helper: remove `app_id` from a group and auto-dissolve groups with <= 1 remaining app.
-        let remove_from_group = |groups: &mut Vec<smooth_core::config::AppGroup>, pins: &mut Vec<String>, gid: &str, app: &str| -> bool {
+        let remove_from_group = |groups: &mut Vec<lumo_core::config::AppGroup>, pins: &mut Vec<String>, gid: &str, app: &str| -> bool {
             let mut dissolved = false;
             if let Some(pos) = groups.iter().position(|g| g.id == gid) {
                 groups[pos].apps.retain(|a| a != app);
@@ -2186,7 +2721,7 @@ impl App {
                     pins.retain(|p| p != &target_id);
                     let id = format!("grp-{}", util::now());
                     popped_key = Some(id.clone());
-                    groups.push(smooth_core::config::AppGroup {
+                    groups.push(lumo_core::config::AppGroup {
                         id,
                         name: tr("New group").into(),
                         apps: vec![target_id, app_id],
@@ -2204,7 +2739,7 @@ impl App {
                 if let Some(cur) = pins.iter().position(|p| p == &app_id) {
                     let to = pin_idx.min(pins.len().saturating_sub(1));
                     if cur != to {
-                        smooth_core::layout::move_item(&mut pins, cur, to);
+                        lumo_core::layout::move_item(&mut pins, cur, to);
                     }
                 } else {
                     pins.insert(pin_idx.min(pins.len()), app_id);
@@ -2360,7 +2895,7 @@ impl App {
             Field::MailEmail => {
                 let email = self.st.draft(Field::MailEmail).trim().to_string();
                 if !email.is_empty() && self.st.mail.provider.is_none() {
-                    self.st.mail.provider = Some(smooth_platform::mail::Provider::infer(&email));
+                    self.st.mail.provider = Some(lumo_platform::mail::Provider::infer(&email));
                 }
                 self.set_field(Some(Field::MailPassword));
                 self.dirty |= topic::MAIL | topic::VIEW;
@@ -2374,7 +2909,7 @@ impl App {
             }
             Field::SpaceApp => {
                 if !text.is_empty() {
-                    let target = smooth_core::search::as_url(&text).unwrap_or_else(|| text.clone());
+                    let target = lumo_core::search::as_url(&text).unwrap_or_else(|| text.clone());
                     clear(self);
                     let at = self.keyboard();
                     self.act(Act::SpaceDraftToggleApp(target), at);
@@ -2402,6 +2937,27 @@ impl App {
                 let at = self.keyboard();
                 self.act(Act::MailForwardSend, at);
             }
+            Field::AiLabel | Field::AiHandle | Field::AiSecret | Field::AiEndpoint => {
+                let at = self.keyboard();
+                self.act(Act::AiConnectSubmit, at);
+            }
+            Field::VaultPassword | Field::VaultEmail | Field::VaultServer | Field::VaultLabel | Field::VaultApiClient | Field::VaultApiSecret => {
+                let at = self.keyboard();
+                if let Some(id) = self.st.vault.unlock_target.clone() {
+                    self.act(Act::VaultUnlockBitwarden(id), at);
+                } else if self.st.vault.adding == Some(lumo_core::config::VaultProvider::Bitwarden) {
+                    self.act(Act::VaultConnectBitwarden, at);
+                } else if self.st.vault.adding == Some(lumo_core::config::VaultProvider::ProtonPass) {
+                    self.act(Act::VaultConnectProtonCli, at);
+                }
+            }
+            Field::Vault2FA => {
+                let at = self.keyboard();
+                if let Some((id, _)) = self.st.vault.two_factor_account.clone() {
+                    self.act(Act::VaultSubmit2FA(id), at);
+                }
+            }
+            Field::VaultSearch => self.set_field(None),
             Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch => self.set_field(None),
         }
     }
@@ -2413,13 +2969,13 @@ impl App {
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => self.set(|c| c.look.font = t),
             Field::Accent => {
-                if t.is_empty() || t.eq_ignore_ascii_case("windows") || smooth_core::color::Color::parse(&t).is_some() {
+                if t.is_empty() || t.eq_ignore_ascii_case("windows") || lumo_core::color::Color::parse(&t).is_some() {
                     let v = if t.is_empty() {
                         String::new()
                     } else if t.eq_ignore_ascii_case("windows") {
                         "windows".into()
                     } else {
-                        smooth_core::color::Color::parse(&t).map_or_else(String::new, |c| c.hex())
+                        lumo_core::color::Color::parse(&t).map_or_else(String::new, |c| c.hex())
                     };
                     self.set(|c| c.look.accent = v);
                 }
@@ -2435,7 +2991,7 @@ impl App {
     }
 
     /// The colour under the pointer, and the click that takes it.
-    pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
+    pub fn picked(&mut self, p: Option<(lumo_core::color::Color, i32, i32, bool)>) {
         self.shown.picker = None;
         self.dirty |= topic::VIEW;
         let Some((c, x, y, taken)) = p else { return };

@@ -2,8 +2,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=res");
     let mut r = winresource::WindowsResource::new();
-    r.set_icon("res/smooth.ico")
-        .set_manifest_file("res/smooth.manifest")
+    r.set_icon("res/lumo.ico")
+        .set_manifest_file("res/lumo.manifest")
         .set("ProductName", "Lumo")
         .set("FileDescription", "Lumo")
         .set("CompanyName", "Lumo contributors")

@@ -71,7 +71,7 @@ pub fn data_dir() -> PathBuf {
         return p.into();
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let target = if smooth_core::APP.eq_ignore_ascii_case("Smooth") { "Lumo" } else { smooth_core::APP };
+    let target = if lumo_core::APP.eq_ignore_ascii_case("Smooth") { "Lumo" } else { lumo_core::APP };
     static MIGRATED: std::sync::Once = std::sync::Once::new();
     let dst = base.join(target);
     MIGRATED.call_once(|| {
@@ -214,7 +214,7 @@ pub fn system_look() -> SystemLook {
             transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
-            language: smooth_core::i18n::detect(&ui_language()),
+            language: lumo_core::i18n::detect(&ui_language()),
             // Kept as 0xaabbggrr.
             accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
         }

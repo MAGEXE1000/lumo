@@ -3,14 +3,14 @@
 use crate::state::{Field, State, What};
 use crate::ui::{draw_slider_overlay, draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
-use smooth_compose::parts::{enter_visual, glide, soft_edges, Caret, Countdown, Frame, Lens, Marquee, MoonFill, RingGauge, SliderBar, Wave, WavyBar};
-use smooth_compose::play;
-use smooth_compose::{DustVanish, Entrance, Gfx, Glass, GlassStyle, Layer, Shape};
-use smooth_core::color::Color;
-use smooth_core::config::Edge;
-use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, ScrollSpring, Spring};
+use lumo_compose::glass::{fade, go, scale, zoom};
+use lumo_compose::parts::{enter_visual, glide, soft_edges, AiOrbitRing, AiThinkingDots, Caret, Countdown, Frame, Lens, Marquee, MoonFill, RingGauge, SliderBar, Wave, WavyBar};
+use lumo_compose::play;
+use lumo_compose::{DustVanish, Entrance, Gfx, Glass, GlassStyle, Layer, Shape};
+use lumo_core::color::Color;
+use lumo_core::config::Edge;
+use lumo_core::{rect, Rect};
+use lumo_motion::{Motion, ScrollSpring, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -164,7 +164,7 @@ impl Body {
         let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
-        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
+        thumb.SetBrush(&c.CreateColorBrushWithColor(lumo_compose::glass::ui_color(cx.st.pal.faint))?)?;
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
@@ -363,7 +363,7 @@ impl Body {
         for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
             a.InsertKeyFrame(t, v)?;
         }
-        a.SetDuration(smooth_compose::glass::span(Duration::from_millis(900)))?;
+        a.SetDuration(lumo_compose::glass::span(Duration::from_millis(900)))?;
         self.thumb.StartAnimation(h!("Opacity"), &a)
     }
     fn wheel(&mut self, cx: &Cx, w: &What, delta: f32) -> Result<()> {
@@ -434,13 +434,15 @@ struct Live {
     slider: Option<SliderLive>,
     wavy: Option<WavyBar>,
     moon: Option<MoonFill>,
+    ai_orbit: Option<AiOrbitRing>,
+    ai_dots: Option<AiThinkingDots>,
 }
 
 /// Start a subtle infinite GPU breathing pulse on a live indicator dot (0% CPU).
 fn start_pulse(v: &Visual) -> Result<()> {
     let c = v.Compositor()?;
     let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
-    let dur = smooth_compose::glass::span(Duration::from_millis(1400));
+    let dur = lumo_compose::glass::span(Duration::from_millis(1400));
     for prop in [h!("Scale.X"), h!("Scale.Y")] {
         let a = c.CreateScalarKeyFrameAnimation()?;
         a.InsertKeyFrame(0.0, 0.92)?;
@@ -462,7 +464,7 @@ fn start_pulse(v: &Visual) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn sync_sprites(
     cx: &Cx,
-    pal: &smooth_core::color::Palette,
+    pal: &lumo_core::color::Palette,
     map: &mut HashMap<String, Live>,
     gone: &mut Vec<(ContainerVisual, Visual, Instant)>,
     dust: &mut Vec<(ContainerVisual, DustVanish, Instant)>,
@@ -495,7 +497,9 @@ fn sync_sprites(
         | Drawn::MoonToggle { .. }
         | Drawn::NotifyCard { .. }
         | Drawn::ClipCard { .. }
-        | Drawn::SuccessCheck { .. } => h / 2.0,
+        | Drawn::SuccessCheck { .. }
+        | Drawn::AiOrbit { .. }
+        | Drawn::AiDots { .. } => h / 2.0,
         _ => {
             if cx.st.cfg.bar.edge == Edge::Bottom {
                 h
@@ -510,7 +514,18 @@ fn sync_sprites(
         let fresh = was.is_none();
         let host = if s.magnify { host_above } else { host_in };
         let kids = host.Children()?;
-        let mut live = was.unwrap_or_else(|| Live { sprite: s.clone(), host: host.clone(), pic: None, dot: None, ring: None, slider: None, wavy: None, moon: None });
+        let mut live = was.unwrap_or_else(|| Live {
+            sprite: s.clone(),
+            host: host.clone(),
+            pic: None,
+            dot: None,
+            ring: None,
+            slider: None,
+            wavy: None,
+            moon: None,
+            ai_orbit: None,
+            ai_dots: None,
+        });
         let q = r.h / 2.0;
         match &s.draw {
             Drawn::Dot(col) => {
@@ -632,6 +647,44 @@ fn sync_sprites(
                     m.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
                     kids.InsertAtTop(&m.visual)?;
                     live.moon = Some(m);
+                }
+            }
+            Drawn::AiOrbit { accent, active } => {
+                let run = *active && !cx.motion.reduced;
+                if let Some(o) = live.ai_orbit.as_ref() {
+                    let prev_accent = match &live.sprite.draw {
+                        Drawn::AiOrbit { accent: pa, .. } => *pa,
+                        _ => *accent,
+                    };
+                    if prev_accent != *accent {
+                        o.color(cx.gfx, *accent)?;
+                    }
+                    o.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+                    o.set_active(run)?;
+                } else {
+                    let o = AiOrbitRing::new(cx.gfx, r, *accent)?;
+                    kids.InsertAtTop(&o.visual)?;
+                    o.set_active(run)?;
+                    live.ai_orbit = Some(o);
+                }
+            }
+            Drawn::AiDots { color, active } => {
+                let run = *active && !cx.motion.reduced;
+                if let Some(d) = live.ai_dots.as_ref() {
+                    let prev_color = match &live.sprite.draw {
+                        Drawn::AiDots { color: pc, .. } => *pc,
+                        _ => *color,
+                    };
+                    if prev_color != *color {
+                        d.color(cx.gfx, *color)?;
+                    }
+                    d.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+                    d.set_active(run)?;
+                } else {
+                    let d = AiThinkingDots::new(cx.gfx, r, *color)?;
+                    kids.InsertAtTop(&d.visual)?;
+                    d.set_active(run)?;
+                    live.ai_dots = Some(d);
                 }
             }
             _ => {
@@ -816,8 +869,8 @@ fn sync_sprites(
             }
             _ => {}
         }
-        let v: Visual = match (&l.pic, &l.dot, &l.ring, &l.slider, &l.wavy, &l.moon) {
-            (Some(pic), _, _, _, _, _) => {
+        let v: Visual = match (&l.pic, &l.dot, &l.ring, &l.slider, &l.wavy, &l.moon, &l.ai_orbit, &l.ai_dots) {
+            (Some(pic), _, _, _, _, _, _, _) => {
                 match l.sprite.draw {
                     Drawn::CheckDot { .. } | Drawn::PresetPill { .. } => {
                         let lv: Visual = pic.layer.visual.cast()?;
@@ -831,19 +884,27 @@ fn sync_sprites(
                     }
                 }
             }
-            (_, Some(d), _, _, _, _) => d.visual.cast()?,
-            (_, _, Some(rg), _, _, _) => rg.visual.cast()?,
-            (_, _, _, Some(sl), _, _) => {
+            (_, Some(d), _, _, _, _, _, _) => d.visual.cast()?,
+            (_, _, Some(rg), _, _, _, _, _) => rg.visual.cast()?,
+            (_, _, _, Some(sl), _, _, _, _) => {
                 sl.overlay.release();
                 sl.holder.cast()?
             }
-            (_, _, _, _, Some(wb), _) => {
+            (_, _, _, _, Some(wb), _, _, _) => {
                 let _ = wb.set_active(false);
                 wb.visual.cast()?
             }
-            (_, _, _, _, _, Some(m)) => {
+            (_, _, _, _, _, Some(m), _, _) => {
                 m.release();
                 m.visual.cast()?
+            }
+            (_, _, _, _, _, _, Some(o), _) => {
+                let _ = o.set_active(false);
+                o.visual.cast()?
+            }
+            (_, _, _, _, _, _, _, Some(d)) => {
+                let _ = d.set_active(false);
+                d.visual.cast()?
             }
             _ => continue,
         };
@@ -1155,7 +1216,7 @@ impl Page {
         Ok(())
     }
 
-    fn parts(&mut self, cx: &Cx, pal: &smooth_core::color::Palette) -> Result<()> {
+    fn parts(&mut self, cx: &Cx, pal: &lumo_core::color::Palette) -> Result<()> {
         let (k, kids) = (cx.scale, self.root.Children()?);
         let area = (self.size.w, self.size.h);
         match self.out.ring {
@@ -1277,7 +1338,7 @@ impl Page {
     }
 
     /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
-    fn sprites(&mut self, cx: &Cx, pal: &smooth_core::color::Palette) -> Result<()> {
+    fn sprites(&mut self, cx: &Cx, pal: &lumo_core::color::Palette) -> Result<()> {
         let list = std::mem::take(&mut self.out.sprites);
         let allow_enter = !self.entered;
         sync_sprites(cx, pal, &mut self.sprites, &mut self.gone, &mut self.dust, &self.sprites_in, &self.above, self.size, self.held.as_deref(), &list, allow_enter)?;
@@ -1340,7 +1401,7 @@ impl Page {
         let Some(live) = self.sprites.values().find(|l| matches!(l.sprite.draw, Drawn::Mark(_))) else { return Ok(()) };
         let Some(pic) = live.pic.as_ref() else { return Ok(()) };
         match live.sprite.draw {
-            Drawn::Mark(smooth_core::config::StartIcon::Smooth) => {
+            Drawn::Mark(lumo_core::config::StartIcon::Smooth) => {
                 go(&pic.layer.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO)
             }
             _ => {
@@ -1678,7 +1739,7 @@ impl Surface {
         }
         let is_toast_swap = change == views::Change::Page
             && (matches!(what, What::Toast)
-                || (matches!(what, What::Island(smooth_core::config::Island::Pill)) && cx.st.pill() == crate::state::Pill::Toast));
+                || (matches!(what, What::Island(lumo_core::config::Island::Pill)) && cx.st.pill() == crate::state::Pill::Toast));
         let pal = cx.st.palette_for(what);
         self.what = what.clone();
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
@@ -1742,7 +1803,7 @@ impl Surface {
                         } else {
                             0.0
                         };
-                        let is_pill_alert = matches!(what, What::Island(smooth_core::config::Island::Pill | smooth_core::config::Island::Activity))
+                        let is_pill_alert = matches!(what, What::Island(lumo_core::config::Island::Pill | lumo_core::config::Island::Activity))
                             && (matches!(cx.st.pill(), crate::state::Pill::Toast | crate::state::Pill::Code) || cx.st.active_live().is_some());
                         let page_spring = if is_pill_alert {
                             cx.motion.notify()
@@ -1908,7 +1969,7 @@ mod tests {
 
     #[test]
     fn mail_state_isolates_folders_and_scopes_unread_only_to_inbox() {
-        use smooth_platform::mail::{MailFolder, Message};
+        use lumo_platform::mail::{MailFolder, Message};
         let msg = |uid: u32, folder: MailFolder, unread: bool| Message {
             uid,
             account: "a@b.com".into(),
@@ -1951,13 +2012,13 @@ mod tests {
 
     #[test]
     fn page_transition_preserves_glass_pin_and_runs_countdown() {
-        use smooth_compose::Backdrop;
-        use smooth_core::config::Island;
+        use lumo_compose::Backdrop;
+        use lumo_core::config::Island;
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         let gfx = Gfx::new().unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         st.cfg.bar.venom = true;
         let lens = Lens::new(&gfx).unwrap();
@@ -1982,7 +2043,7 @@ mod tests {
         }
 
         // Transition to standalone What::Toast with GPU Countdown ring, hover-pause, resume, and same-card swap.
-        let note = smooth_platform::notify::Note { id: 7, app: "Mail".into(), aumid: "Mail".into(), title: "Olek".into(), body: "Lunch?".into(), at: 10, face: None, link: None };
+        let note = lumo_platform::notify::Note { id: 7, app: "Mail".into(), aumid: "Mail".into(), title: "Olek".into(), body: "Lunch?".into(), at: 10, face: None, link: None };
         st.toast = Some(crate::state::Toast::new(note, Duration::from_secs(6), crate::state::To::Sender));
         let toast_r = rect(1546.0, 912.0, 360.0, 114.0);
         {
@@ -2007,14 +2068,14 @@ mod tests {
 
     #[test]
     fn live_call_body_sprites_and_pack_restyle_in_place_work_cleanly() {
-        use smooth_compose::Backdrop;
-        use smooth_core::config::{Island, PanelLook};
+        use lumo_compose::Backdrop;
+        use lumo_core::config::{Island, PanelLook};
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         let gfx = Gfx::new().unwrap();
         // Deliberately simulate a Windows PC with SPI_GETCLIENTAREAANIMATION = false!
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         assert!(st.cfg.look.animations, "Smooth animations stay ON by default even when Windows animations are off");
         assert!(!st.cfg.look.outline, "glossy outline is OFF by default");
@@ -2037,7 +2098,7 @@ mod tests {
         let root_before = settings.page.root.clone();
         for pack in PanelLook::ALL {
             st.cfg.look.panel_look = *pack;
-            st.pal = smooth_core::color::Palette::for_pack(true, pack.pack().default_accent(true), st.cfg.look.tint, pack.pack(), false);
+            st.pal = lumo_core::color::Palette::for_pack(true, pack.pack().default_accent(true), st.cfg.look.tint, pack.pack(), false);
             let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
             settings.restyle_in_place(&cx, &style).unwrap();
         }
@@ -2045,22 +2106,22 @@ mod tests {
 
         // Live Xbox Party call pill (dedicated Island::Activity) & expanded What::Call panel.
         st.live_call = Some(crate::state::LiveCall {
-            info: smooth_core::live::CallInfo {
+            info: lumo_core::live::CallInfo {
                 key: "demo:xbox-party".into(),
                 app: "Xbox Party Chat Host".into(),
                 detail: "In party".into(),
-                kind: smooth_core::live::CallKind::Party,
-                color: smooth_core::color::rgb(0x22c55e),
+                kind: lumo_core::live::CallKind::Party,
+                color: lumo_core::color::rgb(0x22c55e),
                 camera: false,
             },
-            activity: smooth_platform::privacy::Activity {
+            activity: lumo_platform::privacy::Activity {
                 key: "demo:xbox-party".into(),
                 icon_key: "Microsoft.XboxGamingOverlay".into(),
                 pid: 0,
                 exe: String::new(),
                 aumid: "Microsoft.XboxGamingOverlay".into(),
                 name: "Xbox Party Chat Host".into(),
-                kind: smooth_platform::privacy::ActivityKind::Party,
+                kind: lumo_platform::privacy::ActivityKind::Party,
                 camera: false,
                 screen: false,
             },
@@ -2078,7 +2139,7 @@ mod tests {
     fn multi_strip_body_preserves_and_deduplicates_spots_across_tall_panels() {
         use crate::state::Act;
         use crate::ui::Role;
-        use smooth_compose::Backdrop;
+        use lumo_compose::Backdrop;
         use windows::Win32::System::WinRT::*;
 
         // 1. Pure unit test for `merge_strip_outs`: Strip 0 spots survive Strip 1, duplicates collapse.
@@ -2119,7 +2180,7 @@ mod tests {
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         let gfx = Gfx::new().unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let st = State::new(Default::default(), look);
         let lens = Lens::new(&gfx).unwrap();
         let style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 1.0).unwrap();

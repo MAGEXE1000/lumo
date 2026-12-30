@@ -1,10 +1,11 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
 use crate::glass::{fade, go, scale, single, span, ui_color, Glass};
+pub use crate::brands::{draw_ai_thinking_dots, draw_ai_working_ring};
 use crate::{Bitmap, Gfx, Painter};
-use smooth_motion::{Motion, Spring};
-use smooth_shapes::color::Color;
-use smooth_shapes::Rect;
+use lumo_motion::{Motion, Spring};
+use lumo_shapes::color::Color;
+use lumo_shapes::Rect;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -908,9 +909,9 @@ pub fn thanos_vanish(
     // 1. Base card visual: sweeps away smoothly left-to-right behind the dust wave front.
     let base_delay = Duration::from_millis(delay_ms);
     let wipe_ms = match motion.style {
-        smooth_motion::Style::Calm => 200u64,
-        smooth_motion::Style::Fluid => 230u64,
-        smooth_motion::Style::Springy => 240u64,
+        lumo_motion::Style::Calm => 200u64,
+        lumo_motion::Style::Fluid => 230u64,
+        lumo_motion::Style::Springy => 240u64,
     };
     let wipe_dur = Duration::from_millis(wipe_ms);
     let wipe_clip = c.CreateInsetClip()?;

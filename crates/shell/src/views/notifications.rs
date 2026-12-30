@@ -5,11 +5,11 @@
 use super::home::ago;
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::color::Color;
-use smooth_core::date::Date;
-use smooth_core::i18n::{long_date, month_year, tr, weekday_short};
-use smooth_core::{rect, Rect};
-use smooth_platform::notify::Note;
+use lumo_core::color::Color;
+use lumo_core::date::Date;
+use lumo_core::i18n::{long_date, month_year, tr, weekday_short};
+use lumo_core::{rect, Rect};
+use lumo_platform::notify::Note;
 
 const W: f32 = 414.0;
 const PAD: f32 = 16.0;
@@ -109,14 +109,14 @@ pub fn draw(ui: &mut Ui) {
     }
     head.cut_right(8.0);
 
-    let today_title = smooth_core::i18n::capital(&long_date(st.today()));
+    let today_title = lumo_core::i18n::capital(&long_date(st.today()));
     let count_sub = if st.notes.is_empty() {
         tr("No notifications").to_string()
     } else {
-        smooth_core::i18n::plural(st.notes.len() as u64, "notification", "notifications")
+        lumo_core::i18n::plural(st.notes.len() as u64, "notification", "notifications")
     };
-    ui.enter_heading("notif:hdr:title", &today_title, rect(head.x, head.y + 2.0, head.w, 22.0), 16.5, 700, c.text, smooth_compose::Align::Left);
-    ui.enter_text_line("notif:hdr:sub", &count_sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.5, 500, c.dim, smooth_compose::Align::Left, 1);
+    ui.enter_heading("notif:hdr:title", &today_title, rect(head.x, head.y + 2.0, head.w, 22.0), 16.5, 700, c.text, lumo_compose::Align::Left);
+    ui.enter_text_line("notif:hdr:sub", &count_sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.5, 500, c.dim, lumo_compose::Align::Left, 1);
 
     // Hide Calendar smoothly when any notification stack is expanded so alerts get full panel height!
     let cal_h = cal_height(st);
@@ -149,7 +149,7 @@ fn emit_note_sprite(
     let rad = c.card_radius.clamp(16.0, 20.0);
     let sender_key = st.sender(n);
     let app_bmp = (!sender_key.is_empty()).then(|| st.icon(&sender_key)).flatten();
-    let messaging = smooth_core::toast::is_messaging_app(&n.aumid, &n.app);
+    let messaging = lumo_core::toast::is_messaging_app(&n.aumid, &n.app);
     let face = n.face.as_ref().and_then(|f| Some((st.icon(&format!("{}{}", crate::icons::FACE, f.path))?, f.round)));
     let (avatar, app_badge, avatar_round, avatar_is_photo) = match face {
         Some((b, round)) => (Some(b), app_bmp, round || messaging, true),
@@ -294,8 +294,8 @@ fn draw_calendar_card(ui: &mut Ui, r: Rect) {
             let is_today = d == today;
             let on = d == st.day;
             let q = cell.center(28.0, 28.0);
-            let today_bg = if c.dark { Color::WHITE } else { smooth_core::color::rgb(0x141418) };
-            let today_fg = if c.dark { smooth_core::color::rgb(0x0a0a0c) } else { Color::WHITE };
+            let today_bg = if c.dark { Color::WHITE } else { lumo_core::color::rgb(0x141418) };
+            let today_fg = if c.dark { lumo_core::color::rgb(0x0a0a0c) } else { Color::WHITE };
             if is_today {
                 ui.p.fill(q, 9.5, today_bg);
             } else if on {

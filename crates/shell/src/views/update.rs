@@ -2,10 +2,10 @@
 use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::painter::Shared;
-use smooth_core::i18n::tr;
-use smooth_core::release::{Note, Version};
-use smooth_core::{rect, Rect};
+use lumo_compose::painter::Shared;
+use lumo_core::i18n::tr;
+use lumo_core::release::{Note, Version};
+use lumo_core::{rect, Rect};
 
 const W: f32 = 440.0;
 const PAD: f32 = 22.0;
@@ -59,7 +59,7 @@ pub fn draw(ui: &mut Ui) {
     let own = Version::own();
     let newer = u.newer().is_some();
     let shown = u.release.as_ref().map_or(own, |r| r.version);
-    ui.text(&format!("{} {shown}", smooth_core::APP), rect(head.x, head.y + 1.0, head.w, 25.0), 19.0, 600, c.text);
+    ui.text(&format!("{} {shown}", lumo_core::APP), rect(head.x, head.y + 1.0, head.w, 25.0), 19.0, 600, c.text);
     let sub = match (&u.stage, newer) {
         (_, true) => tr("You have {}").replace("{}", &own.to_string()),
         (Stage::Looking, _) => tr("Looking for a new version…").into(),
@@ -162,8 +162,8 @@ pub fn draw_changelog(ui: &mut Ui) {
     head.cut_left(12.0);
 
     let title = tr("What's New in Lumo {}").replace("{}", &st.changelog_version.to_string());
-    ui.enter_heading("chg:hdr:title", &title, rect(head.x, head.y + 2.0, head.w, 24.0), 17.5, 700, c.text, smooth_compose::Align::Left);
-    ui.enter_text_line("chg:hdr:sub", tr("Updated automatically"), rect(head.x, head.y + 26.0, head.w, 17.0), 12.0, 500, c.dim, smooth_compose::Align::Left, 1);
+    ui.enter_heading("chg:hdr:title", &title, rect(head.x, head.y + 2.0, head.w, 24.0), 17.5, 700, c.text, lumo_compose::Align::Left);
+    ui.enter_text_line("chg:hdr:sub", tr("Updated automatically"), rect(head.x, head.y + 26.0, head.w, 17.0), 12.0, 500, c.dim, lumo_compose::Align::Left, 1);
 
     let mut foot = a.cut_bottom(FOOT);
     a.cut_bottom(18.0);

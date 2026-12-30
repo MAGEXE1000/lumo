@@ -1,8 +1,8 @@
 //! Notifications that other apps show.
 use crate::sqlite::Db;
 use crate::Post;
-use smooth_core::looks::Looks;
-use smooth_core::toast::{face_for, lines, link, Face};
+use lumo_core::looks::Looks;
+use lumo_core::toast::{face_for, lines, link, Face};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::File;
@@ -424,8 +424,8 @@ fn text_matches_sender(haystack: &str, sender: &str) -> bool {
             return true;
         }
         // Accent-folded fallback (e.g. "FIMEÑOS" vs "FIMENOS")
-        let hf: String = h.chars().map(smooth_core::search::fold).collect();
-        let nf: String = n.chars().map(smooth_core::search::fold).collect();
+        let hf: String = h.chars().map(lumo_core::search::fold).collect();
+        let nf: String = n.chars().map(lumo_core::search::fold).collect();
         if nf.chars().count() >= 3 && hf.contains(&nf) {
             return true;
         }
@@ -617,7 +617,7 @@ pub fn focus_conversation(hwnd: isize, sender: &str) -> bool {
 }
 
 fn is_messaging_app(aumid: &str, app: &str) -> bool {
-    if smooth_core::toast::is_messaging_app(aumid, app) {
+    if lumo_core::toast::is_messaging_app(aumid, app) {
         return true;
     }
     let hay = format!("{} {}", aumid.to_ascii_lowercase(), app.to_ascii_lowercase());

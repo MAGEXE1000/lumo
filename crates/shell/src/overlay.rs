@@ -6,15 +6,15 @@ use crate::surface::{px, Cx, Place, Surface};
 use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
-use smooth_compose::parts::{Frame, Lens};
-use smooth_compose::play::{self, Away, Carrier, Held};
-use smooth_compose::{Backdrop, Bitmap, ClipDrop, ClipDropKind, Gfx, GlassStyle, Layer, Shape, Thumb, Thumbs, WindowMorph};
-use smooth_core::config::{Edge, Island};
-use smooth_core::{rect, Rect};
-use smooth_motion::Motion;
-use smooth_platform::taskbar::Strip;
-use smooth_platform::util::Monitor;
-use smooth_platform::wins::Landing;
+use lumo_compose::parts::{Frame, Lens};
+use lumo_compose::play::{self, Away, Carrier, Held};
+use lumo_compose::{Backdrop, Bitmap, ClipDrop, ClipDropKind, Gfx, GlassStyle, Layer, Shape, Thumb, Thumbs, WindowMorph};
+use lumo_core::config::{Edge, Island};
+use lumo_core::{rect, Rect};
+use lumo_motion::Motion;
+use lumo_platform::taskbar::Strip;
+use lumo_platform::util::Monitor;
+use lumo_platform::wins::Landing;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -63,7 +63,8 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
     let candidate = match w {
         // Start morphs cleanly up out of the main center pill (Video 1), falling back to Apps only if Pill is hidden.
         What::Start => Some(if has(Island::Pill) { Island::Pill } else { Island::Apps }),
-        What::Home | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Code | What::Clips | What::Shot | What::Update | What::Changelog => Some(Island::Pill),
+        What::Home | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Code | What::Clips | What::Shelf | What::Vault | What::Shot | What::Update | What::Changelog => Some(Island::Pill),
+        What::Ai => Some(if has(Island::Ai) || st.has_ai_island() { Island::Ai } else { Island::Pill }),
         What::Call => Some(if st.has_activity_pill() { Island::Activity } else { Island::Pill }),
         What::Music => Some(if st.activity_pill() == Some(ActivityPill::Media) { Island::Activity } else { Island::Pill }),
         What::Notifications => Some(if has(Island::Clock) { Island::Clock } else { Island::Pill }),
@@ -76,7 +77,7 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
     has(candidate).then_some(candidate)
 }
 pub fn in_the_middle(w: &What) -> bool {
-    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher | What::Uninstall)
+    matches!(w, What::Settings(_) | What::Accounts | What::Welcome(_) | What::Switcher | What::Uninstall)
 }
 
 /// How much of the bar a screen shows.
@@ -221,7 +222,7 @@ impl Overlay {
         let scale = m.scale * st.cfg.general.size.factor_for(m.h as f32 / m.scale);
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(lumo_platform::util::hwnd(show), false)? };
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
         let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
@@ -381,7 +382,7 @@ impl Overlay {
         }
         let height = (layout::strip(st) * self.scale).round() as i32;
         let top = st.cfg.bar.edge == Edge::Top;
-        if smooth_platform::taskbar::work_area(self.m.id).is_some_and(|w| smooth_platform::taskbar::strip_uncovered(w, &self.m, top, height)) {
+        if lumo_platform::taskbar::work_area(self.m.id).is_some_and(|w| lumo_platform::taskbar::strip_uncovered(w, &self.m, top, height)) {
             self.reserve(st, true);
         }
     }
@@ -1003,7 +1004,7 @@ impl Overlay {
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, s.rect.h) * k) as i32));
         }
         if v != self.region {
-            let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
+            let bounds = lumo_core::layout::input_bounds(&v, self.m.w, self.m.h);
             if bounds != self.input_bounds {
                 win::place(self.input, self.m.x + bounds.0, self.m.y + bounds.1, bounds.2, bounds.3);
                 self.input_bounds = bounds;
@@ -1281,7 +1282,7 @@ impl Overlay {
         let h = w * to.h / to.w;
         let on = |at: i32, size: f32, all: i32| (at as f32 - size / 2.0).clamp(12.0 * k, (all as f32 - size - 12.0 * k).max(12.0 * k));
         let from = rect(on(at.0 - self.m.x, w, self.m.w), on(at.1 - self.m.y, h, self.m.h), w, h);
-        let v = smooth_compose::play::fly(&self.gfx, b, k, from, to, views::bar::SHOT_ROUND * k, f.fresh, time).ok()?;
+        let v = lumo_compose::play::fly(&self.gfx, b, k, from, to, views::bar::SHOT_ROUND * k, f.fresh, time).ok()?;
         self.panels.Children().and_then(|c| c.InsertAtTop(&v)).ok()?;
         self.shot_flight = Some(v);
         Some(time)
@@ -1306,7 +1307,7 @@ impl Overlay {
         &mut self,
         shot: Option<&Bitmap>,
         icon: Option<&Bitmap>,
-        bg: smooth_core::color::Color,
+        bg: lumo_core::color::Color,
         win_desktop: Rect,
         icon_local: Rect,
         opening: bool,
@@ -1577,7 +1578,7 @@ mod tests {
     }
     #[test]
     fn floating_panels_leave_their_islands_in_place() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;

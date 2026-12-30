@@ -2,17 +2,19 @@
 //! anything that has to move is declared here and carried out by the compositor.
 use crate::state::*;
 #[allow(unused_imports)]
-pub use smooth_compose::{draw_mail_hero_stack, draw_provider_badge, Entrance, MailBrand};
-use smooth_compose::{Align, Bitmap, Painter, TextStyle, Thumb};
-use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::StartIcon;
-use smooth_core::{rect, Rect};
+pub use lumo_compose::{
+    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, Brand, Entrance, MailBrand,
+};
+use lumo_compose::{Align, Bitmap, Painter, TextStyle, Thumb};
+use lumo_core::color::{rgb, Color, Palette};
+use lumo_core::config::StartIcon;
+use lumo_core::{rect, Rect};
 use std::rc::Rc;
 
 #[allow(dead_code)]
 pub mod g {
-    //! Icon codes mapped to authentic rounded Coolicons vector paths in `smooth_compose::icons`.
-    use smooth_compose::icons::glyph as cg;
+    //! Icon codes mapped to authentic rounded Coolicons vector paths in `lumo_compose::icons`.
+    use lumo_compose::icons::glyph as cg;
     pub const SETTINGS: char = '\u{E713}';
     pub const SEARCH: char = '\u{E721}';
     pub const REFRESH: char = '\u{E72C}';
@@ -117,7 +119,7 @@ pub mod g {
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 
-    // Rounded Coolicons v2 glyphs (verified in `smooth_compose::icons::glyph`).
+    // Rounded Coolicons v2 glyphs (verified in `lumo_compose::icons::glyph`).
     pub const POWER_BATTERY: char = cg::POWER_BATTERY;
     pub const TOOLS: char = cg::TOOLS;
     pub const TOOLBOX: char = cg::TOOLBOX;
@@ -145,7 +147,7 @@ pub mod g {
     pub const ZAP: char = cg::ZAP;
     pub const TERMINAL: char = cg::TERMINAL;
     pub const CHECK_ALL: char = cg::CHECK_ALL;
-    // Rounded Coolicons v3 glyphs (verified in `smooth_compose::icons::glyph`).
+    // Rounded Coolicons v3 glyphs (verified in `lumo_compose::icons::glyph`).
     pub const PAPERCLIP: char = cg::PAPERCLIP;
     pub const REPLY: char = cg::REPLY;
     pub const TRASH_FULL: char = cg::TRASH_FULL;
@@ -155,7 +157,7 @@ pub mod g {
     pub const ARCHIVE: char = cg::ARCHIVE;
     pub const STAR: char = cg::STAR;
     pub const EYE: char = cg::EYE;
-    // Rounded Coolicons v4 glyphs for Personalize & Music (verified in `smooth_compose::icons::glyph`).
+    // Rounded Coolicons v4 glyphs for Personalize & Music (verified in `lumo_compose::icons::glyph`).
     pub const GALLERY: char = cg::GALLERY;
     pub const WALLPAPER: char = cg::WALLPAPER;
     pub const CURSOR: char = cg::CURSOR;
@@ -167,7 +169,7 @@ pub mod g {
     pub const SHIELD_LOCK: char = cg::SHIELD_LOCK;
     pub const IMAGES: char = cg::IMAGES;
     pub const VINYL: char = cg::VINYL;
-    // Rounded Coolicons v5 glyphs for full IMAP Mail & Multi-Select (verified in `smooth_compose::icons::glyph`).
+    // Rounded Coolicons v5 glyphs for full IMAP Mail & Multi-Select (verified in `lumo_compose::icons::glyph`).
     pub const SEND: char = cg::SEND;
     pub const MAIL_OPEN: char = cg::MAIL_OPEN;
     pub const CHECK_SQUARE: char = cg::CHECK_SQUARE;
@@ -188,6 +190,16 @@ pub mod g {
     pub const FORWARD: char = cg::FORWARD;
     pub const CLOUD_DOWNLOAD: char = cg::CLOUD_DOWNLOAD;
     pub const ROCKET: char = cg::ROCKET;
+    // Rounded Coolicons v5 v11 glyphs (Drop File Shelf & drag-out grip handle; UNDO already above).
+    pub const SHELF: char = cg::SHELF;
+    pub const DRAG: char = cg::DRAG;
+    // Rounded Coolicons v5 v12 glyphs (Vault / Connected Accounts).
+    pub const SHIELD_CHECK: char = cg::SHIELD_CHECK;
+    pub const USER_PLUS: char = cg::USER_PLUS;
+    pub const UNLOCK: char = cg::UNLOCK;
+    pub const KEY_ICON: char = cg::KEY;
+    pub const EYE_OFF: char = cg::EYE_OFF;
+    pub const PLUS: char = cg::PLUS;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,7 +309,7 @@ pub enum Drawn {
         fg: Color,
         radius: f32,
     },
-    /// Compositor-animated circular progress gauge (`smooth_compose::RingGauge`): sweeps smoothly
+    /// Compositor-animated circular progress gauge (`lumo_compose::RingGauge`): sweeps smoothly
     /// from `0% -> value` on panel open and glides to live telemetry updates without resetting.
     Ring {
         col: Color,
@@ -323,7 +335,7 @@ pub enum Drawn {
         pop_seq: u32,
         entrance: Entrance,
     },
-    /// GPU-composited capsule slider bar (`smooth_compose::SliderBar`) for immediate Volume &
+    /// GPU-composited capsule slider bar (`lumo_compose::SliderBar`) for immediate Volume &
     /// Brightness controls with silky `Motion::slider_glide()` inertia and clean 0% track edge.
     Slider {
         fill_col: Color,
@@ -342,14 +354,14 @@ pub enum Drawn {
         color: Color,
         align: Align,
     },
-    /// GPU-composited Material 3 Expressive wavy progress bar (`smooth_compose::WavyBar`).
+    /// GPU-composited Material 3 Expressive wavy progress bar (`lumo_compose::WavyBar`).
     Wavy {
         value: f32,
         active_col: Color,
         track_col: Color,
         moving: bool,
     },
-    /// GPU-composited DND Moon button (`smooth_compose::MoonFill`): liquid crescent fill/empty
+    /// GPU-composited DND Moon button (`lumo_compose::MoonFill`): liquid crescent fill/empty
     /// with gentle tilt & spring pop and ZERO white background circle.
     MoonToggle {
         on: bool,
@@ -396,6 +408,16 @@ pub enum Drawn {
     SuccessCheck {
         bg: Color,
         fg: Color,
+    },
+    /// Zero-CPU GPU orbiting luminous comet halo around a working AI brand icon (`lumo_compose::AiOrbitRing`).
+    AiOrbit {
+        accent: Color,
+        active: bool,
+    },
+    /// Zero-CPU GPU staggered 3-dot thinking wave (`lumo_compose::AiThinkingDots`).
+    AiDots {
+        color: Color,
+        active: bool,
     },
 }
 impl PartialEq for Drawn {
@@ -564,6 +586,8 @@ impl PartialEq for Drawn {
                     && (ar - br).abs() < 0.1
             }
             (Drawn::SuccessCheck { bg: ab, fg: af }, Drawn::SuccessCheck { bg: bb, fg: bf }) => ab == bb && af == bf,
+            (Drawn::AiOrbit { accent: aa, active: ab }, Drawn::AiOrbit { accent: ba, active: bb }) => aa == ba && ab == bb,
+            (Drawn::AiDots { color: aa, active: ab }, Drawn::AiDots { color: ba, active: bb }) => aa == ba && ab == bb,
             _ => false,
         }
     }
@@ -648,7 +672,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn card(&self, r: Rect) {
         let q = self.c.card_radius;
         self.p.fill(r, q, self.c.card);
-        if self.c.pack == smooth_core::color::Pack::Ink {
+        if self.c.pack == lumo_core::color::Pack::Ink {
             self.p.stroke(r, q, 1.0, self.c.line);
         }
     }
@@ -681,7 +705,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim, 600),
         };
         let q = match self.c.pack {
-            smooth_core::color::Pack::Pebbles => r.h / 2.0,
+            lumo_core::color::Pack::Pebbles => r.h / 2.0,
             _ => (r.h / 2.0).min(self.c.control_radius),
         };
         self.p.fill(r, q, bg);
@@ -718,7 +742,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.spot(r, label, radius, act).role = Role::Toggle(on);
     }
     /// Thick pure-contrast GPU-composited capsule slider (Volume & Brightness bars) backed by
-    /// `smooth_compose::SliderBar` (`Motion::slider_glide()`). At `value <= 0.01`, renders pure
+    /// `lumo_compose::SliderBar` (`Motion::slider_glide()`). At `value <= 0.01`, renders pure
     /// clean track with zero clipped white sliver behind the icon!
     pub fn capsule_slider(&mut self, r: Rect, value: f32, glyph: char, readout: &str, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
@@ -751,11 +775,11 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
         let q = match self.c.pack {
-            smooth_core::color::Pack::Pebbles => r.h / 2.0,
+            lumo_core::color::Pack::Pebbles => r.h / 2.0,
             _ => (r.h / 2.0).min(self.c.control_radius),
         };
         match self.c.pack {
-            smooth_core::color::Pack::Graphite => {
+            lumo_core::color::Pack::Graphite => {
                 let segs = 18usize;
                 let lit = (v * segs as f32).round() as usize;
                 let gap = 2.5;
@@ -765,7 +789,7 @@ impl<'a, 'p> Ui<'a, 'p> {
                     self.p.fill(rect(sx, r.y + 4.0, sw, (r.h - 8.0).max(8.0)), 2.0, if i < lit { self.c.accent } else { self.c.track });
                 }
             }
-            smooth_core::color::Pack::Ink => {
+            lumo_core::color::Pack::Ink => {
                 let bar = rect(r.x, r.cy() - 1.5, r.w, 3.0);
                 self.p.fill(bar, 1.5, self.c.track);
                 self.p.fill(rect(bar.x, bar.y, bar.w * v, 3.0), 1.5, self.c.text);
@@ -792,11 +816,11 @@ impl<'a, 'p> Ui<'a, 'p> {
         let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
         let key_head = items.first().map_or("", |i| i.0.as_str());
         let pill_bg = match self.c.pack {
-            smooth_core::color::Pack::Poster | smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Pebbles => self.c.accent,
+            lumo_core::color::Pack::Poster | lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Pebbles => self.c.accent,
             _ => self.c.raised,
         };
         let pill_fg = match self.c.pack {
-            smooth_core::color::Pack::Poster | smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Pebbles => self.c.on_accent,
+            lumo_core::color::Pack::Poster | lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Pebbles => self.c.on_accent,
             _ => self.c.text,
         };
         for ((label, on, act), cell) in items.iter().zip(cells) {
@@ -837,7 +861,10 @@ impl<'a, 'p> Ui<'a, 'p> {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
-        let secret = matches!(f, Field::WifiPassword | Field::MailPassword);
+        let secret = matches!(
+            f,
+            Field::WifiPassword | Field::MailPassword | Field::AiSecret | Field::VaultPassword | Field::VaultApiSecret
+        );
         let mask = |s: String| {
             if secret {
                 "•".repeat(s.chars().count())
@@ -924,7 +951,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             delay_ms: delay_ms as u32,
         });
     }
-    /// Declare a GPU-composited Material 3 Expressive wavy progress bar (`smooth_compose::WavyBar`).
+    /// Declare a GPU-composited Material 3 Expressive wavy progress bar (`lumo_compose::WavyBar`).
     /// Pass `value < 0.0` (e.g. `-1.0`) for true M3 Expressive indeterminate sweeping capsule mode;
     /// pass `0.0..=1.0` for determinate advancing wavy progress.
     #[allow(dead_code, clippy::too_many_arguments)]
@@ -949,7 +976,30 @@ impl<'a, 'p> Ui<'a, 'p> {
             delay_ms: 0,
         });
     }
-    /// Declare a GPU-composited DND Moon button (`smooth_compose::MoonFill`): liquid crescent fill
+    /// Declare a zero-CPU GPU orbiting comet ring around a working AI icon (`AiOrbitRing`).
+    /// When `active == false`, compositor animations stop immediately (0% idle GPU/CPU).
+    #[allow(dead_code)]
+    pub fn ai_orbit_ring(&mut self, key: impl Into<String>, r: Rect, accent: Color, active: bool) {
+        self.out.sprites.push(Sprite {
+            key: key.into(),
+            r,
+            draw: Drawn::AiOrbit { accent, active },
+            magnify: false,
+            delay_ms: 0,
+        });
+    }
+    /// Declare zero-CPU GPU staggered 3-dot AI thinking wave (`AiThinkingDots`).
+    #[allow(dead_code)]
+    pub fn ai_thinking_dots(&mut self, key: impl Into<String>, r: Rect, color: Color, active: bool) {
+        self.out.sprites.push(Sprite {
+            key: key.into(),
+            r,
+            draw: Drawn::AiDots { color, active },
+            magnify: false,
+            delay_ms: 0,
+        });
+    }
+    /// Declare a GPU-composited DND Moon button (`lumo_compose::MoonFill`): liquid crescent fill
     /// when `on == true` and outline crescent when `on == false`, with ZERO white background circle.
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn moon_toggle(&mut self, key: impl Into<String>, r: Rect, on: bool, size: f32, dim_col: Color, active_col: Color) {
@@ -1157,11 +1207,11 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Who a notification is from: messaging/contact picture BIG with the true app icon in a crisp
     /// circular badge on the bottom-right corner, or the true app icon BIG.
-    pub fn sender(&self, n: &smooth_platform::notify::Note, r: Rect) {
+    pub fn sender(&self, n: &lumo_platform::notify::Note, r: Rect) {
         let sender_key = self.st.sender(n);
         let app_bmp = (!sender_key.is_empty()).then(|| self.st.icon(&sender_key)).flatten();
         let app_ref = if sender_key.is_empty() { IconRef::Glyph(g::BELL) } else { IconRef::App(sender_key.clone()) };
-        let messaging = smooth_core::toast::is_messaging_app(&n.aumid, &n.app);
+        let messaging = lumo_core::toast::is_messaging_app(&n.aumid, &n.app);
         match n.face.as_ref().filter(|_| self.p.sees(r)).and_then(|f| Some((self.st.icon(&format!("{}{}", crate::icons::FACE, f.path))?, f.round))) {
             Some((b, round)) => {
                 let rad = if round || messaging { r.h / 2.0 } else { r.h * 0.28 };
@@ -1192,7 +1242,7 @@ impl<'a, 'p> Ui<'a, 'p> {
 
 /// Crisp capsule battery pill: solid vibrant emerald green with a centered filled Iconoir lightning
 /// bolt inside while charging (zero mid-bolt seam); clean matte outline & charge bar on battery.
-pub fn draw_battery_pill(p: &Painter, c: &Palette, b: &smooth_platform::power::Battery, r: Rect) {
+pub fn draw_battery_pill(p: &Painter, c: &Palette, b: &lumo_platform::power::Battery, r: Rect) {
     let pct = (b.percent as f32 / 100.0).clamp(0.0, 1.0);
     let bw = (r.w - 3.5).max(18.0);
     let bh = r.h.clamp(12.0, 15.0);
@@ -1234,14 +1284,14 @@ pub fn draw_corner_app_badge(p: &Painter, app_icon: &Bitmap, bounds: Rect, ring_
     let by = bounds.bottom() - s - pad;
     let badge = rect(bx, by, s, s);
     p.circle(badge.cx(), badge.cy(), s * 0.5 + pad, ring_col);
-    p.circle(badge.cx(), badge.cy(), s * 0.5, smooth_core::color::rgb(0x18181c));
+    p.circle(badge.cx(), badge.cy(), s * 0.5, lumo_core::color::rgb(0x18181c));
     p.image(app_icon, badge.inset(1.0, 1.0), (s - 2.0) * 0.5, 1.0);
 }
 
 /// Pick crisp dark or white ink for maximum contrast on top of `bg`.
 pub fn ink_on(bg: Color) -> Color {
     if bg.luminance() > 0.36 {
-        smooth_core::color::rgb(0x0b0b0e)
+        lumo_core::color::rgb(0x0b0b0e)
     } else {
         Color::WHITE
     }
@@ -1536,7 +1586,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             p.fill(r, *rad, bg);
             if *checked {
                 p.stroke(r, *rad, 1.25, c.accent.alpha(0.65));
-            } else if c.pack == smooth_core::color::Pack::Ink {
+            } else if c.pack == lumo_core::color::Pack::Ink {
                 p.stroke(r, *rad, 1.0, c.line);
             }
             let mut inner = r.inset(10.0, 7.0);
@@ -1579,6 +1629,54 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             p.circle(r.cx(), r.cy(), rad * 0.78, *bg);
             p.icon(g::CHECK, r, (rad * 0.88).clamp(16.0, 32.0), *fg);
         }
+        Drawn::AiOrbit { accent, active } => {
+            if *active {
+                draw_ai_working_ring(p, r.cx(), r.cy(), (r.w.min(r.h) * 0.48).max(4.0), 0.25, *accent);
+            }
+        }
+        Drawn::AiDots { color, active } => {
+            if *active {
+                draw_ai_thinking_dots(p, r, 0.25, *color);
+            }
+        }
+    }
+}
+
+/// Draw an integrated app's authentic icon: uses the real installed `.exe` icon (lazy-cached via
+/// `icons::BRAND` + `lumo_platform::ai_accounts::resolve_brand_exe`) when available, or falls back
+/// seamlessly to `lumo_compose::draw_brand(p, r, brand)`.
+#[allow(dead_code)]
+pub fn draw_app_brand(p: &Painter, st: &State, r: Rect, brand: Brand) {
+    let key = format!("{}{}", crate::icons::BRAND, brand.name());
+    if let Some(bmp) = st.icon(&key) {
+        p.image_fit(&bmp, r, 1.0);
+    } else {
+        draw_brand(p, r, brand);
+    }
+}
+
+/// Map `AiProvider` to its authentic multi-color `Brand` mark.
+#[allow(dead_code)]
+pub fn brand_for_ai(provider: lumo_core::config::AiProvider) -> Brand {
+    use lumo_core::config::AiProvider as P;
+    match provider {
+        P::Antigravity => Brand::Antigravity,
+        P::Claude => Brand::Claude,
+        P::Codex => Brand::Codex,
+        P::Copilot => Brand::Copilot,
+        P::Gemini => Brand::Gemini,
+        P::Cursor => Brand::Cursor,
+        P::T3Code => Brand::T3Code,
+        P::Custom => Brand::Custom,
+    }
+}
+
+/// Map `VaultProvider` to its authentic multi-color `Brand` mark.
+#[allow(dead_code)]
+pub fn brand_for_vault(provider: lumo_core::config::VaultProvider) -> Brand {
+    match provider {
+        lumo_core::config::VaultProvider::Bitwarden => Brand::Bitwarden,
+        lumo_core::config::VaultProvider::ProtonPass => Brand::ProtonPass,
     }
 }
 
@@ -1644,5 +1742,5 @@ pub fn bytes(n: u64) -> String {
         _ => (n / 1024.0, "KB"),
     };
     let s = if v >= 100.0 || u == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
-    format!("{} {}", if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s }, smooth_core::i18n::tr(u))
+    format!("{} {}", if lumo_core::i18n::decimal_comma() { s.replace('.', ",") } else { s }, lumo_core::i18n::tr(u))
 }

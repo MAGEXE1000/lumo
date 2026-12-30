@@ -5,7 +5,7 @@
 //! `WM_ENDSESSION`, `Ctrl+C` / console close / logoff (`SetConsoleCtrlHandler`), process `atexit`,
 //! unhandled native exceptions (`SetUnhandledExceptionFilter`), Rust panic unwind in `main`, and
 //! crash recovery via `taskbar::give_back` on next startup.
-use smooth_platform::{taskbar, util};
+use lumo_platform::{taskbar, util};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Once;

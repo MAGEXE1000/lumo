@@ -130,6 +130,86 @@ pub fn post_form(url: &str, body: &str) -> Result<u32> {
     }
 }
 
+/// Response returned by `request_https` (status code + UTF-8 body bytes).
+#[derive(Clone, Debug)]
+pub struct HttpResponse {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// General HTTPS request helper supporting custom verbs (`GET`/`POST`), arbitrary request headers,
+/// and request/response bodies (capped at `limit` bytes). Always enforces HTTPS TLS via WinHTTP.
+pub fn request_https(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limit: usize,
+) -> Result<HttpResponse> {
+    unsafe {
+        let wide: Vec<u16> = url.encode_utf16().collect();
+        if wide.is_empty() {
+            return Err(E_INVALIDARG.into());
+        }
+        let mut u = URL_COMPONENTS {
+            dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+            dwHostNameLength: u32::MAX,
+            dwUrlPathLength: u32::MAX,
+            ..Default::default()
+        };
+        WinHttpCrackUrl(&wide, 0, &mut u)?;
+        if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+            return Err(E_INVALIDARG.into());
+        }
+        let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
+        // SAFETY: the host pointer lies inside `wide`, which outlives this block.
+        let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
+        let path = HSTRING::from_wide(&request_path(&wide[after..]));
+        let verb = HSTRING::from(method);
+        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION")));
+        let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+        WinHttpSetTimeouts(s.0, 6000, 6000, 8000, 15000)?;
+        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        let r = Handle::new(WinHttpOpenRequest(c.0, &verb, &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        let hdr_str: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let hdr_w: Vec<u16> = hdr_str.encode_utf16().collect();
+        let hdr_opt = (!hdr_w.is_empty()).then_some(hdr_w.as_slice());
+        let (ptr, len) = match body {
+            Some(b) if !b.is_empty() => (Some(b.as_ptr() as *const c_void), b.len() as u32),
+            _ => (None, 0u32),
+        };
+        WinHttpSendRequest(r.0, hdr_opt, ptr, len, len, 0)?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            Some(&mut code as *mut _ as _),
+            &mut n,
+            std::ptr::null_mut(),
+        )?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            let mut got = 0u32;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut got)?;
+            if got == 0 || out.len() >= limit {
+                break;
+            }
+            let take = (got as usize).min(limit.saturating_sub(out.len()));
+            out.extend_from_slice(&buf[..take]);
+        }
+        Ok(HttpResponse { status: code, body: out })
+    }
+}
+
 /// What follows the host in a URL, as the path of a request: `:port` is dropped, a missing path
 /// becomes `/` (also before a query), and the `#fragment` is never sent.
 fn request_path(rest: &[u16]) -> Vec<u16> {

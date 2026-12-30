@@ -2,9 +2,9 @@
 //! Folders and Edit Apps organization) into a smoothly-resizing 2-pane finder.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::AppGroup;
-use smooth_core::i18n::tr;
-use smooth_core::{rect, Rect};
+use lumo_core::config::AppGroup;
+use lumo_core::i18n::tr;
+use lumo_core::{rect, Rect};
 use std::collections::HashSet;
 
 const PAD: f32 = 16.0;
@@ -37,7 +37,7 @@ fn loose_pins(st: &State) -> Vec<String> {
 }
 
 /// Visible installed apps shown in Start All Apps / Group pickers (filters driver/TAP/DCO clutter).
-fn listed(st: &State) -> Vec<&smooth_platform::apps::App> {
+fn listed(st: &State) -> Vec<&lumo_platform::apps::App> {
     st.visible_apps()
 }
 
@@ -119,7 +119,7 @@ fn draw_search_bar(ui: &mut Ui, r: Rect) {
     let empty_display = ui.st.drafts.get(&Field::Search).is_none_or(|t| t.display_text().is_empty());
     if empty_display {
         // Always bounce the Start search prompt on fresh open, even when Search immediately takes focus!
-        ui.enter_heading("start:hdr:prompt", prompt, inner, 17.0, 500, c.faint, smooth_compose::Align::Left);
+        ui.enter_heading("start:hdr:prompt", prompt, inner, 17.0, 500, c.faint, lumo_compose::Align::Left);
         ui.out.edits.push((Field::Search, inner, 17.0));
         if ui.st.field == Some(Field::Search) {
             ui.out.caret = Some(rect(inner.x, inner.cy() - 17.0 * 0.7, 1.6, 17.0 * 1.4));
@@ -248,7 +248,7 @@ fn tile(
     id: &str,
     act: Act,
     alt_menu: Menu,
-    badge: Option<(char, smooth_core::color::Color, Act)>,
+    badge: Option<(char, lumo_core::color::Color, Act)>,
     draggable: bool,
     enter_order: Option<usize>,
     drop_target: bool,
@@ -260,7 +260,7 @@ fn tile(
     if is_dragging_self {
         ui.p.fill(q, rad, ui.c.well);
         ui.p.stroke(q, rad, 1.2, ui.c.line);
-    } else if ui.c.pack == smooth_core::color::Pack::Pebbles {
+    } else if ui.c.pack == lumo_core::color::Pack::Pebbles {
         ui.p.fill(q, rad, ui.c.card.alpha(0.65));
     }
     let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
@@ -288,10 +288,10 @@ fn tile(
     ui.p.text(
         &name,
         label_r,
-        smooth_compose::TextStyle {
+        lumo_compose::TextStyle {
             size: 11.5,
             weight: 600,
-            align: smooth_compose::Align::Center,
+            align: lumo_compose::Align::Center,
             color: if is_dragging_self { ui.c.faint } else { ui.c.text },
             wrap: true,
         },
@@ -362,7 +362,7 @@ fn folder_tile(ui: &mut Ui, r: Rect, grp: &AppGroup, editing: bool, drop_target:
     ui.p.text(
         name,
         rect(q.x + 2.0, q.y + 53.0, q.w - 4.0, 28.0),
-        smooth_compose::TextStyle { size: 11.5, weight: 700, align: smooth_compose::Align::Center, color: c.text, wrap: true },
+        lumo_compose::TextStyle { size: 11.5, weight: 700, align: lumo_compose::Align::Center, color: c.text, wrap: true },
     );
 
     if editing {
@@ -571,7 +571,7 @@ pub fn body(ui: &mut Ui) {
                 ui.p.text(
                     &app.name,
                     rect(q.x + 3.0, q.y + 52.0, q.w - 6.0, 29.0),
-                    smooth_compose::TextStyle { size: 11.5, weight: if is_pin { 700 } else { 600 }, align: smooth_compose::Align::Center, color: c.text, wrap: true },
+                    lumo_compose::TextStyle { size: 11.5, weight: if is_pin { 700 } else { 600 }, align: lumo_compose::Align::Center, color: c.text, wrap: true },
                 );
                 if is_pin {
                     let chk = rect(q.right() - 21.0, q.y + 4.0, 17.0, 17.0);
@@ -726,11 +726,11 @@ fn results(ui: &mut Ui, mut a: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smooth_core::edit::TextBox;
+    use lumo_core::edit::TextBox;
 
     #[test]
     fn start_is_compact_by_default_and_resizes_dynamically_on_search() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let ctx = Ctx { apps: 8, monitor: 0, w: 1920.0, h: 1080.0 };
         st.cfg.bar.start_pins = Some((0..12).map(|i| format!("app:{i}")).collect());

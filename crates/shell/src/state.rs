@@ -1,22 +1,25 @@
 //! Everything the interface can show, and everything it can ask for.
-use smooth_compose::Bitmap;
-use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{Color, ColorTheme, Palette};
-use smooth_core::config::{Agents, AppsOn, AppGroup, Config, Island, MusicStyle, NotifyAnchor, PanelStyle, Space, SpaceIcon, SpaceLayout, ThemePart};
-use smooth_core::date::{minutes, Date};
-use smooth_core::edit::TextBox;
-use smooth_core::feeds::{Town, Weather};
-use smooth_core::ics::Event;
-use smooth_core::release::{Release, Version};
-use smooth_core::stash::{Sort, Stash};
-use smooth_core::store::{Habit, OwnEvent, QuickNote, ScreenTime, Todo};
-use smooth_core::tasks::Task;
-use smooth_core::usage::Plan;
-use smooth_core::Rect;
-use smooth_platform as os;
-use smooth_platform::image::Pixels;
+use lumo_compose::Bitmap;
+use lumo_core::agents::{Agent, Phase};
+use lumo_core::color::{Color, ColorTheme, Palette};
+use lumo_core::config::{
+    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, Config, Island, MusicStyle, NotifyAnchor, PanelStyle, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
+};
+use lumo_core::date::{minutes, Date};
+use lumo_core::edit::TextBox;
+use lumo_core::feeds::{Town, Weather};
+use lumo_core::ics::Event;
+use lumo_core::release::{Release, Version};
+use lumo_core::stash::{Sort, Stash, StashItem};
+use lumo_core::store::{Habit, OwnEvent, QuickNote, ScreenTime, Todo};
+use lumo_core::tasks::Task;
+use lumo_core::usage::Plan;
+use lumo_core::Rect;
+use lumo_platform as os;
+use lumo_platform::image::Pixels;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -61,6 +64,14 @@ pub enum What {
     Code,
     /// What was copied, to choose from.
     Clips,
+    /// Drag-and-drop File Shelf carrying files, folders & URLs across Spaces and apps.
+    Shelf,
+    /// Dedicated AI Hub panel opened from `Island::Ai` or Home/Search.
+    Ai,
+    /// Native Bitwarden & Proton Pass Password Vault panel (`What::Vault`).
+    Vault,
+    /// Unified Connected Accounts hub (`AI`, `Passwords`, `Mail`).
+    Accounts,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
@@ -218,6 +229,128 @@ pub enum Field {
     MailForwardTo,
     /// Optional top note input for Mail Forward / Resend inside `What::Mail` reader.
     MailForwardNote,
+    /// Inline Add AI Account label (`Work Claude`, `Personal Copilot`, etc.).
+    AiLabel,
+    /// Inline Add AI Account handle/email.
+    AiHandle,
+    /// Inline Add AI Account secret (API key or OAuth token, masked, stored in Credential Manager).
+    AiSecret,
+    /// Inline Add AI Account endpoint URL (for CustomUrl or custom provider).
+    AiEndpoint,
+    /// Live search input inside `What::Vault`.
+    VaultSearch,
+    /// Inline Vault account label (`Work Bitwarden`, `Personal Proton`).
+    VaultLabel,
+    /// Inline Vault account email / login identifier.
+    VaultEmail,
+    /// Inline Vault master password (masked, never persisted in plaintext).
+    VaultPassword,
+    /// Inline Bitwarden/Vaultwarden server URL (default `https://vault.bitwarden.com`).
+    VaultServer,
+    /// Inline Bitwarden 2FA code input.
+    Vault2FA,
+    /// Inline Bitwarden API key client_id.
+    VaultApiClient,
+    /// Inline Bitwarden API key client_secret (masked).
+    VaultApiSecret,
+}
+
+/// Active tab inside the unified Connected Accounts hub (`What::Accounts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum AccountsTab {
+    #[default]
+    Ai,
+    Passwords,
+    Mail,
+}
+impl AccountsTab {
+    #[allow(dead_code)]
+    pub const ALL: [AccountsTab; 3] = [AccountsTab::Ai, AccountsTab::Passwords, AccountsTab::Mail];
+}
+
+/// Inline GitHub Copilot OAuth Device Flow state while awaiting user authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFlowState {
+    pub account_id: String,
+    pub label: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub device_code: String,
+    pub interval_secs: u64,
+    pub status_msg: String,
+}
+
+/// Draft state for the inline Add AI Account form inside `What::Ai` / `What::Accounts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiConnectDraft {
+    pub provider: AiProvider,
+    pub auth: AiAuthKind,
+    pub error: Option<String>,
+}
+
+/// Live in-memory state of the native Bitwarden & Proton Pass Password Vault (`What::Vault`).
+/// Decrypted items live strictly in RAM and are zeroized automatically on lock or idle timeout.
+#[derive(Clone)]
+pub struct VaultState {
+    pub unlocked: bool,
+    pub syncing: bool,
+    /// `None` = All connected vault accounts; `Some(id)` = filter to one specific account.
+    pub active_account: Option<String>,
+    pub items: Vec<os::vault::VaultItem>,
+    pub revealed_id: Option<String>,
+    pub copied_hint: Option<(String, Instant)>,
+    pub error: Option<String>,
+    /// Set when Bitwarden returns `TwoFactorRequired(providers)`: `(account_id, providers)`.
+    pub two_factor_account: Option<(String, Vec<u8>)>,
+    pub last_activity: Instant,
+    pub proton_cli_available: bool,
+    /// Inline Connect/Add Vault account drawer state (`Some(provider)` when open).
+    pub adding: Option<VaultProvider>,
+    pub add_auth: VaultAuthKind,
+    /// Account currently prompting for master password unlock (`Some(account_id)`).
+    pub unlock_target: Option<String>,
+}
+
+impl Default for VaultState {
+    fn default() -> Self {
+        Self {
+            unlocked: false,
+            syncing: false,
+            active_account: None,
+            items: Vec::new(),
+            revealed_id: None,
+            copied_hint: None,
+            error: None,
+            two_factor_account: None,
+            last_activity: Instant::now(),
+            proton_cli_available: false,
+            adding: None,
+            add_auth: VaultAuthKind::BitwardenPassword,
+            unlock_target: None,
+        }
+    }
+}
+
+impl VaultState {
+    /// Filtered vault items respecting `active_account` and `query` (uses `os::vault::filter_items`).
+    #[allow(dead_code)]
+    pub fn visible_items(&self, query: &str) -> Vec<&os::vault::VaultItem> {
+        let filtered = os::vault::filter_items(&self.items, query, None);
+        match &self.active_account {
+            Some(acct) => filtered.into_iter().filter(|it| it.account_id == *acct).collect(),
+            None => filtered,
+        }
+    }
+    /// Lock the vault immediately and zeroize all decrypted secrets in RAM.
+    pub fn lock(&mut self) {
+        os::vault::lock_and_zeroize(&mut self.items);
+        self.unlocked = false;
+        self.syncing = false;
+        self.revealed_id = None;
+        self.copied_hint = None;
+        self.two_factor_account = None;
+    }
 }
 
 /// Which half of the Home Timer / To-do row is currently elastically expanded.
@@ -279,6 +412,7 @@ pub type Change = Rc<dyn Fn(&mut Config)>;
 
 /// Which programs of Claude tell its limits. Claude Code has to be connected; the app is read as well then.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
 pub enum Claude {
     Off,
     App,
@@ -358,9 +492,9 @@ pub enum Act {
     /// Select or flip a unit conversion preset (`0` = km↔mi, `1` = kg↔lb, `2` = °C↔°F).
     ConvertPreset(u8),
     /// Switch active category in `What::Convert`.
-    ConvertCat(smooth_core::convert::Category),
+    ConvertCat(lumo_core::convert::Category),
     /// Select `from` (`true`) or `to` (`false`) unit in `What::Convert`.
-    ConvertUnit { from: bool, unit: smooth_core::convert::Unit },
+    ConvertUnit { from: bool, unit: lumo_core::convert::Unit },
     /// Swap `convert_from` and `convert_to` in `What::Convert`.
     ConvertSwap,
     /// Set numeric input directly in `What::Convert`.
@@ -583,6 +717,74 @@ pub enum Act {
     MailForwardSend,
     /// One-click RFC 8058 / `mailto:` / browser Unsubscribe for Mail message `uid`.
     MailUnsubscribe(u32),
+    /// Filter Mail inbox by specific account email (`None` = Unified Inbox across all accounts).
+    MailSelectAccount(Option<String>),
+    /// Open inline Add Mail Account flow inside Mail or Accounts hub.
+    MailAddAccount,
+    /// Remove a connected Mail account by email or account id.
+    MailRemoveAccount(String),
+    /// Open or toggle the dedicated AI Hub (`What::Ai`).
+    OpenAi,
+    /// Open the unified Connected Accounts hub on a specific tab (`Ai`, `Passwords`, `Mail`).
+    OpenAccounts(AccountsTab),
+    /// Begin inline Add AI Account flow for `provider`.
+    AiConnectStart(AiProvider),
+    /// Cancel inline Add AI Account flow.
+    AiConnectCancel,
+    /// Select authentication mode inside the Add AI Account form.
+    AiConnectAuth(AiAuthKind),
+    /// Save the drafted AI account into `cfg.ai.connections` + Credential Manager & refresh immediately.
+    AiConnectSubmit,
+    /// Launch 1-click GitHub Copilot OAuth Device Flow (`user_code` + browser verification).
+    AiConnectCopilotDevice,
+    /// Cancel active GitHub Copilot Device Flow polling.
+    AiCancelDeviceFlow,
+    /// Toggle `enabled` on connected AI account `id`.
+    AiToggleAccount(String),
+    /// Remove connected AI account `id` (deletes Credential Manager token too).
+    AiRemoveAccount(String),
+    /// Trigger an immediate background poll across all connected AI accounts.
+    AiRefreshNow,
+    /// Toggle the dedicated animated AI Island (`cfg.ai.show_island`).
+    ToggleAiIsland,
+    /// Open or toggle the native Bitwarden & Proton Pass Password Vault (`What::Vault`).
+    OpenVault,
+    /// Filter Vault items by connected account ID (`None` = All accounts).
+    VaultSelectAccount(Option<String>),
+    /// Begin inline Add Vault Account flow (`Bitwarden` or `ProtonPass`).
+    VaultAddStart(VaultProvider),
+    /// Cancel inline Add/Unlock Vault form.
+    VaultAddCancel,
+    /// Select Vault auth mode (`BitwardenPassword`, `BitwardenApiKey`, `ProtonPassCli`, `ProtonEncryptedImport`).
+    VaultAddAuth(VaultAuthKind),
+    /// Prompt unlock for an existing locked Bitwarden account `id` (or unlock immediately with entered master password).
+    VaultUnlockBitwarden(String),
+    /// Connect & sync a new Bitwarden / Vaultwarden account from the inline form.
+    VaultConnectBitwarden,
+    /// Submit 2FA verification code for Bitwarden account `id`.
+    VaultSubmit2FA(String),
+    /// Connect & sync Proton Pass via official `pass-cli`.
+    VaultConnectProtonCli,
+    /// Open official guided `pass-cli login` terminal so Proton handles SRP/2FA/Passkeys cleanly.
+    VaultLaunchProtonLogin,
+    /// Open native file picker to import a Proton Pass JSON export (encrypted at rest with Windows DPAPI).
+    VaultImportProtonJson,
+    /// Sync all unlocked / CLI / DPAPI vault accounts now.
+    VaultSyncAll,
+    /// Lock the vault immediately and zeroize all decrypted passwords in RAM.
+    VaultLock,
+    /// Remove a connected vault account by `id` (deletes Credential Manager secret + DPAPI file).
+    VaultRemoveAccount(String),
+    /// Copy vault item username cleanly.
+    VaultCopyUser(String),
+    /// Copy vault item password via `copy_secret_to_clipboard` (excluded from clipboard history + auto-wiped).
+    VaultCopyPassword(String),
+    /// Compute live RFC 6238 TOTP code and copy via `copy_secret_to_clipboard`.
+    VaultCopyTotp(String),
+    /// Toggle password visibility for vault item `id`.
+    VaultToggleReveal(String),
+    /// Open vault item's primary URI in the default browser.
+    VaultOpenUri(String),
     /// Mute future toast popups from an app.
     MuteNotify(String),
     /// Copy it and put it where the user was writing.
@@ -601,6 +803,24 @@ pub enum Act {
     ClipsDeleteSelected,
     /// Delete a single clipboard item in `What::Clips` with vanish animation.
     ClipsDelete(u64),
+    /// Open or toggle the Drag-and-Drop File Shelf (`What::Shelf`).
+    OpenShelf,
+    /// Start native Windows OLE drag-out for one Shelf item (`id`).
+    ShelfDragItem(u64),
+    /// Start native Windows OLE drag-out for all items currently on the File Shelf.
+    ShelfDragAll,
+    /// Copy a Shelf item's path or URL to the clipboard.
+    ShelfCopy(u64),
+    /// Open a Shelf file/folder/URL with Windows' default handler.
+    ShelfOpen(u64),
+    /// Remove a single item from the File Shelf (arms 4.5s `UndoToast`).
+    ShelfRemove(u64),
+    /// Clear all items from the File Shelf (arms 4.5s `UndoToast`).
+    ShelfClear,
+    /// Restore the items captured in the active 4.5s `UndoToast` (`Ctrl+Z` or Undo pill button).
+    UndoDelete,
+    /// Dismiss the active `UndoToast` immediately without restoring.
+    UndoDismiss,
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
@@ -835,7 +1055,7 @@ pub struct Shot {
 /// An active voice/video call, gaming party, or screen recording session.
 #[derive(Clone, Debug)]
 pub struct LiveCall {
-    pub info: smooth_core::live::CallInfo,
+    pub info: lumo_core::live::CallInfo,
     pub activity: os::privacy::Activity,
     pub started: Instant,
     /// User chose to hide the live pill until this session ends.
@@ -851,7 +1071,7 @@ impl LiveCall {
         !self.dismissed && self.demo_until.is_none_or(|t| t > now)
     }
     pub fn is_recording(&self) -> bool {
-        self.activity.is_recording() || self.info.kind == smooth_core::live::CallKind::Recording
+        self.activity.is_recording() || self.info.kind == lumo_core::live::CallKind::Recording
     }
 }
 
@@ -932,6 +1152,8 @@ pub struct MailState {
     pub folder: os::mail::MailFolder,
     /// True while fetching messages for a newly selected folder.
     pub folder_loading: bool,
+    /// Active account filter (`None` = Unified Inbox across all accounts, `Some(email)` = single account).
+    pub active_account: Option<String>,
     /// Multi-select checkbox mode for batch delete / batch mark-read.
     pub selecting: bool,
     /// Currently checked message UIDs in multi-select mode.
@@ -1064,11 +1286,14 @@ impl MailState {
         }
         self.messages_by_folder.insert(folder, msgs);
     }
-    /// Strictly return messages belonging to the active `self.folder`.
+    /// Strictly return messages belonging to the active `self.folder` (and `self.active_account` if filtered).
     /// `unread_only` applies ONLY to `MailFolder::Inbox` so Sent/Starred/Archive/Trash never hide read mail.
     pub fn visible_messages(&self) -> Vec<&os::mail::Message> {
         let apply_unread = self.unread_only && self.folder == os::mail::MailFolder::Inbox;
-        let keep = |m: &&os::mail::Message| !apply_unread || m.unread;
+        let acct = self.active_account.as_deref();
+        let keep = |m: &&os::mail::Message| {
+            (!apply_unread || m.unread) && acct.is_none_or(|a| m.account.eq_ignore_ascii_case(a))
+        };
         if let Some(list) = self.messages_by_folder.get(&self.folder) {
             list.iter().filter(keep).collect()
         } else if self.folder_synced.contains(&self.folder) || !self.messages_by_folder.is_empty() || self.folder_loading {
@@ -1100,6 +1325,109 @@ impl MailState {
     }
 }
 
+/// Maximum number of items held simultaneously on the File Shelf.
+pub const SHELF_CAP: usize = 32;
+
+/// One dropped file, folder, or URL held temporarily on Lumo's File Shelf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelfItem {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub url: Option<String>,
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub is_remote: bool,
+    pub ext: String,
+    pub added_at: Instant,
+}
+
+impl ShelfItem {
+    /// Build a `ShelfItem` from a local/UNC file path via non-blocking `lumo_platform::drag::file_meta`.
+    pub fn from_path(id: u64, path: PathBuf, added_at: Instant) -> Self {
+        let meta = os::drag::file_meta(&path);
+        Self {
+            id,
+            path: Some(meta.path),
+            url: None,
+            name: meta.name,
+            size: meta.size,
+            is_dir: meta.is_dir,
+            is_remote: meta.is_remote,
+            ext: meta.ext,
+            added_at,
+        }
+    }
+
+    /// Build a `ShelfItem` from a dropped URL or text snippet.
+    pub fn from_text(id: u64, raw: String, added_at: Instant) -> Self {
+        let trimmed = raw.trim().to_string();
+        let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        let name: String = if is_url {
+            trimmed
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .chars()
+                .take(48)
+                .collect()
+        } else {
+            let line = trimmed.lines().next().unwrap_or("").trim();
+            line.chars().take(48).collect()
+        };
+        Self {
+            id,
+            path: None,
+            url: Some(trimmed),
+            name: if name.is_empty() { "Text".into() } else { name },
+            size: raw.len() as u64,
+            is_dir: false,
+            is_remote: is_url,
+            ext: if is_url { "url".into() } else { "txt".into() },
+            added_at,
+        }
+    }
+
+    /// Deduplication key (case-insensitive path or trimmed URL/text).
+    pub fn dedup_key(&self) -> String {
+        if let Some(p) = &self.path {
+            p.to_string_lossy().trim().to_ascii_lowercase()
+        } else {
+            self.url.as_deref().unwrap_or("").trim().to_string()
+        }
+    }
+}
+
+/// How long a delete Undo toast remains actionable on the center pill (`Ctrl+Z`).
+pub const UNDO_DURATION: Duration = Duration::from_millis(4500);
+
+/// Recoverable payload snapshot captured immediately on 1st-try delete.
+#[derive(Clone, Debug)]
+pub enum UndoKind {
+    Clipboard(Vec<StashItem>),
+    Todos(Vec<Todo>),
+    Note(QuickNote),
+    Shelf(Vec<ShelfItem>),
+}
+
+/// Active 4.5-second delete Undo state shown on `Pill::Undo` and triggered via `Ctrl+Z`.
+#[derive(Clone, Debug)]
+pub struct UndoToast {
+    pub kind: UndoKind,
+    pub label: String,
+    pub until: Instant,
+}
+
+impl UndoToast {
+    pub fn new(kind: UndoKind, label: impl Into<String>, now: Instant) -> Self {
+        Self { kind, label: label.into(), until: now + UNDO_DURATION }
+    }
+
+    pub fn active(&self, now: Instant) -> bool {
+        self.until > now
+    }
+}
+
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
@@ -1110,6 +1438,10 @@ pub enum Pill {
     Agents,
     Volume,
     Brightness,
+    /// 4.5-second delete Undo toast (`Ctrl+Z` + Undo pill button).
+    Undo,
+    /// Active Drop File Shelf badge (live drop target while dragging, or count badge while populated).
+    Shelf,
     Toast,
     Shot,
     Code,
@@ -1145,7 +1477,7 @@ pub struct State {
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
     /// The same pins as Windows keeps them.
-    pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
+    pub shortcuts: Vec<lumo_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     /// Access sequence counter per cached icon key for true LRU eviction (never wiping active Start/Spaces grids).
     pub icon_lru: RefCell<HashMap<String, u64>>,
@@ -1228,7 +1560,7 @@ pub struct State {
     pub update_dismissed: bool,
     /// Version + cached release notes displayed inside `What::Changelog` (shown once after updating).
     pub changelog_version: Version,
-    pub changelog_notes: Vec<smooth_core::release::Note>,
+    pub changelog_notes: Vec<lumo_core::release::Note>,
     pub tray: Vec<os::tray::Icon>,
     /// Background tray metadata (app name, PID, memory) populated for the `^` In background panel.
     pub background: Vec<os::tray::BackgroundItem>,
@@ -1247,10 +1579,31 @@ pub struct State {
     pub habits: Vec<Habit>,
     pub active_note: Option<u64>,
     pub stash: Stash,
+    /// Active Drag-and-Drop File Shelf items (session-scoped; 0 KB idle RAM when empty).
+    pub shelf: Vec<ShelfItem>,
+    pub shelf_next_id: u64,
+    /// True while an external Windows drag hovers over Lumo's bar / File Shelf drop target.
+    pub drag_over_shelf: bool,
+    /// Lazy on-demand shell icon cache for File Shelf items (cleared & trimmed when shelf empties).
+    pub shelf_icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
+    /// Active 4.5-second delete Undo state (`Ctrl+Z` / `Pill::Undo`).
+    pub undo: Option<UndoToast>,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
     /// Aggregated live local AI agent status & usage limits (Antigravity, Claude, Codex, T3 Code).
     pub ai_status: os::agents::AiStatus,
+    /// Multi-account AI connection statuses (from `lumo_platform::ai_accounts::poll_all_accounts`).
+    pub ai_accounts_status: Vec<os::ai_accounts::AccountStatus>,
+    /// True whenever any connected AI account or local agent is actively generating/working.
+    pub ai_any_working: bool,
+    /// Active GitHub Copilot OAuth Device Flow state while waiting for user authorization.
+    pub ai_device_flow: Option<DeviceFlowState>,
+    /// Active inline Add AI Account form draft (`What::Ai` / `What::Accounts`).
+    pub ai_connect: Option<AiConnectDraft>,
+    /// Active tab in the unified Connected Accounts hub (`What::Accounts`).
+    pub accounts_tab: AccountsTab,
+    /// Live in-memory native Bitwarden & Proton Pass Password Vault state (`What::Vault`).
+    pub vault: VaultState,
     pub found: crate::jobs::Found,
     pub github: Vec<(Date, u8, u32)>,
     pub update: Update,
@@ -1269,7 +1622,7 @@ pub struct State {
     /// Which half of Home's Timer / To-do row is currently elastically focused.
     pub home_focus: HomeFocus,
     /// Smoothly animated width share (`0.39..=0.61`, neutral `0.50`) for Home's Timer vs To-do split.
-    pub home_split: smooth_motion::Animated,
+    pub home_split: lumo_motion::Animated,
     /// Whether Start menu is temporarily expanded to show the All Apps directory.
     pub start_all_apps: bool,
     /// Whether Start menu `"Edit apps"` organization mode is active.
@@ -1321,10 +1674,10 @@ pub struct State {
     pub call_cooldown: Option<(String, u32, Instant)>,
     pub calc_expr: String,
     pub calc_result: String,
-    pub convert_preset: smooth_core::convert::Preset,
-    pub convert_cat: smooth_core::convert::Category,
-    pub convert_from: smooth_core::convert::Unit,
-    pub convert_to: smooth_core::convert::Unit,
+    pub convert_preset: lumo_core::convert::Preset,
+    pub convert_cat: lumo_core::convert::Category,
+    pub convert_from: lumo_core::convert::Unit,
+    pub convert_to: lumo_core::convert::Unit,
     pub day: Date,
     /// Active selected day on the Home 7-day calendar strip (kept synced with `day`).
     pub selected_day: Date,
@@ -1358,13 +1711,13 @@ impl State {
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let pack = cfg.look.panel_look.pack();
         let dark = match cfg.look.theme {
-            smooth_core::config::Theme::Dark => true,
-            smooth_core::config::Theme::Light => false,
-            smooth_core::config::Theme::Auto => look.dark,
+            lumo_core::config::Theme::Dark => true,
+            lumo_core::config::Theme::Light => false,
+            lumo_core::config::Theme::Auto => look.dark,
         };
         let custom_accent = match cfg.look.accent.as_str() {
             "" => None,
-            "windows" => look.accent.map(smooth_core::color::rgb),
+            "windows" => look.accent.map(lumo_core::color::rgb),
             "wallpaper" => None,
             hex => Color::parse(hex),
         };
@@ -1459,9 +1812,20 @@ impl State {
             habits: vec![],
             active_note: None,
             stash: Default::default(),
+            shelf: Vec::new(),
+            shelf_next_id: 1,
+            drag_over_shelf: false,
+            shelf_icons: RefCell::new(HashMap::new()),
+            undo: None,
             screen: Default::default(),
             accounts: vec![],
             ai_status: os::agents::AiStatus::default(),
+            ai_accounts_status: Vec::new(),
+            ai_any_working: false,
+            ai_device_flow: None,
+            ai_connect: None,
+            accounts_tab: AccountsTab::Ai,
+            vault: VaultState::default(),
             found: Default::default(),
             github: vec![],
             update: Update::default(),
@@ -1474,7 +1838,7 @@ impl State {
             timer_expanded: false,
             timer_presets_open: false,
             home_focus: HomeFocus::None,
-            home_split: smooth_motion::Animated::new(0.50),
+            home_split: lumo_motion::Animated::new(0.50),
             start_all_apps: false,
             start_editing: false,
             open_group: None,
@@ -1502,10 +1866,10 @@ impl State {
             call_cooldown: None,
             calc_expr: String::new(),
             calc_result: String::new(),
-            convert_preset: smooth_core::convert::Preset::default(),
-            convert_cat: smooth_core::convert::Category::Length,
-            convert_from: smooth_core::convert::Unit::Km,
-            convert_to: smooth_core::convert::Unit::Mi,
+            convert_preset: lumo_core::convert::Preset::default(),
+            convert_cat: lumo_core::convert::Category::Length,
+            convert_from: lumo_core::convert::Unit::Km,
+            convert_to: lumo_core::convert::Unit::Mi,
             day: Date::of(now),
             selected_day: Date::of(now),
             month: false,
@@ -1537,7 +1901,7 @@ impl State {
         self.home_split.value(Instant::now()).clamp(0.32, 0.68)
     }
     pub fn h24(&self) -> bool {
-        use smooth_core::config::Clock;
+        use lumo_core::config::Clock;
         match self.cfg.general.clock {
             Clock::Auto => self.look.h24,
             Clock::H24 => true,
@@ -1545,7 +1909,7 @@ impl State {
         }
     }
     pub fn clock(&self, minutes: i64) -> String {
-        smooth_core::date::clock(minutes, self.h24())
+        lumo_core::date::clock(minutes, self.h24())
     }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
@@ -1600,14 +1964,14 @@ impl State {
     }
     /// Resolve a Space app target (especially placeholder `"MSEdge"` or UWP defaults) against the
     /// user's real installed apps & default browser so Space cards always display 100% crisp icons.
-    pub fn resolve_space_app(&self, app: &smooth_core::config::SpaceApp) -> smooth_core::config::SpaceApp {
+    pub fn resolve_space_app(&self, app: &lumo_core::config::SpaceApp) -> lumo_core::config::SpaceApp {
         if app.target.starts_with("http://") || app.target.starts_with("https://") || self.apps.is_empty() {
             return app.clone();
         }
         let is_browser_placeholder = app.target.eq_ignore_ascii_case("MSEdge") || app.name.eq_ignore_ascii_case("Browser");
         if is_browser_placeholder {
             if let Some(bid) = os::apps::default_browser_id(&self.apps) {
-                return smooth_core::config::SpaceApp {
+                return lumo_core::config::SpaceApp {
                     name: self.app_name(&bid),
                     target: bid,
                     bounds: app.bounds,
@@ -1622,7 +1986,7 @@ impl State {
             (!fam.is_empty() && fam.contains('_') && a.id.split('!').next().is_some_and(|af| af.eq_ignore_ascii_case(fam)))
                 || (!app.name.is_empty() && a.name.eq_ignore_ascii_case(&app.name))
         }) {
-            return smooth_core::config::SpaceApp {
+            return lumo_core::config::SpaceApp {
                 target: found.id.clone(),
                 name: found.name.clone(),
                 bounds: app.bounds,
@@ -1645,7 +2009,7 @@ impl State {
                             n.contains("visual studio code") || n == "cursor" || n == "windsurf"
                         }) {
                             if !tpl.apps.iter().any(|a| a.target.eq_ignore_ascii_case(&code.id)) {
-                                tpl.apps.insert(0, smooth_core::config::SpaceApp { target: code.id.clone(), name: code.name.clone(), bounds: None });
+                                tpl.apps.insert(0, lumo_core::config::SpaceApp { target: code.id.clone(), name: code.name.clone(), bounds: None });
                             }
                         }
                     }
@@ -1701,9 +2065,9 @@ impl State {
             What::Island(_) => ThemePart::Bar,
             What::Start => ThemePart::Start,
             What::Quick(_) | What::Background => ThemePart::Quick,
-            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shot | What::Code => ThemePart::Home,
+            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Shot | What::Code => ThemePart::Home,
             What::Toast | What::Notifications => ThemePart::Notifications,
-            What::Settings(_) | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
+            What::Settings(_) | What::Accounts | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
         }
     }
     /// Map a surface `What` to its optional per-panel style key (`Settings -> Panels`).
@@ -1732,7 +2096,7 @@ impl State {
         }
         let custom_accent = match self.cfg.look.accent.as_str() {
             "" => None,
-            "windows" => self.look.accent.map(smooth_core::color::rgb),
+            "windows" => self.look.accent.map(lumo_core::color::rgb),
             "wallpaper" => Some(self.accent),
             hex => Color::parse(hex),
         };
@@ -1747,7 +2111,7 @@ impl State {
                 if pack != base.pack {
                     let custom_accent = match self.cfg.look.accent.as_str() {
                         "" => None,
-                        "windows" => self.look.accent.map(smooth_core::color::rgb),
+                        "windows" => self.look.accent.map(lumo_core::color::rgb),
                         "wallpaper" => Some(self.accent),
                         hex => Color::parse(hex),
                     };
@@ -1845,7 +2209,7 @@ impl State {
         if !self.own_only(monitor) {
             return self.tasks.clone();
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+        lumo_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
     }
     /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
@@ -1996,26 +2360,63 @@ impl State {
     pub fn has_activity_pill(&self) -> bool {
         self.activity_pill().is_some()
     }
-    /// Convert persisted non-secret mail account config into platform `os::mail::Account` structs.
+    /// Whether the dedicated animated AI Island should appear on the floating bar.
+    pub fn has_ai_island(&self) -> bool {
+        self.cfg.ai.show_island
+            && (!self.ai_accounts_status.is_empty()
+                || !self.accounts.is_empty()
+                || self.ai_any_working
+                || !self.cfg.ai.connections.is_empty())
+    }
+    /// Convert persisted non-secret mail account config (`cfg.mail.accounts` with legacy `cfg.feeds.mail`
+    /// fallback) into platform `os::mail::Account` structs for multi-account IMAP/SMTP sync.
     pub fn mail_accounts(&self) -> Vec<os::mail::Account> {
+        let to_provider = |s: &str| match s {
+            "gmail" => Some(os::mail::Provider::Gmail),
+            "outlook" => Some(os::mail::Provider::Outlook),
+            "icloud" => Some(os::mail::Provider::ICloud),
+            "yahoo" => Some(os::mail::Provider::Yahoo),
+            "fastmail" => Some(os::mail::Provider::Fastmail),
+            "custom" => Some(os::mail::Provider::Custom),
+            _ => None,
+        };
+        if !self.cfg.mail.accounts.is_empty() {
+            return self
+                .cfg
+                .mail
+                .accounts
+                .iter()
+                .filter(|a| a.enabled && !a.email.trim().is_empty())
+                .map(|a| os::mail::Account {
+                    email: a.email.clone(),
+                    host: a.imap_host.clone(),
+                    port: a.imap_port,
+                    provider: to_provider(&a.provider),
+                })
+                .collect();
+        }
         self.cfg
             .feeds
             .mail
             .iter()
             .filter(|a| !a.email.trim().is_empty())
-            .map(|a| {
-                let provider = match a.provider.as_str() {
-                    "gmail" => Some(os::mail::Provider::Gmail),
-                    "outlook" => Some(os::mail::Provider::Outlook),
-                    "icloud" => Some(os::mail::Provider::ICloud),
-                    "yahoo" => Some(os::mail::Provider::Yahoo),
-                    "fastmail" => Some(os::mail::Provider::Fastmail),
-                    "custom" => Some(os::mail::Provider::Custom),
-                    _ => None,
-                };
-                os::mail::Account { email: a.email.clone(), host: a.host.clone(), port: a.port, provider }
+            .map(|a| os::mail::Account {
+                email: a.email.clone(),
+                host: a.host.clone(),
+                port: a.port,
+                provider: to_provider(&a.provider),
             })
             .collect()
+    }
+    /// Display label for a Mail account email (uses user's custom label from `cfg.mail.accounts` if set).
+    #[allow(dead_code)]
+    pub fn mail_account_label(&self, email: &str) -> String {
+        if let Some(m) = self.cfg.mail.accounts.iter().find(|a| a.email.eq_ignore_ascii_case(email)) {
+            if !m.label.trim().is_empty() {
+                return m.label.clone();
+            }
+        }
+        email.split('@').next().unwrap_or(email).to_string()
     }
     /// What Pill 2 (the center Date pill) shows at rest.
     /// Live calls, screen recordings, and music live in the dedicated adjacent `Island::Activity` pill,
@@ -2028,18 +2429,24 @@ impl State {
         } else {
             None
         };
-        if self.app_vol_osd.as_ref().is_some_and(|o| o.until > now) {
+        if self.drag_over_shelf {
+            Pill::Shelf
+        } else if self.app_vol_osd.as_ref().is_some_and(|o| o.until > now) {
             Pill::AppVolume
         } else if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
         } else if self.brightness_osd.is_some_and(|(_, t)| t > now) {
             Pill::Brightness
+        } else if self.undo.as_ref().is_some_and(|u| u.active(now)) {
+            Pill::Undo
         } else if toast.is_some() {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
+        } else if !self.shelf.is_empty() {
+            Pill::Shelf
         } else if self.update.newer().is_some() && !self.update_dismissed {
             Pill::Update
         } else if let Some((start, title)) = self.next_event() {
@@ -2048,6 +2455,85 @@ impl State {
             Pill::Agents
         } else {
             Pill::Idle
+        }
+    }
+    /// Active non-expired 4.5s delete Undo toast, if any.
+    pub fn active_undo(&self) -> Option<&UndoToast> {
+        let now = Instant::now();
+        self.undo.as_ref().filter(|u| u.active(now))
+    }
+    /// Lazy icon lookup for a File Shelf path (stored in `shelf_icons` so clearing the shelf
+    /// immediately releases 100% of shelf icon memory).
+    #[allow(dead_code)]
+    pub fn shelf_icon(&self, path: &str) -> Option<Rc<Bitmap>> {
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.shelf_icons.borrow().get(path) {
+            return cached.clone();
+        }
+        let preview_key = format!("preview:{path}");
+        if let Some(bmp) = self.icon(&preview_key) {
+            self.shelf_icons.borrow_mut().insert(path.to_string(), Some(bmp.clone()));
+            return Some(bmp);
+        }
+        None
+    }
+    /// Add dropped file paths into `self.shelf` with deduplication and `SHELF_CAP` (32).
+    /// Returns the number of newly added items.
+    pub fn shelf_add_paths(&mut self, paths: Vec<PathBuf>, now: Instant) -> usize {
+        let mut added = 0;
+        for path in paths {
+            let candidate = ShelfItem::from_path(self.shelf_next_id, path, now);
+            let key = candidate.dedup_key();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(pos) = self.shelf.iter().position(|it| it.dedup_key() == key) {
+                let mut existing = self.shelf.remove(pos);
+                existing.added_at = now;
+                self.shelf.insert(0, existing);
+                continue;
+            }
+            self.shelf_next_id = self.shelf_next_id.wrapping_add(1).max(1);
+            self.shelf.insert(0, candidate);
+            added += 1;
+        }
+        if self.shelf.len() > SHELF_CAP {
+            self.shelf.truncate(SHELF_CAP);
+        }
+        added
+    }
+    /// Add a dropped URL or text snippet into `self.shelf` with deduplication and `SHELF_CAP`.
+    pub fn shelf_add_text(&mut self, text: String, now: Instant) -> usize {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let candidate = ShelfItem::from_text(self.shelf_next_id, trimmed.to_string(), now);
+        let key = candidate.dedup_key();
+        if let Some(pos) = self.shelf.iter().position(|it| it.dedup_key() == key) {
+            let mut existing = self.shelf.remove(pos);
+            existing.added_at = now;
+            self.shelf.insert(0, existing);
+            return 0;
+        }
+        self.shelf_next_id = self.shelf_next_id.wrapping_add(1).max(1);
+        self.shelf.insert(0, candidate);
+        if self.shelf.len() > SHELF_CAP {
+            self.shelf.truncate(SHELF_CAP);
+        }
+        1
+    }
+    /// Clear shelf icon cache & release backing memory whenever the File Shelf is empty.
+    pub fn release_shelf_icons_if_empty(&mut self) {
+        if self.shelf.is_empty() {
+            let mut icons = self.shelf_icons.borrow_mut();
+            for bmp in icons.values().flatten() {
+                bmp.evict_gpu();
+            }
+            icons.clear();
+            icons.shrink_to_fit();
         }
     }
     /// T3 Code, if it is installed.
@@ -2161,12 +2647,12 @@ mod tests {
             screen: false,
         };
         st.live_call = Some(LiveCall {
-            info: smooth_core::live::CallInfo {
+            info: lumo_core::live::CallInfo {
                 key: "xbox".into(),
                 app: "Xbox Party".into(),
                 detail: "In party".into(),
-                kind: smooth_core::live::CallKind::Party,
-                color: smooth_core::color::rgb(0x2ed573),
+                kind: lumo_core::live::CallKind::Party,
+                color: lumo_core::color::rgb(0x2ed573),
                 camera: false,
             },
             activity: demo_activity,
@@ -2294,5 +2780,163 @@ mod tests {
         assert_eq!(st.palette_for(&What::Notifications).color_theme, ColorTheme::Ocean);
         assert_eq!(st.palette_for(&What::Island(Island::Apps)).color_theme, ColorTheme::PureBlack);
         assert_eq!(st.palette_for(&What::Quick(Quick::Main)).color_theme, ColorTheme::PureBlack);
+    }
+
+    #[test]
+    fn shelf_deduplicates_caps_at_32_and_releases_icons_when_empty() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let t0 = Instant::now();
+        // Adding duplicate paths (case-insensitive) promotes without duplicating.
+        assert_eq!(
+            st.shelf_add_paths(
+                vec![
+                    PathBuf::from(r"C:\Demo\Notes.txt"),
+                    PathBuf::from(r"c:\demo\notes.txt"),
+                    PathBuf::from(r"C:\Demo\Slide.pdf"),
+                ],
+                t0,
+            ),
+            2
+        );
+        assert_eq!(st.shelf.len(), 2);
+        assert_eq!(st.pill(), Pill::Shelf);
+        assert_eq!(st.shelf_add_text("https://example.com/a".into(), t0), 1);
+        assert_eq!(st.shelf_add_text("https://example.com/a".into(), t0), 0);
+        assert_eq!(st.shelf.len(), 3);
+
+        // Enforces SHELF_CAP = 32 cleanly.
+        let extra: Vec<PathBuf> = (0..40).map(|i| PathBuf::from(format!(r"C:\Demo\file_{i}.txt"))).collect();
+        st.shelf_add_paths(extra, t0);
+        assert_eq!(st.shelf.len(), SHELF_CAP);
+
+        // Clearing shelf drops cached shelf icons cleanly.
+        st.shelf_icons.borrow_mut().insert(r"C:\Demo\file_0.txt".into(), None);
+        st.shelf.clear();
+        st.release_shelf_icons_if_empty();
+        assert!(st.shelf_icons.borrow().is_empty());
+        assert_eq!(st.pill(), Pill::Idle);
+
+        // Dragging over shelf highlights Pill::Shelf even when shelf is empty.
+        st.drag_over_shelf = true;
+        assert_eq!(st.pill(), Pill::Shelf);
+        st.drag_over_shelf = false;
+
+        // Active 4.5s Undo toast takes precedence over Idle & Shelf.
+        st.undo = Some(UndoToast::new(UndoKind::Todos(vec![]), "Task deleted", t0));
+        assert_eq!(st.pill(), Pill::Undo);
+    }
+
+    #[test]
+    fn ai_island_visibility_vault_lock_and_multi_account_mail_filtering() {
+        use lumo_core::config::{AiAccount, MailAccount, VaultAccount};
+        use lumo_platform::mail::{MailFolder, Message};
+        use lumo_platform::vault::VaultItem;
+
+        let mut cfg = Config::default();
+        cfg.ai.show_island = true;
+        cfg.ai.connections.push(AiAccount {
+            id: "copilot-1".into(),
+            provider: AiProvider::Copilot,
+            label: "GitHub Copilot".into(),
+            handle: "@octocat".into(),
+            auth: AiAuthKind::GitHubDevice,
+            endpoint: String::new(),
+            enabled: true,
+        });
+        cfg.mail.accounts.push(MailAccount {
+            id: "work".into(),
+            label: "Work".into(),
+            email: "work@example.com".into(),
+            provider: "imap".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            smtp_host: String::new(),
+            smtp_port: 587,
+            enabled: true,
+        });
+        cfg.mail.accounts.push(MailAccount {
+            id: "personal".into(),
+            label: "Personal".into(),
+            email: "me@example.com".into(),
+            provider: "gmail".into(),
+            imap_host: "imap.gmail.com".into(),
+            imap_port: 993,
+            smtp_host: String::new(),
+            smtp_port: 587,
+            enabled: true,
+        });
+        cfg.vault.accounts.push(VaultAccount {
+            id: "bw-1".into(),
+            provider: VaultProvider::Bitwarden,
+            label: "Bitwarden".into(),
+            email: "me@example.com".into(),
+            server_url: String::new(),
+            auth: VaultAuthKind::BitwardenPassword,
+            enabled: true,
+        });
+
+        let mut st = State::new(cfg, os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        // AI island appears when show_island == true and an enabled connection exists.
+        assert!(st.has_ai_island());
+        st.cfg.ai.show_island = false;
+        assert!(!st.has_ai_island());
+
+        // Vault filtering & lock zeroization.
+        st.vault.unlocked = true;
+        st.vault.revealed_id = Some("i1".into());
+        st.vault.items = vec![
+            VaultItem {
+                id: "i1".into(),
+                account_id: "bw-1".into(),
+                provider: os::vault::VaultProvider::Bitwarden,
+                name: "GitHub".into(),
+                username: "octocat".into(),
+                password: "super-secret-password".into(),
+                totp_secret: None,
+                uris: vec!["https://github.com".into()],
+                notes: String::new(),
+                favorite: true,
+            },
+            VaultItem {
+                id: "i2".into(),
+                account_id: "pp-1".into(),
+                provider: os::vault::VaultProvider::ProtonPass,
+                name: "Proton".into(),
+                username: "me@proton.me".into(),
+                password: "proton-secret".into(),
+                totp_secret: None,
+                uris: vec!["https://proton.me".into()],
+                notes: String::new(),
+                favorite: false,
+            },
+        ];
+        assert_eq!(st.vault.visible_items("").len(), 2);
+        st.vault.active_account = Some("bw-1".into());
+        assert_eq!(st.vault.visible_items("git").len(), 1);
+        assert_eq!(st.vault.visible_items("proton").len(), 0);
+        st.vault.lock();
+        assert!(!st.vault.unlocked);
+        assert!(st.vault.items.is_empty());
+        assert!(st.vault.revealed_id.is_none());
+
+        // Multi-account Mail filtering & label resolution.
+        assert_eq!(st.mail_accounts().len(), 2);
+        assert_eq!(st.mail_account_label("work@example.com"), "Work");
+        let mk = |uid: u32, acc: &str| Message {
+            uid,
+            account: acc.into(),
+            from_name: "Sender".into(),
+            from_email: "s@example.com".into(),
+            subject: format!("Sub {uid}"),
+            snippet: String::new(),
+            at: 100 + uid as i64,
+            unread: true,
+            starred: false,
+            folder: MailFolder::Inbox,
+        };
+        st.mail.set_folder_messages(MailFolder::Inbox, vec![mk(1, "work@example.com"), mk(2, "me@example.com")]);
+        assert_eq!(st.mail.visible_messages().len(), 2);
+        st.mail.active_account = Some("work@example.com".into());
+        assert_eq!(st.mail.visible_messages().iter().map(|m| m.uid).collect::<Vec<_>>(), vec![1]);
     }
 }

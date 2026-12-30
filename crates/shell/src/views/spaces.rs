@@ -2,11 +2,11 @@
 //! DND & launch toggles), and daily Habits tracker opened from Tools.
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::{Align, TextStyle};
-use smooth_core::color::rgb;
-use smooth_core::config::{Space, SpaceApp, SpaceIcon, SpaceLayout};
-use smooth_core::i18n::{tr, weekday_short};
-use smooth_core::{rect, Rect};
+use lumo_compose::{Align, TextStyle};
+use lumo_core::color::rgb;
+use lumo_core::config::{Space, SpaceApp, SpaceIcon, SpaceLayout};
+use lumo_core::i18n::{tr, weekday_short};
+use lumo_core::{rect, Rect};
 
 const W: f32 = 398.0;
 const EDIT_W: f32 = 398.0;
@@ -274,7 +274,7 @@ fn draw_action_row(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, ac
 // Edit Space
 // ---------------------------------------------------------------------------
 
-fn filtered_picker_apps(st: &State) -> Vec<&smooth_platform::apps::App> {
+fn filtered_picker_apps(st: &State) -> Vec<&lumo_platform::apps::App> {
     let q = st.draft(Field::SpaceApp).trim().to_ascii_lowercase();
     let apps = st.visible_apps();
     if q.is_empty() {
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn spaces_edit_space_and_habits_fit_common_monitors() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         st.space_draft = st.cfg.spaces.items.first().cloned();
         for (w, h) in [(1920.0, 1080.0), (1366.0, 768.0), (1080.0, 1920.0)] {

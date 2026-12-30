@@ -8,12 +8,12 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
-use smooth_core::config::{Bar, Island};
-use smooth_core::edit::{Move, TextBox};
-use smooth_core::i18n::tr;
-use smooth_core::layout::{drop_index, move_item};
-use smooth_core::{rect, Rect};
-use smooth_platform::{audio, clipboard, keys, taskbar, util, wins};
+use lumo_core::config::{Bar, Island};
+use lumo_core::edit::{Move, TextBox};
+use lumo_core::i18n::tr;
+use lumo_core::layout::{drop_index, move_item};
+use lumo_core::{rect, Rect};
+use lumo_platform::{audio, clipboard, keys, taskbar, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -32,6 +32,7 @@ pub enum Grab {
         y: f32,
         drag: Option<String>,
         take: Option<u64>,
+        shelf_drag: Option<Option<u64>>,
     },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
@@ -129,6 +130,16 @@ impl App {
             Grab::None => {
                 self.point(n, Some((x, y)));
                 self.point_clip();
+            }
+            Grab::Press { slot, place, x: px, y: py, shelf_drag: Some(target), button: Button::Left, .. } => {
+                if (x - px).hypot(y - py) > TAKE_DRAG {
+                    let (target, slot, place, scale) = (*target, *slot, *place, self.screens[n].scale);
+                    self.grab = Grab::None;
+                    self.squeeze(n, slot, false);
+                    self.feel(n, slot, place, None);
+                    self.point(n, None);
+                    self.take_out_shelf(target, scale);
+                }
             }
             Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
@@ -290,7 +301,7 @@ impl App {
         let was = std::mem::replace(&mut self.hover, hit);
         // Pause toast countdown & expiration while the pointer hovers over the notification toast.
         let over_toast = matches!(hit, Some((_, Slot::Toast, _)))
-            || (self.st.cfg.alerts.anchor == smooth_core::config::NotifyAnchor::InPill
+            || (self.st.cfg.alerts.anchor == lumo_core::config::NotifyAnchor::InPill
                 && matches!(hit, Some((_, Slot::Bar(Island::Pill), _)))
                 && self.shown.panel.is_none());
         let now = Instant::now();
@@ -547,7 +558,12 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                let shelf_drag = match &spot.act {
+                    Act::ShelfDragItem(id) => Some(Some(*id)),
+                    Act::ShelfDragAll => Some(None),
+                    _ => None,
+                };
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take, shelf_drag }
             }
         };
     }
@@ -708,7 +724,7 @@ impl App {
                 for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
                     x.level = v;
                 }
-                smooth_platform::power::set_brightness(*m, v);
+                lumo_platform::power::set_brightness(*m, v);
                 self.brightness_shown(v);
             }
             Slide::Seek => {
@@ -727,7 +743,7 @@ impl App {
     fn slide_end(&mut self, s: &Slide) {
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
-            let _ = self.to.media.send(smooth_platform::media::Cmd::Seek(t.position));
+            let _ = self.to.media.send(lumo_platform::media::Cmd::Seek(t.position));
         }
     }
 
@@ -981,7 +997,7 @@ impl App {
                 }
             }
             Some(What::Mail) if !self.st.mail.setup && self.st.mail.open_uid.is_none() => {
-                let all = smooth_platform::mail::MailFolder::ALL;
+                let all = lumo_platform::mail::MailFolder::ALL;
                 let cur = all.iter().position(|f| *f == self.st.mail.folder).unwrap_or(0) as isize;
                 let next_idx = (cur + dir as isize).clamp(0, (all.len() - 1) as isize) as usize;
                 let next = all[next_idx];
@@ -990,7 +1006,7 @@ impl App {
                 }
             }
             Some(What::Clips) => {
-                let all = smooth_core::stash::Sort::ALL;
+                let all = lumo_core::stash::Sort::ALL;
                 let cur = all.iter().position(|s| *s == self.st.sort).unwrap_or(0) as isize;
                 let next_idx = (cur + dir as isize).clamp(0, (all.len() - 1) as isize) as usize;
                 let next = all[next_idx];
@@ -1098,7 +1114,11 @@ impl App {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
-        let shown = if matches!(f, Field::WifiPassword | Field::MailPassword) { "•".repeat(t.len()) } else { t.text.replace('\n', "↵") };
+        let shown = if matches!(f, Field::WifiPassword | Field::MailPassword | Field::AiSecret | Field::VaultPassword | Field::VaultApiSecret) {
+            "•".repeat(t.len())
+        } else {
+            t.text.replace('\n', "↵")
+        };
         t.place(sh.char_at(&shown, size, 500, x - left), select);
         self.dirty |= topic::EDIT;
     }
@@ -1118,7 +1138,7 @@ impl App {
             VK_C | VK_X | VK_INSERT if ctrl => {
                 let s = t.selected();
                 // A password is never copied out.
-                if !s.is_empty() && !matches!(f, Field::WifiPassword | Field::MailPassword) {
+                if !s.is_empty() && !matches!(f, Field::WifiPassword | Field::MailPassword | Field::AiSecret | Field::VaultPassword | Field::VaultApiSecret) {
                     clipboard::write(host, &clipboard::Clip::Text(s));
                     if k == VK_X {
                         t.insert("");
@@ -1216,14 +1236,19 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
-            Field::Convert | Field::SettingsSearch | Field::SpaceApp | Field::Habit => self.dirty |= topic::VIEW,
+            Field::Convert | Field::SettingsSearch | Field::SpaceApp | Field::Habit | Field::VaultSearch => {
+                if f == Field::VaultSearch {
+                    self.st.vault.last_activity = Instant::now();
+                }
+                self.dirty |= topic::VIEW;
+            }
             Field::MailEmail => {
                 let email = self.st.draft(Field::MailEmail).trim().to_string();
                 if email.contains('@') {
-                    let preset = smooth_platform::mail::detect_provider(&email);
+                    let preset = lumo_platform::mail::detect_provider(&email);
                     self.st.mail.detected = Some(preset);
                     self.st.mail.provider = Some(preset.provider);
-                    self.st.mail.custom_imap = preset.provider == smooth_platform::mail::Provider::Custom;
+                    self.st.mail.custom_imap = preset.provider == lumo_platform::mail::Provider::Custom;
                     if !preset.host.is_empty() {
                         self.st.drafts.insert(Field::MailHost, TextBox::new(preset.host));
                     }
@@ -1256,7 +1281,7 @@ impl App {
                 } else if t.eq_ignore_ascii_case("windows") {
                     Some("windows".into())
                 } else {
-                    smooth_core::color::Color::parse(&t).map(|c| c.hex())
+                    lumo_core::color::Color::parse(&t).map(|c| c.hex())
                 };
                 if let Some(v) = parsed {
                     self.set(|c| c.look.accent = v);
@@ -1314,10 +1339,14 @@ impl App {
             }
         }
         match k {
+            VK_Z if ctrl && !menu && self.st.active_undo().is_some() && self.can_undo_shortcut() => {
+                self.act(Act::UndoDelete, self.keyboard());
+                return;
+            }
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE => {
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch) => {
+                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch | Field::VaultSearch) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
@@ -1730,7 +1759,7 @@ impl App {
         let fits = |h: &isize| {
             let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { return false };
             let app = st.owner.get(h).map(|o| st.app_name(o)).unwrap_or_default();
-            q.is_empty() || smooth_core::search::score(&q, &app).max(smooth_core::search::score(&q, &w.title)).is_some()
+            q.is_empty() || lumo_core::search::score(&q, &app).max(lumo_core::search::score(&q, &w.title)).is_some()
         };
         let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
         self.st.switch = v;
@@ -1754,6 +1783,16 @@ impl App {
         }
     }
 
+    /// Whether `Ctrl+Z` should invoke Lumo's 4.5s Delete Undo instead of typing inside an active field.
+    fn can_undo_shortcut(&self) -> bool {
+        match self.st.field {
+            None => true,
+            // Search/filter boxes with no typed text still allow Ctrl+Z undo right after deleting a clip!
+            Some(f @ (Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch)) => self.st.draft(f).is_empty(),
+            Some(_) => false,
+        }
+    }
+
     // Dragging from other programs.
 
     pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
@@ -1762,27 +1801,53 @@ impl App {
             Some((sx, sy)) => {
                 self.last = (sx, sy);
                 self.at_the_edge(n);
+                let mon = self.screens[n].m.id;
                 let (x, y) = self.screens[n].desktop_point(sx, sy);
-                let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
-                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
+                let hit = self.screens[n].hit(&self.st, x, y);
+                let on_pill = matches!(hit, Some((Slot::Bar(Island::Pill), _)));
+                let on_shelf = self.panel() == Some(&What::Shelf) && matches!(hit, Some((Slot::Pop | Slot::Bar(_), _)));
+                if !self.st.drag_over_shelf {
+                    self.st.drag_over_shelf = true;
+                    self.revealed = Some(mon);
+                    self.dirty |= topic::PILL | topic::VIEW;
+                }
+                if (on_pill || on_shelf) && self.shown.panel.is_none() {
+                    if let Some(r) = self.screens[n].island(Island::Pill) {
+                        self.open_soft(What::Shelf, mon, r);
                     }
                 }
                 self.cancel(Tick::Unhover);
             }
-            None => self.after(Tick::Unhover, 350),
+            None => {
+                if self.st.drag_over_shelf {
+                    self.st.drag_over_shelf = false;
+                    self.dirty |= topic::PILL | topic::VIEW;
+                }
+                self.after(Tick::Unhover, 350);
+            }
         }
     }
-    pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
-        use smooth_core::stash::StashKind;
+    pub fn dropped(&mut self, h: isize, files: Vec<String>, text: Option<String>) {
+        let now = Instant::now();
+        let was_drag = std::mem::replace(&mut self.st.drag_over_shelf, false);
+        let mon = self.index(h).map(|n| self.screens[n].m.id).unwrap_or_else(|| self.here());
+        let mut added = 0usize;
         if !files.is_empty() {
-            self.keep(StashKind::Files(files));
+            let paths = files.into_iter().map(std::path::PathBuf::from).collect();
+            added = self.st.shelf_add_paths(paths, now);
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-            self.keep(StashKind::Text(t));
+            added = self.st.shelf_add_text(t, now);
         }
-        self.after(Tick::Unhover, 1200);
+        if added > 0 || !self.st.shelf.is_empty() {
+            if let Some(s) = self.screen(mon) {
+                s.absorb_pulse(Island::Pill, self.motion);
+            }
+            self.cancel(Tick::Unhover);
+            self.open(What::Shelf, Some(mon), None);
+        } else if was_drag {
+            self.after(Tick::Unhover, 350);
+        }
+        self.dirty |= topic::PILL | topic::LISTS | topic::VIEW;
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {

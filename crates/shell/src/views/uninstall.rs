@@ -4,10 +4,10 @@
 //! in-place animated green-check celebration on completion.
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::{Align, TextStyle};
-use smooth_core::i18n::{plural, tr};
-use smooth_core::{rect, Rect};
-use smooth_platform::uninstall::{RemnantKind, UninstallPlan, UninstallStage};
+use lumo_compose::{Align, TextStyle};
+use lumo_core::i18n::{plural, tr};
+use lumo_core::{rect, Rect};
+use lumo_platform::uninstall::{RemnantKind, UninstallPlan, UninstallStage};
 
 const W: f32 = 448.0;
 const PAD: f32 = 20.0;
@@ -117,7 +117,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     (W.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
 }
 
-fn draw_toggle_pill(ui: &Ui, r: Rect, on: bool, active_col: smooth_core::color::Color) {
+fn draw_toggle_pill(ui: &Ui, r: Rect, on: bool, active_col: lumo_core::color::Color) {
     let c = ui.c;
     let rad = r.h / 2.0;
     ui.p.fill(r, rad, if on { active_col } else { c.track });

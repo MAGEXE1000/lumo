@@ -3,12 +3,12 @@
 //! `Trash`), `Read all`, multi-select delete/read, star/favorite toggles, and rich MIME reader.
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::Align;
-use smooth_core::color::{rgb, Color};
-use smooth_core::date::{minutes, Date};
-use smooth_core::i18n::{month_short, tr};
-use smooth_core::{rect, Rect};
-use smooth_platform::mail::{detect_provider, MailBlock, MailFolder, Message, Provider, ProviderPreset, RichBody};
+use lumo_compose::Align;
+use lumo_core::color::{rgb, Color};
+use lumo_core::date::{minutes, Date};
+use lumo_core::i18n::{month_short, tr};
+use lumo_core::{rect, Rect};
+use lumo_platform::mail::{detect_provider, MailBlock, MailFolder, Message, Provider, ProviderPreset, RichBody};
 
 const W: f32 = 436.0;
 const PAD: f32 = 18.0;
@@ -35,7 +35,7 @@ fn avatar_color(seed: &str) -> Color {
 }
 
 fn back_target(st: &State) -> What {
-    if st.mail_owner == smooth_core::config::Island::Clock {
+    if st.mail_owner == lumo_core::config::Island::Clock {
         What::Notifications
     } else {
         What::Home
@@ -96,7 +96,7 @@ fn folder_glyph(f: MailFolder) -> char {
 }
 
 fn group_of(st: &State, utc: i64) -> u8 {
-    let offset = st.now - smooth_platform::util::now();
+    let offset = st.now - lumo_platform::util::now();
     let msg_day = Date::of(utc + offset);
     let today = st.today();
     if msg_day >= today {
@@ -109,7 +109,7 @@ fn group_of(st: &State, utc: i64) -> u8 {
 }
 
 fn format_time(st: &State, utc: i64) -> String {
-    let offset = st.now - smooth_platform::util::now();
+    let offset = st.now - lumo_platform::util::now();
     let local = utc + offset;
     let d = Date::of(local);
     let today = st.today();
@@ -215,9 +215,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
             568.0
         }
     } else if st.mail.selecting {
-        578.0
+        612.0
     } else {
-        544.0
+        578.0
     };
     (W, h.min(ctx.h - 24.0))
 }
@@ -244,7 +244,7 @@ pub fn draw(ui: &mut Ui) {
 fn draw_hero(ui: &Ui, card: Rect, focus: Option<Provider>, title: &str, subtitle: &str) {
     let c = ui.c;
     let rad = (c.card_radius + 3.0).min(18.0);
-    let mono = c.color_theme == smooth_core::color::ColorTheme::Monochrome;
+    let mono = c.color_theme == lumo_core::color::ColorTheme::Monochrome;
     let top_col = if c.dark {
         if mono { c.raised } else { c.card.mix(c.accent, 0.20) }
     } else if mono {
@@ -328,7 +328,7 @@ fn draw_empty(ui: &mut Ui, mut a: Rect) {
     ui.text(tr("Stored safely in the Windows vault on this PC"), sec, 11.5, 500, c.faint);
 }
 
-fn draw_setup(ui: &mut Ui, mut a: Rect, accounts: &[smooth_platform::mail::Account]) {
+fn draw_setup(ui: &mut Ui, mut a: Rect, accounts: &[lumo_platform::mail::Account]) {
     let (st, c) = (ui.st, ui.c);
     let blue = c.accent;
     let preset = active_preset(st);
@@ -473,7 +473,7 @@ fn draw_setup(ui: &mut Ui, mut a: Rect, accounts: &[smooth_platform::mail::Accou
     }
 }
 
-fn draw_inbox(ui: &mut Ui, mut a: Rect, c: smooth_core::color::Palette) {
+fn draw_inbox(ui: &mut Ui, mut a: Rect, c: lumo_core::color::Palette) {
     let st = ui.st;
     let unread = st.mail.unread_count();
     let mut head = a.cut_top(36.0);
@@ -523,6 +523,58 @@ fn draw_inbox(ui: &mut Ui, mut a: Rect, c: smooth_core::color::Palette) {
         ui.center(&badge, br, 11.0, 700, c.on_accent);
     } else if st.mail.syncing || st.mail.folder_loading {
         ui.enter_text_line("mail:hdr:sync", tr("Syncing…"), head, 12.0, 600, c.dim, Align::Left, 1);
+    }
+
+    // Compact multi-account pill row (`All` + each connected mailbox with authentic brand mark + `+`).
+    let mail_accts = st.mail_accounts();
+    if !mail_accts.is_empty() {
+        let mut acct_row = a.cut_top(26.0);
+        a.cut_top(8.0);
+
+        let plus_r = acct_row.cut_right(26.0).center(26.0, 26.0);
+        ui.p.circle(plus_r.cx(), plus_r.cy(), 13.0, c.card);
+        ui.p.icon(g::PLUS, plus_r, 13.5, c.text);
+        ui.spot(plus_r, tr("Add mailbox"), 13.0, Act::OpenAccounts(AccountsTab::Mail))
+            .tip = Some(tr("Add mailbox").into());
+        acct_row.cut_right(6.0);
+
+        let mut x = acct_row.x;
+        let all_on = st.mail.active_account.is_none();
+        let all_lbl = tr("All");
+        let all_w = (ui.p.measure(all_lbl, 11.2, 700).ceil() + 20.0).max(40.0);
+        let all_r = rect(x, acct_row.y, all_w, acct_row.h);
+        ui.p.fill(all_r, 13.0, if all_on { c.accent } else { c.card });
+        ui.center(all_lbl, all_r, 11.2, if all_on { 700 } else { 600 }, if all_on { c.on_accent } else { c.text });
+        ui.spot(all_r, all_lbl, 13.0, Act::MailSelectAccount(None)).role = Role::Radio(all_on);
+        x += all_w + 5.0;
+
+        for acc in &mail_accts {
+            let rem = acct_row.right() - x;
+            if rem < 56.0 {
+                break;
+            }
+            let on = st.mail.active_account.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&acc.email));
+            let lbl = st.mail_account_label(&acc.email);
+            let prov = detect_provider(&acc.email).provider;
+            let brand = match prov {
+                Provider::Gmail => Brand::Gmail,
+                Provider::Outlook => Brand::Outlook,
+                Provider::ICloud => Brand::ICloud,
+                Provider::Yahoo => Brand::Yahoo,
+                Provider::Fastmail => Brand::Fastmail,
+                Provider::Custom => Brand::Custom,
+            };
+            let w = (14.0 + 5.0 + ui.p.measure(&lbl, 11.2, 700).ceil() + 16.0).min(rem).min(138.0);
+            let pill = rect(x, acct_row.y, w, acct_row.h);
+            ui.p.fill(pill, 13.0, if on { c.accent } else { c.card });
+            let mut pi = pill.inset(7.0, 0.0);
+            draw_brand(ui.p, pi.cut_left(14.0).center(13.5, 13.5), brand);
+            pi.cut_left(5.0);
+            let fitted = super::ai::fit_line(ui, &lbl, pi.w, 11.2, if on { 700 } else { 600 });
+            ui.text(&fitted, pi, 11.2, if on { 700 } else { 600 }, if on { c.on_accent } else { c.text });
+            ui.spot(pill, &lbl, 13.0, Act::MailSelectAccount(Some(acc.email.clone()))).role = Role::Radio(on);
+            x += w + 5.0;
+        }
     }
 
     // Swipeable Category Tabs bar (`Inbox`, `Starred`, `Sent`, `Archive`, `Trash` — also swipeable with WM_MOUSEHWHEEL!).
@@ -667,7 +719,7 @@ fn draw_reader(ui: &mut Ui, mut a: Rect, uid: u32) {
     ui.p.text(
         subj,
         a.cut_top(subj_h).inset(2.0, 0.0),
-        smooth_compose::TextStyle { size: 15.5, weight: 700, align: smooth_compose::Align::Left, color: c.text, wrap: true },
+        lumo_compose::TextStyle { size: 15.5, weight: 700, align: lumo_compose::Align::Left, color: c.text, wrap: true },
     );
     a.cut_top(8.0);
 
@@ -877,7 +929,7 @@ fn draw_rich_body(ui: &mut Ui, uid: u32, rich: &RichBody, msg: &Message, mut a: 
                     let h = ui.p.height(t, 15.0, 700, w).ceil() + 4.0;
                     let r = inner.cut_top(h);
                     if ui.p.sees(r) {
-                        ui.p.text(t, r, smooth_compose::TextStyle { size: 15.0, weight: 700, align: smooth_compose::Align::Left, color: c.text, wrap: true });
+                        ui.p.text(t, r, lumo_compose::TextStyle { size: 15.0, weight: 700, align: lumo_compose::Align::Left, color: c.text, wrap: true });
                     }
                     inner.cut_top(6.0);
                 }

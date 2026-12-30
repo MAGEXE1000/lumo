@@ -2,13 +2,13 @@
 use super::bar::{music_color, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::Align;
-use smooth_core::color::{rgb, Color};
-use smooth_core::config::{Island, PillIdle};
-use smooth_core::date::{clock, countdown, minutes};
-use smooth_core::i18n::{capital, long_date, tr, weekday_short};
-use smooth_core::stash::StashKind;
-use smooth_core::{rect, Rect};
+use lumo_compose::Align;
+use lumo_core::color::{rgb, Color};
+use lumo_core::config::{Island, PillIdle};
+use lumo_core::date::{clock, countdown, minutes};
+use lumo_core::i18n::{capital, long_date, tr, weekday_short};
+use lumo_core::stash::StashKind;
+use lumo_core::{rect, Rect};
 
 const W: f32 = 474.0;
 const PAD: f32 = 18.0;
@@ -18,7 +18,7 @@ fn weeks(st: &State) -> usize {
     if !st.month {
         return 1;
     }
-    let first = smooth_core::date::Date::new(st.day.y, st.day.m, 1);
+    let first = lumo_core::date::Date::new(st.day.y, st.day.m, 1);
     let start = first.week_start(st.cfg.general.week_starts_monday);
     ((first.days() - start.days()) as usize + first.month_len() as usize).div_ceil(7)
 }
@@ -88,13 +88,13 @@ pub fn draw(ui: &mut Ui) {
 
     // Calm, poised single-row header:
     // Bold tabular clock (`16:29`, no bulky AM/PM) + stacked greeting / date
-    // + 4 strictly identical 34×34 DIP circular buttons (`Tools`, `Clipboard`, `Mail`, `Notifications` + badge).
+    // + 5 strictly identical 34×34 DIP circular buttons (`Tools`, `File Shelf`, `Clipboard`, `Mail`, `Notifications` + badge).
     let mut top_row = a.cut_top(46.0);
     a.cut_top(14.0);
 
     let btn_size = 34.0;
     let btn_r = match c.pack {
-        smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Ink => c.control_radius,
+        lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Ink => c.control_radius,
         _ => btn_size / 2.0,
     };
     let icon_sz = 16.5;
@@ -112,7 +112,7 @@ pub fn draw(ui: &mut Ui) {
         ui.center(&badge, br, 10.0, 700, c.on_accent);
     }
     ui.spot(bell_r, tr("Notifications"), btn_r, Act::HomeDrawer(Some(Tab::Notes))).tip = Some(tr("Notifications").into());
-    top_row.cut_right(6.0);
+    top_row.cut_right(5.0);
 
     let mail_r = top_row.cut_right(btn_size).center(btn_size, btn_size);
     ui.p.fill(mail_r, btn_r, c.card);
@@ -121,26 +121,40 @@ pub fn draw(ui: &mut Ui) {
         ui.p.circle(mail_r.right() - 4.5, mail_r.y + 4.5, 3.6, c.accent);
     }
     ui.spot(mail_r, tr("Mail"), btn_r, Act::Open(What::Mail)).tip = Some(tr("Mail").into());
-    top_row.cut_right(6.0);
+    top_row.cut_right(5.0);
 
     let clips_r = top_row.cut_right(btn_size).center(btn_size, btn_size);
     ui.p.fill(clips_r, btn_r, c.card);
     ui.p.icon(g::CLIPBOARD, clips_r, icon_sz, c.text);
     ui.spot(clips_r, tr("Clipboard"), btn_r, Act::Open(What::Clips)).tip = Some(tr("Clipboard").into());
-    top_row.cut_right(6.0);
+    top_row.cut_right(5.0);
+
+    let shelf_r = top_row.cut_right(btn_size).center(btn_size, btn_size);
+    ui.p.fill(shelf_r, btn_r, c.card);
+    ui.p.icon(g::SHELF, shelf_r, icon_sz, if st.shelf.is_empty() { c.text } else { c.accent });
+    let shelf_n = st.shelf.len();
+    if shelf_n > 0 {
+        let badge = if shelf_n > 99 { "99+".to_string() } else { shelf_n.to_string() };
+        let bw = (ui.p.measure(&badge, 10.0, 700) + 8.0).max(17.0);
+        let br = rect(shelf_r.right() - bw * 0.65, shelf_r.y - 3.0, bw, 17.0);
+        ui.p.fill(br, 8.5, c.accent);
+        ui.center(&badge, br, 10.0, 700, c.on_accent);
+    }
+    ui.spot(shelf_r, tr("File Shelf"), btn_r, Act::OpenShelf).tip = Some(tr("File Shelf").into());
+    top_row.cut_right(5.0);
 
     let tools_r = top_row.cut_right(btn_size).center(btn_size, btn_size);
     ui.p.fill(tools_r, btn_r, c.card);
     ui.p.icon(g::TOOLS, tools_r, icon_sz, c.text);
     ui.spot(tools_r, tr("Tools"), btn_r, Act::Open(What::Tools)).tip = Some(tr("Tools").into());
-    top_row.cut_right(10.0);
+    top_row.cut_right(8.0);
 
     let time = compact_clock(st);
-    let clock_weight = if c.pack == smooth_core::color::Pack::Ink { 400 } else { 800 };
-    let clock_size = if c.pack == smooth_core::color::Pack::Poster { 25.0 } else { 30.0 };
-    let tw = (ui.p.measure(&time, clock_size, clock_weight).ceil() + if c.pack == smooth_core::color::Pack::Poster { 18.0 } else { 4.0 }).min(top_row.w * 0.44);
+    let clock_weight = if c.pack == lumo_core::color::Pack::Ink { 400 } else { 800 };
+    let clock_size = if c.pack == lumo_core::color::Pack::Poster { 25.0 } else { 30.0 };
+    let tw = (ui.p.measure(&time, clock_size, clock_weight).ceil() + if c.pack == lumo_core::color::Pack::Poster { 18.0 } else { 4.0 }).min(top_row.w * 0.44);
     let clock_box = top_row.cut_left(tw);
-    if c.pack == smooth_core::color::Pack::Poster {
+    if c.pack == lumo_core::color::Pack::Poster {
         ui.p.fill(clock_box.center(clock_box.w, 36.0), c.control_radius, c.accent);
         ui.enter_heading("home:hdr:clock", &time, clock_box, clock_size, 700, c.on_accent, Align::Center);
     } else {
@@ -150,10 +164,10 @@ pub fn draw(ui: &mut Ui) {
 
     // Clean 2-line greeting + date stack (bounces smoothly on Home open via `enter_text_line`).
     let hour = (minutes(st.now) / 60).rem_euclid(24);
-    let greet = tr(smooth_core::date::greeting_key(hour));
+    let greet = tr(lumo_core::date::greeting_key(hour));
     let today = st.today();
     let long_s = capital(&long_date(today));
-    let short_s = format!("{} {} {}", weekday_short(today.weekday()).trim_end_matches('.'), smooth_core::i18n::month_short(today.m), today.d);
+    let short_s = format!("{} {} {}", weekday_short(today.weekday()).trim_end_matches('.'), lumo_core::i18n::month_short(today.m), today.d);
     let base_date = if ui.p.measure(&long_s, 11.8, 500) <= top_row.w - 2.0 { long_s } else { short_s };
     let wx_temp = (!bar_shows_weather(st)).then(|| {
         st.current_weather
@@ -306,7 +320,7 @@ fn live_call_strip(ui: &mut Ui, r: Rect, call: &LiveCall) {
         ui.p.circle(av.cx(), av.cy(), 18.0, live_col);
         let gl = if rec {
             g::RECORD
-        } else if call.info.kind == smooth_core::live::CallKind::Party {
+        } else if call.info.kind == lumo_core::live::CallKind::Party {
             g::GAME
         } else {
             g::PHONE
@@ -356,7 +370,7 @@ fn media_card(ui: &mut Ui, r: Rect) {
     let Some(t) = &st.track else { return };
     let tint = music_color(st);
     let rad = c.card_radius;
-    if c.pack == smooth_core::color::Pack::Ink {
+    if c.pack == lumo_core::color::Pack::Ink {
         ui.card(r);
     } else {
         ui.p.fill_gradient(
@@ -381,7 +395,7 @@ fn media_card(ui: &mut Ui, r: Rect) {
 
     // Inline transport keys on right (big solid Play/Pause + Prev/Next).
     let keys = top.cut_right(112.0);
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let m = keys.center(110.0, 36.0);
     let [p, k, n] = [0.0, 37.0, 78.0].map(|x| rect(m.x + x, m.y, if x == 37.0 { 36.0 } else { 30.0 }, 36.0));
     if t.can_prev {
@@ -389,7 +403,7 @@ fn media_card(ui: &mut Ui, r: Rect) {
     }
     let play_c = k.center(36.0, 36.0);
     let play_bg = match c.pack {
-        smooth_core::color::Pack::Poster | smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Glow => c.accent,
+        lumo_core::color::Pack::Poster | lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Glow => c.accent,
         _ => c.text,
     };
     ui.p.circle(play_c.cx(), play_c.cy(), 18.0, play_bg);
@@ -410,7 +424,7 @@ fn media_card(ui: &mut Ui, r: Rect) {
     let now = t.now();
     let v = if t.duration > 0.0 { (now / t.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let line = a.cut_top(16.0);
-    if c.pack == smooth_core::color::Pack::Graphite {
+    if c.pack == lumo_core::color::Pack::Graphite {
         let segs = 28usize;
         let lit = (v * segs as f32).round() as usize;
         let gap = 2.0;
@@ -439,9 +453,9 @@ pub(super) fn transport_keys(
     ui: &mut Ui,
     keys: Rect,
     playing: bool,
-    prev: Option<smooth_platform::media::Cmd>,
-    toggle: Option<smooth_platform::media::Cmd>,
-    next: Option<smooth_platform::media::Cmd>,
+    prev: Option<lumo_platform::media::Cmd>,
+    toggle: Option<lumo_platform::media::Cmd>,
+    next: Option<lumo_platform::media::Cmd>,
 ) {
     let c = ui.c;
     let m = keys.center(128.0, 32.0);
@@ -463,10 +477,10 @@ pub(super) fn transport_keys(
 fn timer_card(ui: &mut Ui, r: Rect, expanded: bool, expand_t: f32) {
     let (st, c) = (ui.st, ui.c);
     let ring_col = match c.pack {
-        smooth_core::color::Pack::Glow | smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Poster => c.accent,
+        lumo_core::color::Pack::Glow | lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Poster => c.accent,
         _ => c.warn,
     };
-    let solid_pebble = c.pack == smooth_core::color::Pack::Pebbles;
+    let solid_pebble = c.pack == lumo_core::color::Pack::Pebbles;
     if solid_pebble {
         ui.p.fill(r, c.card_radius, rgb(0x8b5cf6));
     } else {
@@ -525,14 +539,14 @@ fn timer_card(ui: &mut Ui, r: Rect, expanded: bool, expand_t: f32) {
         None => (0.42, st.cfg.home.focus_minutes * 60, true, false),
     };
     let ring_r = (side * 0.45).clamp(40.0, 56.0);
-    let stroke = if c.pack == smooth_core::color::Pack::Ink { 2.8 } else { 7.0 };
+    let stroke = if c.pack == lumo_core::color::Pack::Ink { 2.8 } else { 7.0 };
     ui.p.ring(dial.cx(), dial.cy(), ring_r, stroke, frac, sub_ring, track_col);
     ui.spot(dial, tr("Timer"), side / 2.0, Act::ToggleTimerPresets).glow = None;
     ui.center(
         &countdown(secs),
         rect(dial.x, dial.cy() - 27.0, dial.w, 28.0),
         if show_presets || side < 112.0 { 19.0 } else { 22.0 },
-        if c.pack == smooth_core::color::Pack::Ink { 300 } else { 700 },
+        if c.pack == lumo_core::color::Pack::Ink { 300 } else { 700 },
         fg,
     );
     let btn = rect(dial.cx() - 16.0, dial.cy() + 7.0, 32.0, 32.0);
@@ -688,7 +702,7 @@ fn telemetry_row(ui: &mut Ui, r: Rect) {
         let v = if st.stats.mem_total > 0 { st.stats.mem_used as f32 / st.stats.mem_total as f32 } else { 0.0 };
         let mut a = r.inset(16.0, 12.0);
         let ring = a.cut_left(46.0).center(46.0, 46.0);
-        let mem_col = if c.color_theme == smooth_core::color::ColorTheme::Monochrome { c.accent } else { rgb(0x38bdf8) };
+        let mem_col = if c.color_theme == lumo_core::color::ColorTheme::Monochrome { c.accent } else { rgb(0x38bdf8) };
         ui.ring_gauge("home:mem:ring", ring, 4.8, v, mem_col, c.track, 90);
         a.cut_left(14.0);
         ui.text(&percent(v), rect(a.x, a.y + 4.0, a.w, 22.0), 17.5, 700, c.text);
@@ -769,7 +783,7 @@ pub fn ago(st: &State, utc: i64) -> String {
         0..=59 => tr("now").into(),
         60..=3599 => format!("{} {}", s / 60, tr("min")),
         3600..=86399 => format!("{} {}", s / 3600, tr("h")),
-        _ => smooth_core::i18n::plural((s / 86400) as u64, "day", "days"),
+        _ => lumo_core::i18n::plural((s / 86400) as u64, "day", "days"),
     }
 }
 
@@ -848,7 +862,7 @@ pub fn body(ui: &mut Ui) {
                 ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
                 ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
                 let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
-                ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+                ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), lumo_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
             ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }
@@ -866,14 +880,14 @@ fn calendar_expanded(ui: &mut Ui, mut a: Rect) {
     if st.day != today {
         ui.button(head.cut_right(64.0).inset(2.0, 2.0), None, tr("Today"), Kind::Normal, Act::Day(today));
     }
-    let title = smooth_core::i18n::month_year(st.day);
+    let title = lumo_core::i18n::month_year(st.day);
     let w = ui.p.measure(&title, 14.0, 600) + 32.0;
     let mut t = head.cut_left(w);
     ui.spot(t.inset(-4.0, 2.0), tr("Whole month"), 9.0, Act::Month).role = Role::Toggle(st.month);
     ui.p.icon(g::UP, t.cut_right(18.0), 10.0, c.dim);
     ui.text(&title, t, 14.0, 600, c.text);
 
-    let first = smooth_core::date::Date::new(st.day.y, st.day.m, 1).week_start(monday);
+    let first = lumo_core::date::Date::new(st.day.y, st.day.m, 1).week_start(monday);
     let names = a.cut_top(22.0).columns(7, 4.0);
     for (i, r) in names.into_iter().enumerate() {
         ui.center(weekday_short(first.add(i as i64).weekday()).trim_end_matches('.'), r, 11.0, 400, c.faint);
@@ -1000,7 +1014,7 @@ fn fit_text_one_line(ui: &Ui, s: &str, max_w: f32, size: f32, weight: u16) -> St
 /// Expanded Music Player supporting all 7 flagship `MusicStyle` layouts and real-time
 /// smooth-scrolling Synced Lyrics (`st.lyrics_open`).
 pub fn music_size(st: &State, ctx: Ctx) -> (f32, f32) {
-    use smooth_core::config::MusicStyle;
+    use lumo_core::config::MusicStyle;
     let switcher_h: f32 = if st.live_activities().len() >= 2 { 44.0 } else { 0.0 };
     if st.lyrics_open {
         return (360.0f32.min(ctx.w - 24.0), (528.0 + switcher_h).min(ctx.h - 24.0));
@@ -1018,7 +1032,7 @@ pub fn music_size(st: &State, ctx: Ctx) -> (f32, f32) {
 }
 
 pub fn draw_music(ui: &mut Ui) {
-    use smooth_core::config::MusicStyle;
+    use lumo_core::config::MusicStyle;
     ui.out.entrance = Some(Entrance::card(0));
     if ui.st.lyrics_open {
         return draw_music_lyrics(ui);
@@ -1061,8 +1075,8 @@ fn draw_music_surface(ui: &Ui, full: Rect, tint: Color) {
 
 /// Shared bottom controls stack for Original, Live Video, and Synced Lyrics modes:
 /// M3 `WavyBar` seek + timestamps, centered Prev/Play-Pause/Next, volume bar, and 3-icon footer.
-fn draw_music_bottom_controls(ui: &mut Ui, a: &mut Rect, t: &smooth_platform::media::Track, seek_key: &str, allow_lyrics: bool) {
-    use smooth_platform::media::Cmd;
+fn draw_music_bottom_controls(ui: &mut Ui, a: &mut Rect, t: &lumo_platform::media::Track, seek_key: &str, allow_lyrics: bool) {
+    use lumo_platform::media::Cmd;
     let (st, c) = (ui.st, ui.c);
     let now = t.now();
     let v = if t.duration > 0.0 { (now / t.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -1292,7 +1306,7 @@ fn draw_music_lyrics(ui: &mut Ui) {
     draw_music_bottom_controls(ui, &mut bottom, t, "music:lyr:seek", true);
 }
 
-fn synced_lyrics_layout(ui: &Ui, lyrics: &smooth_platform::lyrics::Lyrics, t: &smooth_platform::media::Track, body_w: f32) -> (Vec<f32>, f32) {
+fn synced_lyrics_layout(ui: &Ui, lyrics: &lumo_platform::lyrics::Lyrics, t: &lumo_platform::media::Track, body_w: f32) -> (Vec<f32>, f32) {
     let active = ui.st.lyrics_line.or_else(|| lyrics.active_line(t.now())).unwrap_or(0).min(lyrics.synced.len().saturating_sub(1));
     let inner_w = (body_w - 16.0).max(80.0);
     let heights: Vec<f32> = lyrics
@@ -1339,7 +1353,7 @@ pub fn music_body(ui: &mut Ui) {
             ui.p.text(
                 txt,
                 row.inset(8.0, 6.0),
-                smooth_compose::TextStyle { size: sz, weight: wt, align: Align::Left, color: c.text.alpha(alpha), wrap: true },
+                lumo_compose::TextStyle { size: sz, weight: wt, align: Align::Left, color: c.text.alpha(alpha), wrap: true },
             );
             if t.can_seek {
                 let s = ui.spot(row, txt, 10.0, Act::SeekTo(line.time));
@@ -1364,7 +1378,7 @@ pub fn music_body(ui: &mut Ui) {
 }
 
 fn draw_music_pebbles(ui: &mut Ui) {
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(16.0, 16.0);
     if draw_activity_switcher(ui, &mut a) {
@@ -1442,7 +1456,7 @@ fn draw_music_pebbles(ui: &mut Ui) {
 }
 
 fn draw_music_poster(ui: &mut Ui) {
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let st = ui.st;
     let full = ui.p.area();
     let tint = music_color(st);
@@ -1507,7 +1521,7 @@ fn draw_music_poster(ui: &mut Ui) {
 }
 
 fn draw_music_ink(ui: &mut Ui) {
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(20.0, 18.0);
     if draw_activity_switcher(ui, &mut a) {
@@ -1560,7 +1574,7 @@ fn draw_music_ink(ui: &mut Ui) {
 }
 
 fn draw_music_tinted(ui: &mut Ui) {
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let (st, c) = (ui.st, ui.c);
     let tint = music_color(st);
     let mut a = ui.p.area().inset(16.0, 16.0);
@@ -1622,7 +1636,7 @@ fn draw_music_tinted(ui: &mut Ui) {
 }
 
 fn draw_music_vinyl(ui: &mut Ui) {
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let (st, c) = (ui.st, ui.c);
     let tint = music_color(st);
     let mut a = ui.p.area().inset(16.0, 16.0);
@@ -1678,7 +1692,7 @@ fn draw_music_vinyl(ui: &mut Ui) {
 }
 
 fn draw_music_mini(ui: &mut Ui) {
-    use smooth_platform::media::Cmd;
+    use lumo_platform::media::Cmd;
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(14.0, 12.0);
     if draw_activity_switcher(ui, &mut a) {
@@ -1730,9 +1744,9 @@ fn draw_music_mini(ui: &mut Ui) {
 }
 
 /// Revamped Smooth Tools panel: Focus hero card, Clock/Calendar/Reminders tiles,
-/// Notes & Habits cards, Calculator, Convert & Clipboard quick rows, and Spaces launcher card.
+/// Notes & Habits cards, Calculator, Convert, Clipboard, File Shelf, Passwords & Accounts rows, and Spaces launcher card.
 pub fn tools_size(_st: &State, ctx: Ctx) -> (f32, f32) {
-    (412.0, 660.0f32.min(ctx.h - 24.0))
+    (412.0, 744.0f32.min(ctx.h - 24.0))
 }
 
 pub fn draw_tools(ui: &mut Ui) {
@@ -1901,7 +1915,7 @@ pub fn draw_tools(ui: &mut Ui) {
         1 => "1 kg = 2.20462 lb",
         _ => "20 °C = 68 °F",
     };
-    let conv_shown = smooth_core::convert::eval_with_preset(st.draft(Field::Convert), st.convert_preset)
+    let conv_shown = lumo_core::convert::eval_with_preset(st.draft(Field::Convert), st.convert_preset)
         .map(|res| res.equation())
         .unwrap_or_else(|| conv_sample.to_string());
     {
@@ -1922,7 +1936,7 @@ pub fn draw_tools(ui: &mut Ui) {
     let clip_hint = if clip_count == 0 {
         tr("History & stash").to_string()
     } else {
-        smooth_core::i18n::plural(clip_count as u64, "item", "items")
+        lumo_core::i18n::plural(clip_count as u64, "item", "items")
     };
     {
         ui.spot(clip_row, tr("Clipboard"), 12.0, Act::Open(What::Clips));
@@ -1932,6 +1946,61 @@ pub fn draw_tools(ui: &mut Ui) {
         let cw = ui.p.measure(tr("Clipboard"), 14.2, 700) + 10.0;
         ui.text(tr("Clipboard"), r.cut_left(cw), 14.2, 700, c.text);
         ui.right(&clip_hint, r, 13.0, 500, c.dim);
+    }
+    ui.p.fill(rect(a.x + 8.0, a.y, a.w - 16.0, 1.0), 0.0, c.line);
+    a.cut_top(1.0);
+
+    let shelf_row = a.cut_top(43.0);
+    let shelf_count = st.shelf.len();
+    let shelf_hint = if shelf_count == 0 {
+        tr("Drop files here").to_string()
+    } else {
+        lumo_core::i18n::plural(shelf_count as u64, "file", "files")
+    };
+    {
+        ui.spot(shelf_row, tr("File Shelf"), 12.0, Act::OpenShelf);
+        let mut r = shelf_row.inset(8.0, 0.0);
+        ui.p.icon(g::SHELF, r.cut_left(22.0), 18.0, if shelf_count > 0 { c.accent } else { c.dim });
+        r.cut_left(8.0);
+        let sw = ui.p.measure(tr("File Shelf"), 14.2, 700) + 10.0;
+        ui.text(tr("File Shelf"), r.cut_left(sw), 14.2, 700, c.text);
+        ui.right(&shelf_hint, r, 13.0, 500, if shelf_count > 0 { c.accent } else { c.dim });
+    }
+    a.cut_top(8.0);
+
+    // Compact 2-column quick action pills: Passwords (`What::Vault`) & Accounts (`What::Accounts`).
+    let pair = a.cut_top(40.0).columns(2, 8.0);
+    let vault_hint = if st.vault.unlocked {
+        tr("Unlocked")
+    } else if !st.cfg.vault.accounts.is_empty() {
+        tr("Locked")
+    } else {
+        tr("Vault")
+    };
+    {
+        ui.card(pair[0]);
+        ui.spot(pair[0], tr("Passwords"), 12.0, Act::OpenVault);
+        let mut r = pair[0].inset(12.0, 0.0);
+        ui.p.icon(g::KEY_ICON, r.cut_left(18.0), 16.5, c.accent);
+        r.cut_left(7.0);
+        let pw_w = ui.p.measure(tr("Passwords"), 13.0, 700).ceil() + 4.0;
+        ui.text(tr("Passwords"), r.cut_left(pw_w.min(r.w)), 13.0, 700, c.text);
+        if r.w >= 34.0 {
+            ui.right(vault_hint, r, 11.2, 500, c.dim);
+        }
+    }
+    {
+        ui.card(pair[1]);
+        ui.spot(pair[1], tr("Accounts"), 12.0, Act::OpenAccounts(AccountsTab::Ai));
+        let mut r = pair[1].inset(12.0, 0.0);
+        ui.p.icon(g::USER_PLUS, r.cut_left(18.0), 16.5, c.accent);
+        r.cut_left(7.0);
+        let ac_w = ui.p.measure(tr("Accounts"), 13.0, 700).ceil() + 4.0;
+        ui.text(tr("Accounts"), r.cut_left(ac_w.min(r.w)), 13.0, 700, c.text);
+        let total_accts = st.cfg.ai.connections.len() + st.cfg.vault.accounts.len() + st.mail_accounts().len();
+        if total_accts > 0 && r.w >= 24.0 {
+            ui.right(&total_accts.to_string(), r, 11.5, 700, c.dim);
+        }
     }
     a.cut_top(10.0);
 
@@ -2012,7 +2081,7 @@ pub fn draw_notes(ui: &mut Ui) {
     let status = if chars == 0 {
         tr("Enter = new line · Saved locally").to_string()
     } else {
-        format!("{} · {}", smooth_core::i18n::plural(chars as u64, "character", "characters"), tr("Enter = new line · Saved locally"))
+        format!("{} · {}", lumo_core::i18n::plural(chars as u64, "character", "characters"), tr("Enter = new line · Saved locally"))
     };
     ui.text(&status, foot, 11.0, 400, c.faint);
 }
@@ -2043,7 +2112,7 @@ mod tests {
 
     #[test]
     fn home_music_tools_and_notes_fit_common_monitors() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let st = State::new(Default::default(), look);
         for (w, h) in [(1920.0, 1080.0), (1366.0, 768.0), (1080.0, 1920.0)] {
             let ctx = Ctx { apps: 10, monitor: 1, w, h };
@@ -2058,15 +2127,15 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         for id in 1..=15 {
-            st.quick_notes.push(smooth_core::store::QuickNote { id, title: format!("Note {id}"), body: format!("Line 1\nLine 2 for {id}"), updated: id as i64 });
+            st.quick_notes.push(lumo_core::store::QuickNote { id, title: format!("Note {id}"), body: format!("Line 1\nLine 2 for {id}"), updated: id as i64 });
         }
         st.active_note = Some(1);
         let ctx = Ctx { apps: 6, monitor: 0, w: 1920.0, h: 1080.0 };
         let (w, h) = notes_size(ctx);
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let gfx = lumo_compose::Gfx::new().unwrap();
         let mut body_decl = None;
         let mut body_spots = 0;
         gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {

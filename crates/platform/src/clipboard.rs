@@ -663,7 +663,7 @@ impl History {
             return;
         }
         let json = history_to_json(self);
-        let _ = smooth_core::store::write_atomic(&self.path, json.as_bytes());
+        let _ = lumo_core::store::write_atomic(&self.path, json.as_bytes());
     }
 
     /// Persist `clipboard.json` asynchronously on a short-lived worker thread so clipboard
@@ -675,7 +675,7 @@ impl History {
         let path = self.path.clone();
         let json = history_to_json(self);
         crate::util::thread("clip-save", move || {
-            let _ = smooth_core::store::write_atomic(&path, json.as_bytes());
+            let _ = lumo_core::store::write_atomic(&path, json.as_bytes());
         });
     }
 

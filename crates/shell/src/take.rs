@@ -1,70 +1,57 @@
-//! Dragging something from the stash into another program. Windows runs such a drag in a loop of its
-//! own until the button is let go. That happens on another thread, so that ours goes on living and
-//! can move the picture: Windows itself draws one only over programs that ask for it.
+//! Dragging something from the File Shelf or Clipboard into another program. Windows runs OLE
+//! `DoDragDrop` in a loop of its own until the mouse button is released. Running it on a worker
+//! thread with `AttachThreadInput` keeps our UI thread alive so the floating GPU preview card
+//! glides smoothly at 120Hz.
 use crate::jobs::{Link, Msg};
-use smooth_platform::util::{cursor, thread};
+use lumo_platform::drag::{self, DragOutcome};
+use lumo_platform::util::{cursor, thread};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
-use windows::core::*;
-use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::*;
-use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::*;
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
-/// What is being dragged.
+/// What is being dragged out of Lumo into another application.
 pub enum Load {
-    Files(Vec<String>),
+    Files(Vec<PathBuf>),
     Text(String),
 }
 
-/// One of ours is under way, so our own windows do not want it.
+/// One of ours is under way, so our own windows do not accept it back as a drop.
 pub static OURS: AtomicBool = AtomicBool::new(false);
 
-#[implement(IDropSource)]
-struct Source;
-impl IDropSource_Impl for Source_Impl {
-    fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        // With the buttons swapped, these are swapped too.
-        if esc.as_bool() || keys.contains(MK_RBUTTON) || keys.contains(MK_MBUTTON) {
-            DRAGDROP_S_CANCEL
-        } else if !keys.contains(MK_LBUTTON) {
-            DRAGDROP_S_DROP
-        } else {
-            S_OK
-        }
-    }
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
-        DRAGDROP_S_USEDEFAULTCURSORS
-    }
-}
-
-/// Begin, while the button is down. The answer is `Msg::Taken`; `false` if there will be none.
+/// Begin an OLE drag-out while the primary mouse button is down. Posts `Msg::Taken(bool)` on
+/// completion; returns `false` if the worker could not be started.
 pub fn start(link: &Link, load: Load) -> bool {
     let link = link.clone();
     let ui = unsafe { GetCurrentThreadId() };
     OURS.store(true, Relaxed);
     let eyes = link.clone();
-    let run = move || unsafe {
-        let ole = OleInitialize(None);
-        let me = GetCurrentThreadId();
-        // The button went down in one of our windows. Sharing the state of the input with that
-        // thread lets this one take over the pointer.
-        let shared = AttachThreadInput(me, ui, true).as_bool();
-        let done = drag(&load);
+    let run = move || {
+        let me = unsafe { GetCurrentThreadId() };
+        // Sharing input state with the UI thread lets this worker take over the active drag cleanly.
+        let shared = unsafe { AttachThreadInput(me, ui, true).as_bool() };
+        let outcome = unsafe {
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            if GetAsyncKeyState(button.0 as i32) >= 0 {
+                DragOutcome::Cancelled
+            } else {
+                match &load {
+                    Load::Files(paths) => drag::start_file_drag(paths),
+                    Load::Text(text) => drag::start_text_drag(text),
+                }
+            }
+        };
         if shared {
-            let _ = AttachThreadInput(me, ui, false);
+            unsafe {
+                let _ = AttachThreadInput(me, ui, false);
+            }
         }
         OURS.store(false, Relaxed);
-        link.send(Msg::Taken(done.unwrap_or(false)));
-        if ole.is_ok() {
-            OleUninitialize();
-        }
+        let accepted = matches!(outcome, DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked);
+        link.send(Msg::Taken(accepted));
     };
     let ok = std::thread::Builder::new().name("drag".into()).spawn(run).is_ok();
     if ok {
@@ -75,8 +62,8 @@ pub fn start(link: &Link, load: Load) -> bool {
     ok
 }
 
-/// Tell about the pointer once in every picture on the screen, for as long as something is dragged.
-/// The loop of Windows speaks up only over programs that take such things.
+/// Report cursor motion once per DWM frame while an OLE drag-out is active so our GPU floating
+/// card glides cleanly even over apps that do not emit drag-over notifications.
 fn watch(link: &Link) {
     let mut was = None;
     while OURS.load(Relaxed) {
@@ -88,56 +75,5 @@ fn watch(link: &Link) {
             was = at;
             link.send(Msg::Dragged);
         }
-    }
-}
-
-unsafe fn drag(load: &Load) -> Result<bool> {
-    unsafe {
-        let data = match load {
-            Load::Files(f) => files(f)?,
-            Load::Text(t) => text(t)?,
-        };
-        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
-        if GetAsyncKeyState(button.0 as i32) >= 0 {
-            return Ok(false);
-        }
-        let source: IDropSource = Source.into();
-        let mut effect = DROPEFFECT_NONE;
-        // Only ever a copy: the picture belongs to the stash, and what was copied stays where it is.
-        let r = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
-        Ok(r == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE)
-    }
-}
-
-/// The same object Explorer would drag, so that every program knows what to do with it.
-unsafe fn files(f: &[String]) -> Result<IDataObject> {
-    unsafe {
-        // The shell takes no path with slashes the other way round.
-        let id = |p: &String| ILCreateFromPathW(&HSTRING::from(p.replace('/', "\\"))) as *const Common::ITEMIDLIST;
-        let ids: Vec<_> = f.iter().map(id).filter(|p| !p.is_null()).collect();
-        if ids.is_empty() {
-            return Err(E_FAIL.into());
-        }
-        let all = SHCreateShellItemArrayFromIDLists(&ids);
-        ids.iter().for_each(|p| ILFree(Some(*p)));
-        all?.BindToHandler(None, &BHID_DataObject)
-    }
-}
-unsafe fn text(t: &str) -> Result<IDataObject> {
-    unsafe {
-        let data: IDataObject = SHCreateDataObject(None, None, None)?;
-        let b: Vec<u16> = t.encode_utf16().chain([0]).collect();
-        let g = GlobalAlloc(GMEM_MOVEABLE, b.len() * 2)?;
-        let p = GlobalLock(g) as *mut u16;
-        if p.is_null() {
-            return Err(E_OUTOFMEMORY.into());
-        }
-        std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
-        let _ = GlobalUnlock(g);
-        let format = FORMATETC { cfFormat: CF_UNICODETEXT.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-        let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, ..Default::default() };
-        // The object owns the memory from here on.
-        data.SetData(&format, &medium, true)?;
-        Ok(data)
     }
 }

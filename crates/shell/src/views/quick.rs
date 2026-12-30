@@ -2,11 +2,11 @@
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::color::{rgb, Color, ColorTheme, Palette};
-use smooth_core::config::{PanelLook, ThemePart};
-use smooth_core::i18n::tr;
-use smooth_core::{rect, Rect};
-use smooth_platform::power::Mode;
+use lumo_core::color::{rgb, Color, ColorTheme, Palette};
+use lumo_core::config::{PanelLook, ThemePart};
+use lumo_core::i18n::tr;
+use lumo_core::{rect, Rect};
+use lumo_platform::power::Mode;
 use std::rc::Rc;
 
 const W: f32 = 388.0;
@@ -36,7 +36,7 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     s.tip = Some(tip);
     ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
 }
-fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
+fn brightness(st: &State, ctx: Ctx) -> Option<&lumo_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
 }
 
@@ -69,19 +69,19 @@ fn wifi_hero_height(st: &State) -> f32 {
     }
 }
 
-fn wifi_other_networks(st: &State) -> Vec<&smooth_platform::net::Wifi> {
+fn wifi_other_networks(st: &State) -> Vec<&lumo_platform::net::Wifi> {
     let has_hero = wifi_hero_height(st) > 0.0;
     st.net.networks.iter().filter(|w| !has_hero || !w.connected).collect()
 }
 
 #[test]
 fn brightness_never_controls_a_different_screen() {
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+    let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
     let mut st = State::new(Default::default(), look);
     let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-    st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.5 });
+    st.screens.push(lumo_platform::power::Screen { monitor: 2, level: 0.5 });
     assert!(brightness(&st, ctx).is_none());
-    st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.3 });
+    st.screens.push(lumo_platform::power::Screen { monitor: 1, level: 0.3 });
     assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
@@ -99,7 +99,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
                 PanelLook::Smooth => PAD * 2.0 + 34.0 + 10.0 + 2.0 * 56.0 + 8.0 + 12.0 + mid + 12.0 + sliders * 54.0 + 6.0 + 38.0,
             }
         }
-        Quick::Look => 612.0,
+        Quick::Look => 644.0,
         Quick::Wifi => {
             let hero = wifi_hero_height(st);
             let others = wifi_other_networks(st).len();
@@ -171,7 +171,7 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     if let Some((on, act)) = switch {
         ui.toggle(h.cut_right(50.0), 0.0, 13.0, on, title, act);
     }
-    ui.enter_heading("quick:hdr:sub", title, h, 18.0, 700, ui.c.text, smooth_compose::Align::Left);
+    ui.enter_heading("quick:hdr:sub", title, h, 18.0, 700, ui.c.text, lumo_compose::Align::Left);
 }
 
 /// Returns `(glyph, title, subtitle, is_on, primary_enter_act, alt_toggle_act)`.
@@ -208,7 +208,7 @@ fn bt_info(st: &State) -> (char, &'static str, String, bool, Act, Option<Act>) {
         _ if n.bluetooth.is_none() => tr("Not available").to_string(),
         _ if !bt => tr("Off").to_string(),
         Some(d) => match d.battery {
-            Some(b) => format!("{} · {}", d.name, smooth_core::i18n::percent(b)),
+            Some(b) => format!("{} · {}", d.name, lumo_core::i18n::percent(b)),
             None => d.name.clone(),
         },
         None => tr("On").to_string(),
@@ -227,7 +227,7 @@ fn conn_row(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool,
     let c = ui.c;
     let q = c.card_radius;
     ui.p.fill(r, q, c.card);
-    if c.pack == smooth_core::color::Pack::Ink {
+    if c.pack == lumo_core::color::Pack::Ink {
         ui.p.stroke(r, q, 1.0, c.line);
     }
     let s = ui.spot(r, &format!("{title}: {sub}"), q, enter);
@@ -251,7 +251,7 @@ fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: 
     let lit = on == Some(true);
     let q = (c.card_radius - 1.0).max(11.0);
     ui.p.fill(r, q, if lit { c.accent } else { c.card });
-    if !lit && c.pack == smooth_core::color::Pack::Ink {
+    if !lit && c.pack == lumo_core::color::Pack::Ink {
         ui.p.stroke(r, q, 1.0, c.line);
     }
     ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 26.0), 19.5, if lit { c.on_accent } else { c.text });
@@ -361,14 +361,14 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
         } else {
             c.text
         };
-        ui.enter_heading("quick:hdr:pct", smooth_core::i18n::percent(b.percent), top.cut_left(84.0), 21.0, 700, pct_col, smooth_compose::Align::Left);
+        ui.enter_heading("quick:hdr:pct", lumo_core::i18n::percent(b.percent), top.cut_left(84.0), 21.0, 700, pct_col, lumo_compose::Align::Left);
         let pill = top.cut_right(30.0);
         draw_battery_pill(ui.p, &c, b, rect(pill.x + 1.0, pill.cy() - 7.0, 28.0, 14.0));
         let sub = if b.charging { tr("Charging") } else if b.plugged { tr("Plugged in") } else { tr("On battery") };
-        ui.enter_text_line("quick:hdr:sub", sub, top.inset(6.0, 0.0), 12.5, 600, if b.charging { c.good } else { c.dim }, smooth_compose::Align::Right, 1);
+        ui.enter_text_line("quick:hdr:sub", sub, top.inset(6.0, 0.0), 12.5, 600, if b.charging { c.good } else { c.dim }, lumo_compose::Align::Right, 1);
     } else {
         let name = if st.net.name.is_empty() { tr("Quick settings") } else { &st.net.name };
-        ui.enter_heading("quick:hdr:name", name, top.cut_left(220.0), 16.5, 700, c.text, smooth_compose::Align::Left);
+        ui.enter_heading("quick:hdr:name", name, top.cut_left(220.0), 16.5, 700, c.text, lumo_compose::Align::Left);
     }
 
     // Stacked Wi-Fi & Bluetooth cards (entire card enters section; follows active theme cleanly).
@@ -522,7 +522,7 @@ fn main_pebbles(ui: &mut Ui, a: &mut Rect) {
     small(ui, bot[2], g::PICKER, tr("Colour picker"), None, Act::ColorPicker);
     small(ui, bot[3], g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
         let dark = c.dark;
-        Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
+        Act::Set(Rc::new(move |c| c.look.theme = if dark { lumo_core::config::Theme::Light } else { lumo_core::config::Theme::Dark }))
     });
 }
 
@@ -567,7 +567,7 @@ fn main_ink(ui: &mut Ui, a: &mut Rect) {
     let top = a.cut_top(58.0);
     a.cut_top(10.0);
     let (big_num, big_sub) = match &st.battery {
-        Some(b) => (smooth_core::i18n::percent(b.percent), if b.charging { tr("Charging") } else { tr("On battery") }),
+        Some(b) => (lumo_core::i18n::percent(b.percent), if b.charging { tr("Charging") } else { tr("On battery") }),
         None => (percent(if st.sound.muted { 0.0 } else { st.sound.volume }), tr("Volume")),
     };
     ui.text(&big_num, rect(top.x + 2.0, top.y, top.w, 40.0), 34.0, 300, c.text);
@@ -689,7 +689,7 @@ fn tray_and_footer(ui: &mut Ui, mut a: Rect) {
     let foot = a.cut_top(38.0);
     let cols = foot.columns(2, 10.0);
     let foot_r = match c.pack {
-        smooth_core::color::Pack::Graphite | smooth_core::color::Pack::Ink => c.control_radius,
+        lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Ink => c.control_radius,
         _ => 19.0,
     };
     ui.p.fill(cols[0], foot_r, c.card);
@@ -873,21 +873,87 @@ fn look_picker(ui: &mut Ui, mut a: Rect) {
     ui.text(tr("Apply theme to"), th_head, 12.0, 700, c.dim);
     a.cut_top(5.0);
 
-    let scope_row = a.cut_top(28.0);
-    for (&part, cell) in ThemePart::ALL.iter().zip(scope_row.columns(ThemePart::ALL.len(), 3.0)) {
-        let on = part == target;
-        let has_override = part != ThemePart::Everywhere && st.cfg.look.part_themes.contains_key(&part);
-        ui.p.fill(cell, 9.0, if on { c.accent } else { c.card });
-        let pl = tr(part_label(part));
-        ui.center(pl, cell.inset(1.0, 0.0), 9.8, if on { 700 } else { 600 }, if on { c.on_accent } else { c.dim });
-        if has_override && !on {
-            ui.p.circle(cell.right() - 5.0, cell.y + 5.0, 2.2, st.cfg.look.theme_for(part).accent(c.dark));
-        }
-        ui.spot(cell, pl, 9.0, Act::ThemeTarget(part)).role = Role::Radio(on);
-    }
-    a.cut_top(8.0);
+    // Proportional wrapping scope pills balanced cleanly across rows so every localized label
+    // fits comfortably without awkward 6+1 orphan chips or clipping across all 16 languages.
+    const CHIP_H: f32 = 26.0;
+    const CHIP_GAP_X: f32 = 6.0;
+    const CHIP_GAP_Y: f32 = 6.0;
+    const CHIP_TEXT: f32 = 11.0;
+    const CHIP_PAD_X: f32 = 22.0;
 
-    draw_theme_cards(ui, a.cut_top(168.0), target, c.dark);
+    let items: Vec<(ThemePart, &'static str, f32)> = ThemePart::ALL
+        .iter()
+        .map(|&part| {
+            let pl = tr(part_label(part));
+            let chip_w = (ui.p.measure(pl, CHIP_TEXT, 700) + CHIP_PAD_X).clamp(44.0, a.w);
+            (part, pl, chip_w)
+        })
+        .collect();
+
+    let row_width = |slice: &[(ThemePart, &'static str, f32)]| -> f32 {
+        slice.iter().map(|(_, _, w)| *w).sum::<f32>() + CHIP_GAP_X * slice.len().saturating_sub(1) as f32
+    };
+
+    // Prefer 1 row if all 7 fit naturally, else balanced 2-row split (`4 + 3` or best valid split),
+    // falling back to greedy wrapping only if a locale ever needed 3 rows.
+    let rows: Vec<Vec<(ThemePart, &'static str, f32)>> = if row_width(&items) <= a.w {
+        vec![items]
+    } else if let Some(split) = (1..items.len())
+        .filter(|&k| row_width(&items[..k]) <= a.w && row_width(&items[k..]) <= a.w)
+        .min_by(|&a_k, &b_k| {
+            let da = (row_width(&items[..a_k]) - row_width(&items[a_k..])).abs();
+            let db = (row_width(&items[..b_k]) - row_width(&items[b_k..])).abs();
+            da.total_cmp(&db)
+        })
+    {
+        vec![items[..split].to_vec(), items[split..].to_vec()]
+    } else {
+        let mut wrapped = Vec::new();
+        let mut cur_row: Vec<(ThemePart, &'static str, f32)> = Vec::new();
+        let mut cur_w = 0.0_f32;
+        for item in items {
+            let next_w = if cur_row.is_empty() { item.2 } else { cur_w + CHIP_GAP_X + item.2 };
+            if !cur_row.is_empty() && next_w > a.w {
+                wrapped.push(std::mem::take(&mut cur_row));
+                cur_w = item.2;
+            } else {
+                cur_w = next_w;
+            }
+            cur_row.push(item);
+        }
+        if !cur_row.is_empty() {
+            wrapped.push(cur_row);
+        }
+        wrapped
+    };
+
+    let chip_rad = (CHIP_H * 0.5).min(c.control_radius.max(11.0));
+    for (ri, row) in rows.iter().enumerate() {
+        let line = a.cut_top(CHIP_H);
+        let total_w = row_width(row);
+        let mut x = line.x;
+        let scale = if total_w > line.w && total_w > 0.0 { line.w / total_w } else { 1.0 };
+        for &(part, pl, raw_w) in row {
+            let w = (raw_w * scale).floor();
+            let cell = rect(x, line.y, w, CHIP_H);
+            let on = part == target;
+            let has_override = part != ThemePart::Everywhere && st.cfg.look.part_themes.contains_key(&part);
+            ui.p.fill(cell, chip_rad, if on { c.accent } else { c.card });
+            ui.center(pl, cell.inset(3.0, 0.0), CHIP_TEXT, if on { 700 } else { 600 }, if on { c.on_accent } else { c.text });
+            if has_override && !on {
+                ui.p.circle(cell.right() - 5.5, cell.y + 5.5, 2.2, st.cfg.look.theme_for(part).accent(c.dark));
+            }
+            ui.spot(cell, pl, chip_rad, Act::ThemeTarget(part)).role = Role::Radio(on);
+            x += w + CHIP_GAP_X;
+        }
+        if ri + 1 < rows.len() {
+            a.cut_top(CHIP_GAP_Y);
+        }
+    }
+    a.cut_top(9.0);
+
+    let cards_h = a.h.clamp(158.0, 168.0);
+    draw_theme_cards(ui, a.cut_top(cards_h), target, c.dark);
 }
 
 /// Crisp vector miniature preview of each of the 6 App-Wide Smooth Packs.
@@ -1053,7 +1119,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
                 (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
                 (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
                     let dark = c.dark;
-                    Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
+                    Act::Set(Rc::new(move |c| c.look.theme = if dark { lumo_core::config::Theme::Light } else { lumo_core::config::Theme::Dark }))
                 }),
                 (g::PICKER, tr("Colour"), None, Act::ColorPicker),
                 (g::PIN, tr("Pin icons"), None, Act::Open(What::Quick(Quick::Tray))),
@@ -1087,7 +1153,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
         (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
             let dark = c.dark;
-            Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
+            Act::Set(Rc::new(move |c| c.look.theme = if dark { lumo_core::config::Theme::Light } else { lumo_core::config::Theme::Dark }))
         }),
         (g::NIGHT, tr("Night light"), Some(st.night_light), Act::ToggleNightLight),
         (g::SNIP, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
@@ -1133,7 +1199,7 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
         s.tip = Some(tr("Refresh").into());
         h.cut_right(6.0);
     }
-    ui.enter_heading("wifi:hdr:title", "Wi-Fi", h, 18.0, 700, c.text, smooth_compose::Align::Left);
+    ui.enter_heading("wifi:hdr:title", "Wi-Fi", h, 18.0, 700, c.text, lumo_compose::Align::Left);
 
     // Bottom 4 quick connectivity tiles matching live_audit/16_wifi_full.png (`Hotspot`, `VPN`, `Airplane`, `Settings`).
     let foot = a.cut_bottom(62.0);
@@ -1159,7 +1225,7 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
         draw_wifi_hero(ui, a.cut_top(114.0), details);
         a.cut_top(12.0);
     } else if let Some(w) = connected_row {
-        let fallback = smooth_platform::net::WifiDetails {
+        let fallback = lumo_platform::net::WifiDetails {
             ssid: w.ssid.clone(),
             signal_pct: w.signal,
             band: w.band.clone(),
@@ -1202,7 +1268,7 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     }
 }
 
-fn draw_wifi_hero(ui: &mut Ui, card: Rect, d: &smooth_platform::net::WifiDetails) {
+fn draw_wifi_hero(ui: &mut Ui, card: Rect, d: &lumo_platform::net::WifiDetails) {
     let c = ui.c;
     let rad = (c.card_radius + 2.0).min(20.0);
     ui.tinted_card(card, rad, Some(c.accent));
@@ -1306,9 +1372,9 @@ fn power(ui: &mut Ui, mut a: Rect) {
                 tr("Plugged in").to_string()
             } else {
                 b.minutes
-                    .map_or(tr("On battery").to_string(), |m| format!("{} · {}", tr("On battery"), tr("{} left").replace("{}", &smooth_core::i18n::span(m as i64 * 60))))
+                    .map_or(tr("On battery").to_string(), |m| format!("{} · {}", tr("On battery"), tr("{} left").replace("{}", &lumo_core::i18n::span(m as i64 * 60))))
             };
-            (b.percent as f32 / 100.0, smooth_core::i18n::percent(b.percent), sub, b.charging)
+            (b.percent as f32 / 100.0, lumo_core::i18n::percent(b.percent), sub, b.charging)
         }
         None => (1.0, "100%".into(), tr("Plugged in").to_string(), false),
     };
@@ -1471,7 +1537,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Bluetooth => {
-            let draw_dev = |ui: &mut Ui, a: &mut Rect, d: &smooth_platform::net::Bluetooth| {
+            let draw_dev = |ui: &mut Ui, a: &mut Rect, d: &lumo_platform::net::Bluetooth| {
                 let card = a.cut_top(56.0).inset(0.0, 3.0);
                 let q = c.card_radius;
                 ui.p.fill(card, q, if d.connected { c.accent.alpha(0.16) } else { c.card });
@@ -1488,7 +1554,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 if let Some(b) = d.battery {
                     let pill = r.cut_right(46.0).center(42.0, 22.0);
                     ui.p.fill(pill, 11.0, c.track);
-                    ui.center(&smooth_core::i18n::percent(b), pill, 11.5, 700, c.text);
+                    ui.center(&lumo_core::i18n::percent(b), pill, 11.5, 700, c.text);
                     r.cut_right(6.0);
                 }
                 ui.text(&d.name, rect(r.x, r.cy() - 17.0, r.w, 18.0), 13.5, 700, c.text);
@@ -1574,7 +1640,7 @@ mod tests {
 
     #[test]
     fn mixer_resizes_smoothly_and_fits_in_bounds() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
         let closed = size(&st, ctx, Quick::Main);
@@ -1582,7 +1648,7 @@ mod tests {
         let empty_mixer = size(&st, ctx, Quick::Main);
         assert!(empty_mixer.1 < closed.1, "compact mixer when 0-1 audio sessions are playing");
         assert_eq!(session_height(&st), 56.0);
-        st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
+        st.sound.sessions = vec![lumo_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         let full_mixer = size(&st, ctx, Quick::Main);
         assert!(full_mixer.1 > closed.1 && full_mixer.1 <= ctx.h - 24.0);
         assert_eq!(session_height(&st), 560.0);
@@ -1590,7 +1656,7 @@ mod tests {
 
     #[test]
     fn every_panel_look_fits_with_and_without_mixer() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let ctx = Ctx { apps: 10, monitor: 1, w: 1366.0, h: 768.0 };
         for panel_look in PanelLook::ALL {
             let mut st = State::new(Default::default(), look);
@@ -1605,7 +1671,7 @@ mod tests {
 
     #[test]
     fn wifi_and_bluetooth_cards_enter_sections_instead_of_toggling() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         st.net.wifi = Some(true);
         st.net.wireless = true;
@@ -1626,13 +1692,13 @@ mod tests {
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        st.battery = Some(smooth_platform::power::Battery { percent: 60, plugged: false, charging: false, saver: false, minutes: Some(180) });
-        st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.55 });
+        st.battery = Some(lumo_platform::power::Battery { percent: 60, plugged: false, charging: false, saver: false, minutes: Some(180) });
+        st.screens.push(lumo_platform::power::Screen { monitor: 1, level: 0.55 });
         let ctx = Ctx { apps: 6, monitor: 1, w: 1920.0, h: 1080.0 };
         let (w, h) = size(&st, ctx, Quick::Main);
-        let gfx = smooth_compose::Gfx::new().unwrap();
+        let gfx = lumo_compose::Gfx::new().unwrap();
         gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
             p.inner(rect(0.0, 0.0, w, h), |p| {
                 let mut ui = Ui::new(p, &st, ctx);

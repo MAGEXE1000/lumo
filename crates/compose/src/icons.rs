@@ -2,8 +2,8 @@
 //! All line icons use Coolicons `line/round` geometry with rounded caps, rounded joins,
 //! and a slightly bolder visual stroke weight (~2.2/24) so every glyph stays crisp and legible.
 use crate::painter::Painter;
-use smooth_shapes::color::Color;
-use smooth_shapes::Rect;
+use lumo_shapes::color::Color;
+use lumo_shapes::Rect;
 
 /// Canonical codepoints for Smooth's rounded Coolicons catalog (v2 additions).
 #[allow(dead_code)]
@@ -76,10 +76,20 @@ pub mod glyph {
     pub const SNOOZE: char = '\u{F23D}';
     pub const FORCE_UNINSTALL: char = '\u{F23E}';
     pub const WARNING_OCTAGON: char = '\u{F23F}';
-    // Smooth v10 Mail Forward & Updater/Changelog Coolicons v5 additions
+    // Lumo v0.6.1 Mail Forward & Updater/Changelog Coolicons v5 additions
     pub const FORWARD: char = '\u{F240}';
     pub const CLOUD_DOWNLOAD: char = '\u{F241}';
     pub const ROCKET: char = '\u{F242}';
+    // Lumo v0.6.2 Drag-and-Drop File Shelf Coolicons v5 additions
+    pub const SHELF: char = '\u{F243}';
+    pub const DRAG: char = '\u{F244}';
+    // Lumo v0.6.2 Vault & Unified Accounts Coolicons v5 additions
+    pub const SHIELD_CHECK: char = '\u{F245}';
+    pub const USER_PLUS: char = '\u{F246}';
+    pub const UNLOCK: char = '\u{F247}';
+    pub const KEY: char = '\u{E8D7}';
+    pub const EYE_OFF: char = '\u{ED1A}';
+    pub const PLUS: char = '\u{E710}';
 }
 
 /// Supported email providers for crisp multi-color vector brand emblems (`draw_provider_badge`).
@@ -107,8 +117,8 @@ impl MailBrand {
 /// Draw an authentic, crisp multi-color vector email provider emblem centred inside `tile`
 /// (with optional tile background plate when `with_plate` is `true`, zero external image files).
 pub fn draw_provider_badge(p: &Painter, brand: MailBrand, tile: Rect, with_plate: bool) {
-    use smooth_shapes::color::rgb;
-    use smooth_shapes::rect;
+    use lumo_shapes::color::rgb;
+    use lumo_shapes::rect;
     let side = tile.w.min(tile.h).max(12.0);
     let box_r = tile.center(side, side);
     let rad = (side * 0.28).clamp(4.0, 16.0);
@@ -192,7 +202,7 @@ pub fn draw_provider_badge(p: &Painter, brand: MailBrand, tile: Rect, with_plate
 /// Draw a cohesive 3-tile layered Mailboxes hero emblem stack: Outlook (left), authentic 4-color
 /// Google/Gmail (center elevated), and iCloud (right) — replacing generic globe/envelope/shield icons.
 pub fn draw_mail_hero_stack(p: &Painter, center: (f32, f32), ring_col: Color) {
-    use smooth_shapes::rect;
+    use lumo_shapes::rect;
     let (cx, cy) = center;
     let left_t = rect(cx - 58.0, cy - 16.0, 38.0, 38.0);
     let right_t = rect(cx + 20.0, cy - 16.0, 38.0, 38.0);
@@ -751,6 +761,26 @@ const CI_CLOUD_DOWNLOAD: &[Op] = &[
 const CI_ROCKET: &[Op] = &[
     Op::Stroke("M9 12L11 8C13 4 17 3 21 3C21 7 20 11 16 13L12 15ZM9 12H5C5 10 6 8 8 8H11M12 15V19C14 19 16 18 16 16V13M3 21C4 21 7 21 8 20C9.10457 18.89543 9.10457 17.10457 8 16C6.89543 14.89543 5.10457 14.89543 4 16C3 17 3 20 3 21Z"),
 ];
+/// Official Coolicons v5 `line/round/inbox-download.svg` (Drop-in File Shelf tray)
+const CI_SHELF: &[Op] = &[
+    Op::Stroke("M3 13H6C7.28058 13 8.35971 13.35971 9 14C9.64029 14.64029 10.71942 15 12 15C13.28058 15 14.35971 14.64029 15 14C15.64029 13.35971 16.71942 13 18 13H21V17C21 19.20914 19.20914 21 17 21H7C4.79086 21 3 19.20914 3 17V13ZM5 7L3 13M19 7L21 13M9 8L12 11L15 8M12 11V3"),
+];
+/// Official Coolicons v5 `line/round/drag-vertical.svg` (Subtle 6-dot drag-out grip handle)
+const CI_DRAG: &[Op] = &[
+    Op::Stroke("M8 6C8 6.55228 8.44772 7 9 7C9.55228 7 10 6.55228 10 6C10 5.44772 9.55228 5 9 5C8.44772 5 8 5.44772 8 6ZM14 6C14 6.55228 14.44772 7 15 7C15.55228 7 16 6.55228 16 6C16 5.44772 15.55228 5 15 5C14.44772 5 14 5.44772 14 6ZM8 12C8 12.55228 8.44772 13 9 13C9.55228 13 10 12.55228 10 12C10 11.44772 9.55228 11 9 11C8.44772 11 8 11.44772 8 12ZM14 12C14 12.55228 14.44772 13 15 13C15.55228 13 16 12.55228 16 12C16 11.44772 15.55228 11 15 11C14.44772 11 14 11.44772 14 12ZM8 18C8 18.55228 8.44772 19 9 19C9.55228 19 10 18.55228 10 18C10 17.44772 9.55228 17 9 17C8.44772 17 8 17.44772 8 18ZM14 18C14 18.55228 14.44772 19 15 19C15.55228 19 16 18.55228 16 18C16 17.44772 15.55228 17 15 17C14.44772 17 14 17.44772 14 18Z"),
+];
+/// Official Coolicons v5 `line/round/shield-check.svg` (Verified password vault / secure account)
+const CI_SHIELD_CHECK: &[Op] = &[
+    Op::Stroke("M12 3C14.33333 5 16.66667 6 19 6C19.55228 6 20 6.44772 20 7V10C20 15.5 16.5 19 12 21C7.5 19 4 15.5 4 10V7C4 6.44772 4.44772 6 5 6C7.33333 6 9.66667 5 12 3ZM9 12L11 14L15 10"),
+];
+/// Official Coolicons v5 `line/round/user-plus-corner.svg` (Add connected account)
+const CI_USER_PLUS: &[Op] = &[
+    Op::Stroke("M5 7C5 9.209 6.791 11 9 11C11.209 11 13 9.209 13 7C13 4.791 11.209 3 9 3C6.791 3 5 4.791 5 7ZM3 21C3 17.686 5.686 15 9 15C9.975 15 10.896 15.233 11.71 15.645M15 18H21M18 15V21"),
+];
+/// Official Coolicons v5 `line/round/lock-open.svg` (Unlocked vault state)
+const CI_UNLOCK: &[Op] = &[
+    Op::Stroke("M4 13C4 10.79086 5.79086 9 8 9H16C18.20914 9 20 10.79086 20 13V17C20 19.20914 18.20914 21 16 21H8C5.79086 21 4 19.20914 4 17ZM11 15C11 15.55228 11.44772 16 12 16C12.55228 16 13 15.55228 13 15C13 14.44772 12.55228 14 12 14C11.44772 14 11 14.44772 11 15ZM8 9V7C8 4.79086 9.79086 3 12 3C13.42906 3 14.74957 3.7624 15.4641 5"),
+];
 
 /// All glyphs supported natively by Coolicons vector rendering (verified by `parts.rs` pixel tests).
 pub const ALL_GLYPHS: &[char] = &[
@@ -956,6 +986,13 @@ pub const ALL_GLYPHS: &[char] = &[
     glyph::FORWARD,
     glyph::CLOUD_DOWNLOAD,
     glyph::ROCKET,
+    // Lumo v0.6.2 Drag-and-Drop File Shelf Coolicons v5 additions
+    glyph::SHELF,
+    glyph::DRAG,
+    // Lumo v0.6.2 Vault & Unified Accounts Coolicons v5 additions
+    glyph::SHIELD_CHECK,
+    glyph::USER_PLUS,
+    glyph::UNLOCK,
 ];
 
 /// Draw a rounded Coolicons 24×24 vector icon centred in `a`. Returns `true` if handled.
@@ -1154,6 +1191,13 @@ pub fn draw(p: &Painter, glyph: char, a: Rect, size: f32, col: Color) -> bool {
         glyph::FORWARD => render_ops(p, CI_FORWARD, ox, oy, u, sw, col),
         glyph::CLOUD_DOWNLOAD => render_ops(p, CI_CLOUD_DOWNLOAD, ox, oy, u, sw, col),
         glyph::ROCKET => render_ops(p, CI_ROCKET, ox, oy, u, sw, col),
+        // Lumo v0.6.2 Drag-and-Drop File Shelf Coolicons v5 additions
+        glyph::SHELF => render_ops(p, CI_SHELF, ox, oy, u, sw, col),
+        glyph::DRAG => render_ops(p, CI_DRAG, ox, oy, u, sw, col),
+        // Lumo v0.6.2 Vault & Unified Accounts Coolicons v5 additions
+        glyph::SHIELD_CHECK => render_ops(p, CI_SHIELD_CHECK, ox, oy, u, sw, col),
+        glyph::USER_PLUS => render_ops(p, CI_USER_PLUS, ox, oy, u, sw, col),
+        glyph::UNLOCK => render_ops(p, CI_UNLOCK, ox, oy, u, sw, col),
         _ => return false,
     }
     true

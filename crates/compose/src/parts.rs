@@ -3,9 +3,9 @@
 use crate::gfx::{Gfx, Layer};
 use crate::glass::{fade, go, put, scale, span, ui_color};
 use crate::painter::TextStyle;
-use smooth_motion::{Motion, Spring};
-use smooth_shapes::color::Color;
-use smooth_shapes::{rect, Rect};
+use lumo_motion::{Motion, Spring};
+use lumo_shapes::color::Color;
+use lumo_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1513,6 +1513,279 @@ impl Drop for MoonFill {
     }
 }
 
+/// Zero-CPU GPU-composited orbiting comet halo for an actively working AI icon on the AI Island.
+///
+/// Renders a luminous comet arc (`TrimStart = 0.0`, `TrimEnd = 0.34`, rounded caps) spinning
+/// continuously (`RotationAngleInDegrees: 0 -> 360` every `1.35 s`) paired with a calm outer
+/// breathing ring. Calling `set_active(false)` stops every DirectComposition animation immediately
+/// (**0% idle GPU/CPU wakeups**).
+pub struct AiOrbitRing {
+    pub visual: ContainerVisual,
+    spinner: ShapeVisual,
+    halo: ShapeVisual,
+    track_shape: CompositionSpriteShape,
+    comet_shape: CompositionSpriteShape,
+    halo_shape: CompositionSpriteShape,
+    active: Cell<bool>,
+}
+
+impl AiOrbitRing {
+    pub fn new(gfx: &Gfx, r: Rect, accent: Color) -> Result<AiOrbitRing> {
+        let c = &gfx.compositor;
+        let side = r.w.min(r.h).max(12.0);
+        let pad = 3.0;
+        let box_s = side + pad * 2.0;
+        let center = v2(box_s * 0.5, box_s * 0.5);
+        let stroke = (side * 0.095).clamp(1.7, 3.0);
+        let rad = (side * 0.5 - stroke * 0.5).max(3.0);
+
+        let visual = c.CreateContainerVisual()?;
+        visual.SetOffset(v3(r.cx() - box_s * 0.5, r.cy() - box_s * 0.5))?;
+        visual.SetSize(v2(box_s, box_s))?;
+
+        // Subtle outer breathing aura ring
+        let halo = c.CreateShapeVisual()?;
+        halo.SetSize(v2(box_s, box_s))?;
+        halo.SetCenterPoint(v3(box_s * 0.5, box_s * 0.5))?;
+        halo.SetOpacity(0.0)?;
+        let halo_geo = c.CreateEllipseGeometry()?;
+        halo_geo.SetCenter(center)?;
+        halo_geo.SetRadius(v2(rad + 1.5, rad + 1.5))?;
+        let halo_shape = c.CreateSpriteShapeWithGeometry(&halo_geo)?;
+        halo_shape.SetStrokeThickness(1.2)?;
+        halo_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.32)))?)?;
+        halo.Shapes()?.Append(&halo_shape)?;
+        visual.Children()?.InsertAtTop(&halo)?;
+
+        // Spinning luminous comet arc + faint full track
+        let spinner = c.CreateShapeVisual()?;
+        spinner.SetSize(v2(box_s, box_s))?;
+        spinner.SetCenterPoint(v3(box_s * 0.5, box_s * 0.5))?;
+        spinner.SetOpacity(0.0)?;
+
+        let track_geo = c.CreateEllipseGeometry()?;
+        track_geo.SetCenter(center)?;
+        track_geo.SetRadius(v2(rad, rad))?;
+        let track_shape = c.CreateSpriteShapeWithGeometry(&track_geo)?;
+        track_shape.SetStrokeThickness(stroke * 0.78)?;
+        track_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.18)))?)?;
+        spinner.Shapes()?.Append(&track_shape)?;
+
+        let comet_geo = c.CreateEllipseGeometry()?;
+        comet_geo.SetCenter(center)?;
+        comet_geo.SetRadius(v2(rad, rad))?;
+        comet_geo.SetTrimStart(0.0)?;
+        comet_geo.SetTrimEnd(0.34)?;
+        let comet_shape = c.CreateSpriteShapeWithGeometry(&comet_geo)?;
+        comet_shape.SetStrokeThickness(stroke)?;
+        comet_shape.SetStrokeStartCap(CompositionStrokeCap::Round)?;
+        comet_shape.SetStrokeEndCap(CompositionStrokeCap::Round)?;
+        comet_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.mix(Color::WHITE, 0.22)))?)?;
+        spinner.Shapes()?.Append(&comet_shape)?;
+
+        visual.Children()?.InsertAtTop(&spinner)?;
+        Ok(AiOrbitRing {
+            visual,
+            spinner,
+            halo,
+            track_shape,
+            comet_shape,
+            halo_shape,
+            active: Cell::new(false),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    pub fn color(&self, gfx: &Gfx, accent: Color) -> Result<()> {
+        let c = &gfx.compositor;
+        self.track_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.18)))?)?;
+        self.comet_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.mix(Color::WHITE, 0.22)))?)?;
+        self.halo_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.32)))?)
+    }
+
+    /// Start or stop the zero-CPU GPU comet orbit + breathing aura (`active = false` stops all
+    /// animations immediately and fades out cleanly so idle CPU/GPU stays 0%).
+    pub fn set_active(&self, active: bool) -> Result<()> {
+        if self.active.replace(active) == active {
+            return Ok(());
+        }
+        let c = self.spinner.Compositor()?;
+        if !active {
+            let _ = self.spinner.StopAnimation(h!("RotationAngleInDegrees"));
+            let _ = self.halo.StopAnimation(h!("Scale.X"));
+            let _ = self.halo.StopAnimation(h!("Scale.Y"));
+            let _ = self.halo.StopAnimation(h!("Opacity"));
+            fade(&self.spinner, None, 0.0, Duration::from_millis(140), Duration::ZERO)?;
+            return fade(&self.halo, None, 0.0, Duration::from_millis(140), Duration::ZERO);
+        }
+
+        let linear = c.CreateLinearEasingFunction()?;
+        let rot = c.CreateScalarKeyFrameAnimation()?;
+        rot.InsertKeyFrame(0.0, 0.0)?;
+        rot.InsertKeyFrameWithEasingFunction(1.0, 360.0, &linear)?;
+        rot.SetDuration(span(Duration::from_millis(1350)))?;
+        rot.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        self.spinner.StartAnimation(h!("RotationAngleInDegrees"), &rot)?;
+        fade(&self.spinner, None, 1.0, Duration::from_millis(160), Duration::ZERO)?;
+
+        let sine = c.CreateCubicBezierEasingFunction(v2(0.42, 0.0), v2(0.58, 1.0))?;
+        let breathe_dur = span(Duration::from_millis(1500));
+        for prop in [h!("Scale.X"), h!("Scale.Y")] {
+            let sc = c.CreateScalarKeyFrameAnimation()?;
+            sc.InsertKeyFrame(0.0, 0.96)?;
+            sc.InsertKeyFrameWithEasingFunction(0.5, 1.12, &sine)?;
+            sc.InsertKeyFrameWithEasingFunction(1.0, 0.96, &sine)?;
+            sc.SetDuration(breathe_dur)?;
+            sc.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            self.halo.StartAnimation(prop, &sc)?;
+        }
+        let op = c.CreateScalarKeyFrameAnimation()?;
+        op.InsertKeyFrame(0.0, 0.25)?;
+        op.InsertKeyFrameWithEasingFunction(0.5, 0.88, &sine)?;
+        op.InsertKeyFrameWithEasingFunction(1.0, 0.25, &sine)?;
+        op.SetDuration(breathe_dur)?;
+        op.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        self.halo.StartAnimation(h!("Opacity"), &op)
+    }
+}
+
+/// Zero-CPU GPU-composited 3-dot organic wave bounce indicator for actively thinking AI sessions.
+/// Passing `set_active(false)` stops all repeating animations immediately (0% idle GPU/CPU).
+pub struct AiThinkingDots {
+    pub visual: ContainerVisual,
+    dots: [ShapeVisual; 3],
+    shapes: [CompositionSpriteShape; 3],
+    base_y: f32,
+    lift_px: f32,
+    active: Cell<bool>,
+}
+
+impl AiThinkingDots {
+    pub fn new(gfx: &Gfx, area: Rect, color: Color) -> Result<AiThinkingDots> {
+        let c = &gfx.compositor;
+        let visual = c.CreateContainerVisual()?;
+        visual.SetOffset(v3(area.x, area.y))?;
+        visual.SetSize(v2(area.w.max(12.0), area.h.max(6.0)))?;
+
+        let r = (area.h * 0.20).min(area.w * 0.13).clamp(1.8, 4.0);
+        let d = (r * 2.0).ceil();
+        let spacing = (r * 3.1).min(area.w / 3.2);
+        let start_x = area.w * 0.5 - spacing - d * 0.5;
+        let base_y = area.h * 0.5 - d * 0.5;
+        let lift_px = (area.h * 0.24).clamp(2.0, 5.0);
+
+        let brush = c.CreateColorBrushWithColor(ui_color(color))?;
+        let mut dots_v = Vec::with_capacity(3);
+        let mut shapes_v = Vec::with_capacity(3);
+        for i in 0..3 {
+            let sv = c.CreateShapeVisual()?;
+            sv.SetOffset(v3(start_x + i as f32 * spacing, base_y))?;
+            sv.SetSize(v2(d, d))?;
+            sv.SetCenterPoint(v3(d * 0.5, d * 0.5))?;
+            sv.SetOpacity(0.55)?;
+            let geo = c.CreateEllipseGeometry()?;
+            geo.SetCenter(v2(d * 0.5, d * 0.5))?;
+            geo.SetRadius(v2(r, r))?;
+            let sh = c.CreateSpriteShapeWithGeometry(&geo)?;
+            sh.SetFillBrush(&brush)?;
+            sv.Shapes()?.Append(&sh)?;
+            visual.Children()?.InsertAtTop(&sv)?;
+            dots_v.push(sv);
+            shapes_v.push(sh);
+        }
+        let dots: [ShapeVisual; 3] = dots_v.try_into().expect("3 dots");
+        let shapes: [CompositionSpriteShape; 3] = shapes_v.try_into().expect("3 shapes");
+        Ok(AiThinkingDots {
+            visual,
+            dots,
+            shapes,
+            base_y,
+            lift_px,
+            active: Cell::new(false),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    pub fn color(&self, gfx: &Gfx, color: Color) -> Result<()> {
+        let brush = gfx.compositor.CreateColorBrushWithColor(ui_color(color))?;
+        for sh in &self.shapes {
+            sh.SetFillBrush(&brush)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_active(&self, active: bool) -> Result<()> {
+        if self.active.replace(active) == active {
+            return Ok(());
+        }
+        let c = self.visual.Compositor()?;
+        if !active {
+            for dot in &self.dots {
+                let _ = dot.StopAnimation(h!("Offset.Y"));
+                let _ = dot.StopAnimation(h!("Scale.X"));
+                let _ = dot.StopAnimation(h!("Scale.Y"));
+                let _ = dot.StopAnimation(h!("Opacity"));
+                put(dot, h!("Offset.Y"), self.base_y)?;
+                put(dot, h!("Scale.X"), 1.0)?;
+                put(dot, h!("Scale.Y"), 1.0)?;
+                fade(dot, None, 0.55, Duration::from_millis(120), Duration::ZERO)?;
+            }
+            return Ok(());
+        }
+
+        let ease = c.CreateCubicBezierEasingFunction(v2(0.42, 0.0), v2(0.58, 1.0))?;
+        let dur = span(Duration::from_millis(960));
+        for (i, dot) in self.dots.iter().enumerate() {
+            let delay = span(Duration::from_millis(i as u64 * 150));
+
+            let ay = c.CreateScalarKeyFrameAnimation()?;
+            ay.InsertKeyFrame(0.0, self.base_y)?;
+            ay.InsertKeyFrameWithEasingFunction(0.32, self.base_y - self.lift_px, &ease)?;
+            ay.InsertKeyFrameWithEasingFunction(0.68, self.base_y, &ease)?;
+            ay.InsertKeyFrame(1.0, self.base_y)?;
+            ay.SetDuration(dur)?;
+            if i > 0 {
+                ay.SetDelayTime(delay)?;
+            }
+            ay.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            dot.StartAnimation(h!("Offset.Y"), &ay)?;
+
+            for prop in [h!("Scale.X"), h!("Scale.Y")] {
+                let sc = c.CreateScalarKeyFrameAnimation()?;
+                sc.InsertKeyFrame(0.0, 0.84)?;
+                sc.InsertKeyFrameWithEasingFunction(0.32, 1.18, &ease)?;
+                sc.InsertKeyFrameWithEasingFunction(0.68, 0.84, &ease)?;
+                sc.InsertKeyFrame(1.0, 0.84)?;
+                sc.SetDuration(dur)?;
+                if i > 0 {
+                    sc.SetDelayTime(delay)?;
+                }
+                sc.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                dot.StartAnimation(prop, &sc)?;
+            }
+
+            let op = c.CreateScalarKeyFrameAnimation()?;
+            op.InsertKeyFrame(0.0, 0.44)?;
+            op.InsertKeyFrameWithEasingFunction(0.32, 1.0, &ease)?;
+            op.InsertKeyFrameWithEasingFunction(0.68, 0.44, &ease)?;
+            op.InsertKeyFrame(1.0, 0.44)?;
+            op.SetDuration(dur)?;
+            if i > 0 {
+                op.SetDelayTime(delay)?;
+            }
+            op.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            dot.StartAnimation(h!("Opacity"), &op)?;
+        }
+        Ok(())
+    }
+}
+
 /// Calibrate raw configured magnification scale (`1.04..=1.45`) into Smooth's poised hover feel:
 /// linear up to `0.12`, smoothly damped above so icons rise crisply without colliding or looking wild.
 pub(crate) fn calm_mag(magnify: bool, magnify_scale: f32) -> f32 {
@@ -1654,8 +1927,8 @@ mod tests {
         use crate::glass::{Backdrop, Glass, GlassStyle, Shape};
         use crate::painter::{Align, Bitmap, TextStyle};
         use crate::play;
-        use smooth_motion::Motion;
-        use smooth_shapes::color::{rgb, Palette};
+        use lumo_motion::Motion;
+        use lumo_shapes::color::{rgb, Palette};
         use windows::Win32::System::WinRT::*;
 
         let queue = DispatcherQueueOptions {
@@ -2023,8 +2296,48 @@ mod tests {
         }).unwrap();
         assert!(px_txt.as_chunks::<4>().0.iter().any(|b| b[3] > 20), "Google Sans Flex + fallback text produced empty output");
 
+        // Authentic multi-color vector Brand icons (AI, Vault & Mail) render crisp non-empty
+        // pixels at both tiny bar-island scale (14 DIP) and full panel-card scale (32 DIP).
+        assert_eq!(crate::brands::Brand::ALL.len(), 16);
+        for &brand in crate::brands::Brand::ALL {
+            assert_eq!(crate::brands::Brand::from_name(brand.name()), brand);
+            let _accent = crate::brands::brand_color(brand);
+            for sz in [14u32, 32u32] {
+                let px = gfx.offscreen(sz, sz, 1.5, |p| {
+                    crate::brands::draw_brand(p, rect(0.0, 0.0, sz as f32 / 1.5, sz as f32 / 1.5), brand);
+                }).unwrap();
+                assert!(
+                    px.as_chunks::<4>().0.iter().any(|b| b[3] > 20),
+                    "Brand::{brand:?} produced empty output at {sz}px"
+                );
+            }
+        }
+
+        // AI working comet arc + thinking dots (both D2D phase helpers & zero-CPU GPU visuals).
+        let px_ai_fx = gfx.offscreen(140, 48, 1.5, |p| {
+            crate::brands::draw_ai_working_ring(p, 24.0, 16.0, 12.0, 0.32, crate::brands::brand_color(crate::brands::Brand::Claude));
+            crate::brands::draw_ai_thinking_dots(p, rect(50.0, 8.0, 36.0, 16.0), 0.25, crate::brands::brand_color(crate::brands::Brand::Antigravity));
+        }).unwrap();
+        assert!(px_ai_fx.as_chunks::<4>().0.iter().any(|b| b[3] > 20), "AI working ring/dots produced empty output");
+
+        let orbit = AiOrbitRing::new(&gfx, rect(8.0, 8.0, 28.0, 28.0), crate::brands::brand_color(crate::brands::Brand::Gemini)).unwrap();
+        assert!(!orbit.is_active());
+        orbit.set_active(true).unwrap();
+        assert!(orbit.is_active());
+        orbit.color(&gfx, crate::brands::brand_color(crate::brands::Brand::Claude)).unwrap();
+        orbit.set_active(false).unwrap();
+        assert!(!orbit.is_active());
+
+        let dots = AiThinkingDots::new(&gfx, rect(48.0, 12.0, 32.0, 16.0), pal.accent).unwrap();
+        assert!(!dots.is_active());
+        dots.set_active(true).unwrap();
+        assert!(dots.is_active());
+        dots.color(&gfx, pal.good).unwrap();
+        dots.set_active(false).unwrap();
+        assert!(!dots.is_active());
+
         // EVERY rounded Coolicons vector icon in the entire catalog renders crisp non-empty pixels.
-        assert!(crate::icons::ALL_GLYPHS.len() >= 194);
+        assert!(crate::icons::ALL_GLYPHS.len() >= 199);
         for &ch in crate::icons::ALL_GLYPHS {
             let px = gfx.offscreen(32, 32, 1.0, |p| {
                 assert!(crate::icons::draw(p, ch, rect(0.0, 0.0, 32.0, 32.0), 20.0, Color::WHITE), "glyph U+{:04X}", ch as u32);

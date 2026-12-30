@@ -4,8 +4,8 @@
 //! Strictly reads only sanctioned local user workspace/session/cache files and process names —
 //! never inspects credentials, secrets, CSRF tokens, or local language-server ports.
 use crate::sqlite::Db;
-use smooth_core::agents::{agents as parse_t3_agents, Phase, Row};
-use smooth_core::usage::{self, Plan};
+use lumo_core::agents::{agents as parse_t3_agents, Phase, Row};
+use lumo_core::usage::{self, Plan};
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::File;
@@ -51,7 +51,7 @@ impl Provider {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentActivity {
     pub provider: Provider,
-    /// Stable ID matching `smooth_core::usage::Plan::id` (`"antigravity"`, `"claude"`, `"codex"`, `"t3code"`).
+    /// Stable ID matching `lumo_core::usage::Plan::id` (`"antigravity"`, `"claude"`, `"codex"`, `"t3code"`).
     pub id: String,
     pub name: String,
     /// Whether this tool is installed or has local session data on this PC.
@@ -129,7 +129,7 @@ pub fn read(root: &Path) -> Option<Vec<Row>> {
 /// The address that shows a thread in T3 Code.
 pub fn link(root: &Path, thread: &str) -> Option<String> {
     let env = std::fs::read_to_string(root.join(r"userdata\environment-id")).ok()?;
-    let e = smooth_core::search::encode;
+    let e = lumo_core::search::encode;
     Some(format!("t3code://threads/{}/{}", e(env.trim()), e(thread)))
 }
 

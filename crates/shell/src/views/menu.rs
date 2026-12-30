@@ -2,11 +2,11 @@
 use crate::search;
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::painter::Shared;
-use smooth_core::i18n::tr;
-use smooth_core::rect;
-use smooth_core::removal::{self, Remove};
-use smooth_core::stash::StashKind;
+use lumo_compose::painter::Shared;
+use lumo_core::i18n::tr;
+use lumo_core::rect;
+use lumo_core::removal::{self, Remove};
+use lumo_core::stash::StashKind;
 
 struct Item {
     glyph: char,
@@ -60,11 +60,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v.push(None);
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
                 // Explorer is also the desktop.
-                if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+                if !id.eq_ignore_ascii_case(lumo_core::tasks::EXPLORER) {
                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
                 }
             }
-            if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+            if !id.eq_ignore_ascii_case(lumo_core::tasks::EXPLORER) {
                 v.push(None);
                 v.push(bad(g::DELETE, tr("Uninstall…"), Act::OpenUninstall { id: id.clone(), force: false }));
                 v.push(bad(g::FORCE_UNINSTALL, tr("Force uninstall…"), Act::OpenUninstall { id: id.clone(), force: true }));
@@ -85,7 +85,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
-            if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+            if !id.eq_ignore_ascii_case(lumo_core::tasks::EXPLORER) {
                 v.push(None);
                 v.push(bad(g::DELETE, tr("Uninstall…"), Act::OpenUninstall { id: id.clone(), force: false }));
                 v.push(bad(g::FORCE_UNINSTALL, tr("Force uninstall…"), Act::OpenUninstall { id: id.clone(), force: true }));
@@ -107,7 +107,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.push(None);
             v.push(i(g::UNPIN, tr("Remove from group"), Act::GroupRemoveApp(gid.clone(), id.clone())));
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
-            if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+            if !id.eq_ignore_ascii_case(lumo_core::tasks::EXPLORER) {
                 v.push(None);
                 v.push(bad(g::DELETE, tr("Uninstall…"), Act::OpenUninstall { id: id.clone(), force: false }));
                 v.push(bad(g::FORCE_UNINSTALL, tr("Force uninstall…"), Act::OpenUninstall { id: id.clone(), force: true }));
@@ -155,11 +155,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             let now = st.cfg.general.language.as_str();
             let line = |code: &str, label: &str| {
                 let chosen = code.to_string();
-                let act = Act::Set(std::rc::Rc::new(move |c: &mut smooth_core::config::Config| c.general.language = chosen.clone()));
+                let act = Act::Set(std::rc::Rc::new(move |c: &mut lumo_core::config::Config| c.general.language = chosen.clone()));
                 i(if now == code { g::CHECK } else { NONE }, label, act)
             };
-            let mut v = vec![line(smooth_core::i18n::AUTO, tr("Auto"))];
-            v.extend(smooth_core::i18n::locales().iter().map(|l| line(l.code, l.name())));
+            let mut v = vec![line(lumo_core::i18n::AUTO, tr("Auto"))];
+            v.extend(lumo_core::i18n::locales().iter().map(|l| line(l.code, l.name())));
             v
         }
         Menu::Power => vec![
@@ -204,7 +204,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             i(g::FOLDER_PLUS, tr("New folder"), Act::DesktopNewFolder),
             i(g::DESKTOP, tr("Toggle desktop icons"), Act::DesktopToggleIcons),
             None,
-            i(smooth_compose::icons::glyph::TERMINAL, tr("Open in Terminal"), Act::DesktopOpenTerminal),
+            i(lumo_compose::icons::glyph::TERMINAL, tr("Open in Terminal"), Act::DesktopOpenTerminal),
             i(g::DISPLAYS, tr("Displays"), Act::Url("ms-settings:display".into())),
             i(g::BRUSH, tr("Personalize"), Act::Open(What::Settings(Page::Look))),
             None,

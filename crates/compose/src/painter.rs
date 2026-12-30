@@ -1,8 +1,8 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
 use crate::gfx::Gfx;
-use smooth_shapes::color::Color;
-use smooth_shapes::{rect, Rect};
+use lumo_shapes::color::Color;
+use lumo_shapes::{rect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -310,7 +310,7 @@ impl Bitmap {
     /// Extract this bitmap's dominant chromatic hue (ignoring transparent, white, black, and
     /// neutral gray pixels) for subtle ambient app-color notification card gradients.
     pub fn dominant_color(&self) -> Option<Color> {
-        smooth_shapes::color::dominant_color_bgra(self.w, self.h, &self.bgra)
+        lumo_shapes::color::dominant_color_bgra(self.w, self.h, &self.bgra)
     }
 }
 
@@ -785,7 +785,7 @@ impl<'a> Painter<'a> {
     /// Render a clean, unmistakable toggle switch track + knob with guaranteed contrast across
     /// every theme (dark, light, monochrome, accent, hovered, pressed). Useful for static or
     /// non-sprite switches as well as painting the resting track behind a gliding knob sprite.
-    pub fn toggle_switch(&self, track_rect: Rect, on: bool, pal: &smooth_shapes::color::Palette, draw_thumb: bool) {
+    pub fn toggle_switch(&self, track_rect: Rect, on: bool, pal: &lumo_shapes::color::Palette, draw_thumb: bool) {
         let (track_col, thumb_col) = pal.toggle_colors(on);
         let rad = track_rect.h * 0.5;
         self.fill(track_rect, rad, track_col);

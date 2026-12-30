@@ -1,5 +1,5 @@
 [package]
-name = "smooth-shell"
+name = "lumo-shell"
 description = "Lumo — a fluid glass shell for Windows 11"
 version.workspace = true
 edition.workspace = true
@@ -12,10 +12,10 @@ name = "lumo"
 path = "src/main.rs"
 
 [dependencies]
-smooth-core.workspace = true
-smooth-motion.workspace = true
-smooth-compose.workspace = true
-smooth-platform.workspace = true
+lumo-core.workspace = true
+lumo-motion.workspace = true
+lumo-compose.workspace = true
+lumo-platform.workspace = true
 serde_json.workspace = true
 windows.workspace = true
 windows-core.workspace = true

@@ -1,17 +1,17 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
-use smooth_core::agents::Agent;
-use smooth_core::color::Color;
-use smooth_core::date::{self, Date};
-use smooth_core::feeds::{self, Town};
-use smooth_core::i18n::tr;
-use smooth_core::ics::{self, Event};
-use smooth_core::removal::Remove;
-use smooth_core::stash::{is_shot, Picture, StashKind};
-use smooth_core::usage::{self, Plan};
-use smooth_platform as os;
-use smooth_platform::image::Pixels;
-use smooth_platform::util::{data_dir, hwnd, thread, to_local};
-use smooth_platform::Post;
+use lumo_core::agents::Agent;
+use lumo_core::color::Color;
+use lumo_core::date::{self, Date};
+use lumo_core::feeds::{self, Town};
+use lumo_core::i18n::tr;
+use lumo_core::ics::{self, Event};
+use lumo_core::removal::Remove;
+use lumo_core::stash::{is_shot, Picture, StashKind};
+use lumo_core::usage::{self, Plan};
+use lumo_platform as os;
+use lumo_platform::image::Pixels;
+use lumo_platform::util::{data_dir, hwnd, thread, to_local};
+use lumo_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -67,7 +67,7 @@ pub enum Msg {
     /// Installed apps changed on this computer.
     AppsChanged,
     /// What is pinned to the Windows taskbar.
-    Pins(Vec<smooth_core::tasks::Shortcut>),
+    Pins(Vec<lumo_core::tasks::Shortcut>),
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -85,6 +85,33 @@ pub enum Msg {
     Agents(Option<Vec<Agent>>),
     /// Aggregated local AI agent activity & limits (Antigravity, Claude, Codex, T3 Code).
     AiStatus(os::agents::AiStatus),
+    /// Unified multi-account AI poll result (`AccountStatus`, merged `Plan`s, `any_working`).
+    AiAccountsPolled(Vec<os::ai_accounts::AccountStatus>, Vec<Plan>, bool),
+    /// GitHub Copilot OAuth Device Flow start result.
+    CopilotDeviceStarted {
+        account_id: String,
+        label: String,
+        res: Result<os::ai_accounts::DeviceFlowStart, String>,
+    },
+    /// GitHub Copilot OAuth Device Flow poll step result.
+    CopilotDevicePolled {
+        account_id: String,
+        label: String,
+        status: os::ai_accounts::DevicePollStatus,
+    },
+    /// Async native Vault sync / unlock / import result (`account_id`, `items` or `VaultError`).
+    VaultSynced {
+        account_id: String,
+        res: Result<Vec<os::vault::VaultItem>, os::vault::VaultError>,
+    },
+    /// Result of probing whether official Proton Pass CLI (`pass-cli.exe`) is installed.
+    ProtonCliDetected(bool),
+    /// Result of importing a Proton Pass JSON file (DPAPI-encrypted on disk).
+    VaultImported {
+        account_id: String,
+        label: String,
+        res: Result<Vec<os::vault::VaultItem>, os::vault::VaultError>,
+    },
     /// Async synced/plain LRC lyrics fetch result for `What::Music`.
     Lyrics(os::lyrics::LyricsResult),
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
@@ -219,7 +246,7 @@ pub fn open_apps_count(link: &Link, monitor: isize) {
         let snap = os::wins::snapshot_open_apps(Some(monitor));
         let unique: std::collections::HashSet<String> = snap
             .iter()
-            .map(|w| smooth_core::tasks::canonical_path(if !w.exe.is_empty() { &w.exe } else { &w.aumid }))
+            .map(|w| lumo_core::tasks::canonical_path(if !w.exe.is_empty() { &w.exe } else { &w.aumid }))
             .filter(|s| !s.is_empty())
             .collect();
         link.send(Msg::OpenAppsCount(unique.len()));
@@ -283,7 +310,7 @@ impl Saver {
                 }
                 let mut ok = true;
                 for (path, bytes) in latest {
-                    ok &= smooth_core::store::write_atomic(&path, &bytes).is_ok();
+                    ok &= lumo_core::store::write_atomic(&path, &bytes).is_ok();
                 }
                 link.send(Msg::Saved(ok));
             }
@@ -352,7 +379,7 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str, origin: (i32, i32)) 
             let what = if shot { tr("Screenshot") } else { tr("Picture") };
             let path = own.join(format!("{what} {}.png", date::stamp(os::util::local_now())));
             match png {
-                Some(b) => smooth_core::store::write_atomic(&path, b).ok()?,
+                Some(b) => lumo_core::store::write_atomic(&path, b).ok()?,
                 None => os::image::save_png(&path, p).ok()?,
             }
             path
@@ -413,7 +440,7 @@ pub fn apps(link: &Link) {
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Keep the Start shortcut and let the manifest supply the game folder.
-            if let Some(a) = v.iter_mut().find(|a| smooth_core::tasks::same_steam_game(&a.id, &a.name, &g.id, &g.name)) {
+            if let Some(a) = v.iter_mut().find(|a| lumo_core::tasks::same_steam_game(&a.id, &a.name, &g.id, &g.name)) {
                 if a.id == g.id && a.place.is_empty() {
                     a.place = g.place;
                 }
@@ -421,7 +448,7 @@ pub fn apps(link: &Link) {
                 v.push(g);
             }
         }
-        v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
+        v.sort_by_key(|a| a.name.chars().flat_map(|c| lumo_core::search::fold(c).to_lowercase()).collect::<String>());
         // A newer scan has started in the meantime.
         if APPS.load(SeqCst) == turn {
             link.send(Msg::Apps(v));
@@ -500,7 +527,7 @@ pub fn weather(link: &Link, t: Option<&Town>) {
     thread("weather", move || link.send(Msg::Weather(os::weather::fetch_or_detect(town.as_ref()))));
 }
 pub fn towns(link: &Link, name: &str) {
-    let lang = smooth_core::i18n::language_code().to_string();
+    let lang = lumo_core::i18n::language_code().to_string();
     let query = name.to_string();
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::weather::search_towns(&query, &lang))));
@@ -517,7 +544,7 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
             let copy = dir.join(format!("{:016x}.ics", hash(u)));
             let text = match os::web::get(u) {
                 Ok(t) if t.contains("BEGIN:VCALENDAR") => {
-                    let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
+                    let _ = lumo_core::store::write_atomic(&copy, t.as_bytes());
                     t
                 }
                 _ => std::fs::read_to_string(&copy).unwrap_or_default(),
@@ -575,7 +602,7 @@ pub fn agents(link: &Link) {
     let link = link.clone();
     thread("agents", move || {
         let rows = os::agents::root().and_then(|r| os::agents::read(&r));
-        link.send(Msg::Agents(rows.map(|r| smooth_core::agents::agents(&r))));
+        link.send(Msg::Agents(rows.map(|r| lumo_core::agents::agents(&r))));
     });
 }
 /// Poll local AI agent working status & limits (Antigravity, Claude, Codex, T3 Code) off the UI thread.
@@ -586,7 +613,7 @@ pub fn ai_status(link: &Link) {
     });
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
-pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
+pub fn limits(link: &Link, cfg: &lumo_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
         let f = claude_file();
@@ -705,12 +732,12 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
     let link = link.clone();
     thread("wallpaper", move || {
         let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
-        let accent = smooth_core::color::accent(&small.rgba());
+        let accent = lumo_core::color::accent(&small.rgba());
         let blurred = screens
             .into_iter()
             .map(|(id, x, y, w, h)| {
                 let mut p = os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), (w / 8).max(1) as u32, (h / 8).max(1) as u32);
-                p.blur(smooth_compose::glass::WALLPAPER_BLUR_RADIUS);
+                p.blur(lumo_compose::glass::WALLPAPER_BLUR_RADIUS);
                 (id, p)
             })
             .collect();
@@ -725,5 +752,79 @@ pub fn choose_icon(link: &Link, id: String) {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
         }
+    });
+}
+
+/// Poll all unified multi-account AI connections off the UI thread.
+pub fn poll_ai_accounts(link: &Link, accounts: Vec<lumo_core::config::AiAccount>, fetch_remote: bool) {
+    let link = link.clone();
+    thread("ai-accounts", move || {
+        let (statuses, plans, any_working) = os::ai_accounts::poll_all_accounts(&accounts, fetch_remote);
+        link.send(Msg::AiAccountsPolled(statuses, plans, any_working));
+    });
+}
+
+/// Start GitHub Copilot OAuth Device Flow off the UI thread.
+pub fn copilot_device_start(link: &Link, account_id: String, label: String) {
+    let link = link.clone();
+    thread("copilot-device", move || {
+        let res = os::ai_accounts::start_github_device_flow();
+        link.send(Msg::CopilotDeviceStarted { account_id, label, res });
+    });
+}
+
+/// Poll GitHub Copilot OAuth Device Flow token once off the UI thread.
+pub fn copilot_device_poll(link: &Link, account_id: String, label: String, device_code: String) {
+    let link = link.clone();
+    thread("copilot-poll", move || {
+        let status = os::ai_accounts::poll_github_device_token(&device_code);
+        link.send(Msg::CopilotDevicePolled { account_id, label, status });
+    });
+}
+
+/// Probe whether `pass-cli.exe` is available on this machine.
+pub fn detect_proton_cli(link: &Link) {
+    let link = link.clone();
+    thread("proton-cli-check", move || {
+        link.send(Msg::ProtonCliDetected(os::vault::detect_proton_pass_cli().is_some()));
+    });
+}
+
+/// Login & sync a Bitwarden / Vaultwarden account off the UI thread (saves refresh token in Credential Manager).
+pub fn vault_bitwarden_sync(link: &Link, account_id: String, server: String, auth: os::vault::BitwardenAuth) {
+    let link = link.clone();
+    thread("vault-bw", move || {
+        let res = os::vault::bitwarden_login_and_sync(&server, &account_id, &auth).map(|r| {
+            if let Some(rt) = &r.refresh_token {
+                let _ = os::vault::save_secret(&account_id, &r.email, rt);
+            }
+            r.items
+        });
+        link.send(Msg::VaultSynced { account_id, res });
+    });
+}
+
+/// Sync a Proton Pass account via official `pass-cli.exe` or DPAPI-encrypted local vault off the UI thread.
+pub fn vault_proton_sync(link: &Link, account_id: String, email: String, use_cli: bool) {
+    let link = link.clone();
+    thread("vault-proton", move || {
+        let res = if use_cli {
+            os::vault::proton_pass_cli_sync(&account_id, &email)
+        } else {
+            os::vault::load_dpapi_vault(&account_id)
+        };
+        link.send(Msg::VaultSynced { account_id, res });
+    });
+}
+
+/// Open native JSON file picker and import a Proton Pass export encrypted at rest with Windows DPAPI.
+pub fn vault_import_proton_json(link: &Link, account_id: String, label: String) {
+    let link = link.clone();
+    thread("vault-import", move || {
+        let Some(path) = crate::pick::json_file() else { return };
+        let res = std::fs::read(&path)
+            .map_err(|e| os::vault::VaultError::Io(e.to_string()))
+            .and_then(|bytes| os::vault::import_proton_pass_export(&account_id, &bytes));
+        link.send(Msg::VaultImported { account_id, label, res });
     });
 }
