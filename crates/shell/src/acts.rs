@@ -1,0 +1,2602 @@
+//! Doing what was asked for.
+use crate::app::{App, Tick};
+use crate::jobs;
+use crate::overlay::{grows_from, panel_owner, Slot};
+use crate::state::*;
+use crate::surface::{Poke, STEP};
+use crate::views::topic;
+use smooth_core::config::{Edge, Hide, Space, SpaceApp, SpaceIcon, SpaceLayout};
+use smooth_core::edit::TextBox;
+use smooth_core::i18n::tr;
+use smooth_core::removal::Remove;
+use smooth_core::stash::StashKind;
+use smooth_core::store::{Habit, OwnEvent, QuickNote, Todo};
+use smooth_core::{quickadd, rect, Rect};
+use smooth_platform::{apps, audio, clipboard, desktop, media, net, notify, power, startup, taskbar, tray, util, wallpaper, wins};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::RECT;
+
+/// Where an action was started.
+#[derive(Clone, Copy)]
+pub struct At {
+    pub monitor: isize,
+    pub slot: Slot,
+    pub from: Rect,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl App {
+    pub fn show_desktop(&mut self) {
+        self.close(false);
+        if !taskbar::toggle_desktop() {
+            self.say(tr("Show desktop"), tr("That did not work"));
+        }
+    }
+    pub fn act(&mut self, a: Act, at: At) {
+        // A menu is gone once something was chosen from it.
+        if at.slot == Slot::Menu {
+            self.close_menu();
+        }
+        match a {
+            Act::None | Act::Slide(_) => {}
+            Act::Open(What::Menu(m)) => {
+                // A menu of the bar has nothing to do with the panel that is open next to it.
+                if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i))) {
+                    self.close(false);
+                }
+                self.open_menu(What::Menu(m), at.monitor, at.x, at.y)
+            }
+            // It must not take the keyboard from whatever the screenshot is for.
+            Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
+            Act::Open(w) => {
+                if w == What::Mail {
+                    self.st.mail_owner = if matches!(at.slot, Slot::Bar(smooth_core::config::Island::Pill)) || matches!(self.panel(), Some(What::Home | What::Tools)) {
+                        smooth_core::config::Island::Pill
+                    } else {
+                        smooth_core::config::Island::Clock
+                    };
+                }
+                let from = matches!(w, What::Windows(_)).then_some(at.from);
+                self.open(w, Some(at.monitor), from)
+            }
+            Act::Toggle(w) => {
+                if w == What::Mail {
+                    self.st.mail_owner = if matches!(at.slot, Slot::Bar(smooth_core::config::Island::Pill)) || matches!(self.panel(), Some(What::Home | What::Tools)) {
+                        smooth_core::config::Island::Pill
+                    } else {
+                        smooth_core::config::Island::Clock
+                    };
+                }
+                if self.is_open(&w, at.monitor) && !self.soft {
+                    self.close(true)
+                } else {
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&self.st, &w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    self.open(w, Some(at.monitor), from)
+                }
+            }
+            Act::Close => self.close(true),
+
+            Act::App(id) => self.app(&id, at.monitor),
+            Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
+            Act::Launch(id) => self.launch(id, false),
+            Act::Admin(id) => {
+                self.expect();
+                self.close(false);
+                self.starts(&id);
+                let target = self
+                    .st
+                    .app(&id)
+                    .map(|a| if !a.target.is_empty() { a.target.clone() } else { a.id.clone() })
+                    .unwrap_or_else(|| id.clone());
+                util::thread("launch-admin", move || {
+                    if !apps::run_as_admin(&target) {
+                        apps::launch(&id, true);
+                    }
+                });
+            }
+            Act::OpenAppLocation(id) => {
+                self.expect();
+                self.close(false);
+                let target = self
+                    .st
+                    .app(&id)
+                    .map(|a| {
+                        if !a.target.is_empty() {
+                            a.target.clone()
+                        } else if !a.place.is_empty() {
+                            a.place.clone()
+                        } else {
+                            a.id.clone()
+                        }
+                    })
+                    .unwrap_or(id);
+                util::thread("open-location", move || {
+                    let _ = apps::open_location(&target);
+                });
+            }
+            Act::NewWindow(id) => self.launch(id, false),
+            Act::Pin(id) => {
+                let mut v = self.st.pins().to_vec();
+                if !v.contains(&id) {
+                    v.push(id);
+                }
+                self.set(|c| c.bar.pins = Some(v));
+            }
+            Act::Unpin(id) => {
+                let mut v = self.st.pins().to_vec();
+                v.retain(|p| *p != id);
+                self.set(|c| c.bar.pins = Some(v));
+            }
+            Act::StartPin(id, on) => {
+                let mut v = crate::views::start::pinned(&self.st);
+                v.retain(|p| *p != id);
+                if on {
+                    v.push(id);
+                }
+                self.set(|c| c.bar.start_pins = Some(v));
+            }
+            Act::Uninstall(id) => {
+                self.expect();
+                self.close(false);
+                if let Some(a) = self.st.app(&id).cloned() {
+                    if matches!(a.remove, Remove::Package(_)) {
+                        self.say(&tr("Uninstalling {}").replace("{}", &a.name), "");
+                    }
+                    jobs::uninstall(&self.link, a);
+                }
+            }
+            Act::OpenUninstall { id, force } => {
+                let app = self.st.app(&id).cloned().unwrap_or_else(|| apps::App {
+                    id: id.clone(),
+                    name: self.st.app_name(&id),
+                    target: if id.contains(":\\") { id.clone() } else { String::new() },
+                    place: String::new(),
+                    remove: Remove::No,
+                    hidden_by_default: false,
+                });
+                self.st.uninstall = Some(UninstallState {
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    force,
+                    recycle_bin: true,
+                    plan: None,
+                    stage: smooth_platform::uninstall::UninstallStage::Inspecting,
+                    detail: tr("Scanning installed files and leftovers…").into(),
+                    report: None,
+                    inspecting: true,
+                    running: false,
+                });
+                self.open(What::Uninstall, Some(at.monitor), None);
+                smooth_platform::uninstall::inspect_async(app, self.link.post(crate::jobs::Msg::Uninstall));
+            }
+            Act::UninstallToggleForce => {
+                if let Some(u) = self.st.uninstall.as_mut().filter(|u| !u.running && u.report.is_none()) {
+                    u.force ^= true;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::UninstallToggleRecycle => {
+                if let Some(u) = self.st.uninstall.as_mut().filter(|u| !u.running && u.report.is_none()) {
+                    u.recycle_bin ^= true;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::UninstallToggleRemnant(idx) => {
+                if let Some(u) = self.st.uninstall.as_mut().filter(|u| !u.running && u.report.is_none()) {
+                    if let Some(plan) = u.plan.as_mut() {
+                        if let Some(r) = plan.remnants.get_mut(idx) {
+                            r.selected ^= true;
+                            self.dirty |= topic::VIEW;
+                        }
+                    }
+                }
+            }
+            Act::UninstallRun => {
+                let job = self.st.uninstall.as_mut().and_then(|u| {
+                    if u.running || u.inspecting {
+                        return None;
+                    }
+                    let plan = u.plan.as_ref()?;
+                    if plan.is_protected {
+                        return None;
+                    }
+                    let needs_elevation = plan.needs_elevation || plan.remnants.iter().any(|r| r.selected && r.needs_elevation);
+                    let job = smooth_platform::uninstall::UninstallJob {
+                        app_id: plan.app_id.clone(),
+                        app_name: plan.app_name.clone(),
+                        remove: plan.remove.clone(),
+                        quiet_command: plan.quiet_command.clone(),
+                        force: u.force,
+                        recycle_bin: u.recycle_bin,
+                        locking_pids: plan.locking_procs.iter().map(|p| p.pid).collect(),
+                        remnants: plan.remnants.clone(),
+                        needs_elevation,
+                    };
+                    u.running = true;
+                    u.report = None;
+                    u.stage = smooth_platform::uninstall::UninstallStage::ClosingProcesses;
+                    u.detail = tr("Preparing uninstall…").into();
+                    Some(job)
+                });
+                if let Some(job) = job {
+                    smooth_platform::uninstall::run_uninstall_async(job, self.link.post(crate::jobs::Msg::Uninstall));
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::UninstallClose => {
+                if self.st.uninstall.as_ref().is_none_or(|u| !u.running) {
+                    self.st.uninstall = None;
+                }
+                self.close(true);
+            }
+            Act::HideApp(id) => self.set(|c| c.bar.hidden_apps.push(id)),
+            Act::ChooseIcon(id) => {
+                self.close(false);
+                jobs::choose_icon(&self.link, id);
+            }
+            Act::ResetIcon(id) => self.set(|c| {
+                c.bar.icons.remove(&id);
+            }),
+            Act::CloseApp(id) => {
+                for h in self.windows_of(&id, at.monitor) {
+                    self.animate_app_window(&id, h, at.monitor, false);
+                    wins::close(h);
+                }
+            }
+            Act::EndTask(id) => {
+                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)).map(|w| w.pid).collect();
+                pids.sort_unstable();
+                pids.dedup();
+                let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
+                if failed > 0 {
+                    self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
+                }
+            }
+            Act::EndProcess(pid) => {
+                if !wins::end_task(pid) {
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::Window(h) => {
+                let was_min = self.st.wins.iter().any(|x| x.hwnd == h && x.minimized);
+                let owner = was_min.then(|| self.st.owner.get(&h).cloned()).flatten();
+                let mon = self.st.wins.iter().find(|x| x.hwnd == h).map(|x| x.monitor).unwrap_or(at.monitor);
+                self.close(false);
+                if let Some(id) = owner {
+                    self.animate_app_window(&id, h, mon, true);
+                    self.poke(&id, Poke::Hop(STEP));
+                }
+                wins::activate(h);
+            }
+            Act::ShowDesktop => self.show_desktop(),
+            Act::CloseWindow(h) => {
+                if let Some(id) = self.st.owner.get(&h).cloned() {
+                    let mon = self.st.wins.iter().find(|x| x.hwnd == h).map(|x| x.monitor).unwrap_or(at.monitor);
+                    self.animate_app_window(&id, h, mon, false);
+                }
+                wins::close(h);
+                self.st.wins.retain(|x| x.hwnd != h);
+                self.st.switch.retain(|x| *x != h);
+                self.switch_all.retain(|x| *x != h);
+                self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
+                self.dirty |= topic::ALL;
+                self.after(Tick::Windows, 200);
+            }
+
+            Act::Media(c) => {
+                if c == media::Cmd::Toggle {
+                    // Do not wait for the player to answer.
+                    if let Some(t) = &mut self.st.track {
+                        (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
+                        self.dirty |= topic::MEDIA;
+                    }
+                }
+                let _ = self.to.media.send(c);
+            }
+            Act::ToggleLyrics => {
+                self.st.lyrics_open ^= true;
+                if self.st.lyrics_open {
+                    self.request_lyrics();
+                } else {
+                    self.cancel(Tick::Lyrics);
+                }
+                self.dirty |= topic::MEDIA | topic::VIEW;
+            }
+            Act::SeekTo(secs) => {
+                let target = secs.max(0.0);
+                if let Some(t) = &mut self.st.track {
+                    let clamped = if t.duration > 0.0 { target.min(t.duration) } else { target };
+                    (t.position, t.at) = (clamped, Instant::now());
+                    if let Some(l) = &self.st.lyrics {
+                        self.st.lyrics_line = l.active_line(clamped);
+                    }
+                    let _ = self.to.media.send(media::Cmd::Seek(clamped));
+                    self.dirty |= topic::MEDIA;
+                }
+            }
+            Act::ActivityCycle(dir) => self.cycle_activity(dir, at.monitor),
+            Act::SelectActivity(pick) => self.select_activity(pick, at.monitor),
+            Act::OpenMediaApp => {
+                if let Some(t) = self.st.track.clone() {
+                    self.expect();
+                    self.close(false);
+                    util::thread("open-media-app", move || {
+                        let _ = wins::activate_media_app(&t.app, &t.title);
+                    });
+                }
+            }
+            Act::Timer(s) => self.timer(s, false),
+            Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+            Act::TimerAdjust(delta_mins) => {
+                let delta_secs = delta_mins as i64 * 60;
+                if let Some(t) = &mut self.st.timer {
+                    let cur = t.left().as_secs() as i64;
+                    let next = (cur + delta_secs).clamp(60, 240 * 60);
+                    t.total = t.total.max(next);
+                    if let Some(p) = &mut t.paused {
+                        *p = Duration::from_secs(next as u64);
+                    } else {
+                        t.ends = Instant::now() + Duration::from_secs(next as u64);
+                    }
+                    self.dirty |= topic::TIMER | topic::PILL | topic::VIEW;
+                } else {
+                    let next_mins = (self.st.cfg.home.focus_minutes + delta_mins as i64).clamp(1, 240);
+                    self.set(|c| c.home.focus_minutes = next_mins);
+                    self.dirty |= topic::TIMER | topic::VIEW;
+                }
+            }
+            Act::TimerPause => {
+                if let Some(t) = &mut self.st.timer {
+                    match t.paused.take() {
+                        Some(left) => t.ends = Instant::now() + left,
+                        None => t.paused = Some(t.left()),
+                    }
+                }
+                self.cancel(Tick::Second);
+                self.dirty |= topic::TIMER;
+            }
+            Act::TimerStop | Act::TimerCancel | Act::TimerReset => {
+                self.st.timer = None;
+                self.st.timer_expanded = false;
+                self.st.timer_presets_open = false;
+                self.st.home_focus = HomeFocus::None;
+                self.set_home_split(0.50);
+                self.cancel(Tick::Second);
+                self.cancel(Tick::HomeLeave);
+                self.dirty |= topic::TIMER | topic::PILL | topic::VIEW;
+            }
+
+            Act::Tab(t) => {
+                self.set_field(None);
+                self.st.tab = t;
+                self.dirty |= topic::VIEW;
+            }
+            Act::HomeDrawer(d) => {
+                self.set_field(None);
+                let home_open = self.panel() == Some(&What::Home);
+                if !home_open {
+                    self.open(What::Home, Some(at.monitor), None);
+                    self.st.home_drawer = d;
+                } else {
+                    self.st.home_drawer = if self.st.home_drawer == d { None } else { d };
+                }
+                if let Some(t) = self.st.home_drawer {
+                    self.st.tab = t;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::Calc(k) | Act::CalcKey(k) => {
+                match k.as_str() {
+                    "C" => {
+                        self.st.calc_expr.clear();
+                        self.st.calc_result.clear();
+                    }
+                    "B" => {
+                        self.st.calc_expr.pop();
+                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                    }
+                    "+/-" => {
+                        if self.st.calc_expr.starts_with('-') {
+                            self.st.calc_expr.remove(0);
+                        } else if !self.st.calc_expr.is_empty() {
+                            self.st.calc_expr.insert(0, '-');
+                        }
+                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                    }
+                    "()" => {
+                        let opens = self.st.calc_expr.chars().filter(|&c| c == '(').count();
+                        let closes = self.st.calc_expr.chars().filter(|&c| c == ')').count();
+                        let last_val = self.st.calc_expr.chars().last().is_some_and(|c| c.is_ascii_digit() || c == ')' || c == '%');
+                        self.st.calc_expr.push(if opens > closes && last_val { ')' } else { '(' });
+                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                    }
+                    "=" => {
+                        if let Some(v) = smooth_core::calc::eval_live(&self.st.calc_expr, false) {
+                            self.st.calc_expr = smooth_core::calc::show(v);
+                            self.st.calc_result.clear();
+                        }
+                    }
+                    "COPY" => {
+                        let out = if !self.st.calc_result.is_empty() { self.st.calc_result.clone() } else { self.st.calc_expr.clone() };
+                        if !out.is_empty() && self.copy(&out) {
+                            self.say(tr("Copied"), &out);
+                        }
+                    }
+                    s => {
+                        self.st.calc_expr.push_str(s);
+                        self.st.calc_result = smooth_core::calc::eval_live(&self.st.calc_expr, false).map(smooth_core::calc::show).unwrap_or_default();
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::CalcCopy => {
+                let out = if !self.st.calc_result.is_empty() { self.st.calc_result.clone() } else { self.st.calc_expr.clone() };
+                if !out.is_empty() && self.copy(&out) {
+                    self.say(tr("Copied"), &out);
+                }
+            }
+            Act::ConvertPreset(kind) => {
+                self.st.convert_preset.select(kind);
+                let (from, to) = self.st.convert_preset.units();
+                self.st.convert_cat = from.category();
+                self.st.convert_from = from;
+                self.st.convert_to = to;
+                self.dirty |= topic::VIEW;
+            }
+            Act::ConvertCat(cat) => {
+                let (from, to) = cat.default_pair();
+                self.st.convert_cat = cat;
+                self.st.convert_from = from;
+                self.st.convert_to = to;
+                self.dirty |= topic::VIEW;
+            }
+            Act::ConvertUnit { from, unit } => {
+                if from {
+                    if self.st.convert_to == unit {
+                        self.st.convert_to = self.st.convert_from;
+                    }
+                    self.st.convert_from = unit;
+                } else {
+                    if self.st.convert_from == unit {
+                        self.st.convert_from = self.st.convert_to;
+                    }
+                    self.st.convert_to = unit;
+                }
+                self.st.convert_cat = unit.category();
+                self.dirty |= topic::VIEW;
+            }
+            Act::ConvertSwap => {
+                std::mem::swap(&mut self.st.convert_from, &mut self.st.convert_to);
+                self.st.convert_preset.reversed ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::ConvertInput(val) => {
+                self.st.drafts.insert(Field::Convert, TextBox::new(&val));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::ConvertCopy => {
+                let out = if self.panel() == Some(&What::Convert) {
+                    let raw = self.st.draft(Field::Convert).trim();
+                    let val = raw.replace(',', ".").parse::<f64>().unwrap_or(1.0);
+                    self.st
+                        .convert_from
+                        .convert(val, self.st.convert_to)
+                        .map(|r| format!("{} {}", smooth_core::convert::format_num(r), self.st.convert_to.symbol()))
+                } else {
+                    smooth_core::convert::eval_with_preset(self.st.draft(Field::Convert), self.st.convert_preset).map(|r| r.rhs())
+                };
+                if let Some(out) = out {
+                    if self.copy(&out) {
+                        self.say(tr("Copied"), &out);
+                    }
+                }
+            }
+            Act::DiskRefresh => {
+                if !self.st.disk_loading {
+                    self.st.disk_loading = true;
+                    self.st.disk_report = None;
+                    crate::jobs::disk_summary(&self.link);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::DiskToggle(kind) => {
+                if !self.st.disk_selected.remove(&kind) {
+                    self.st.disk_selected.insert(kind);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::DiskClean => {
+                if !self.st.disk_cleaning && !self.st.disk_selected.is_empty() {
+                    let kinds: Vec<_> = self.st.disk_selected.iter().copied().collect();
+                    self.st.disk_cleaning = true;
+                    self.st.disk_report = None;
+                    crate::jobs::disk_clean(&self.link, kinds);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::BrightnessStep(delta) => {
+                let target_mon = self
+                    .st
+                    .screens
+                    .iter()
+                    .find(|s| s.monitor == at.monitor)
+                    .or_else(|| self.st.screens.first())
+                    .map(|s| (s.monitor, s.level));
+                let cur = target_mon.map(|(_, l)| l).or_else(power::panel_brightness).unwrap_or(0.5);
+                let next = (cur + delta).clamp(0.0, 1.0);
+                if let Some((mon, _)) = target_mon {
+                    for s in self.st.screens.iter_mut().filter(|s| s.monitor == mon) {
+                        s.level = next;
+                    }
+                    power::set_brightness(mon, next);
+                } else {
+                    power::set_brightness(at.monitor, next);
+                }
+                self.brightness_shown(next);
+            }
+            Act::SettingsTabScroll(delta) => {
+                self.st.settings_tab_scroll = (self.st.settings_tab_scroll + delta).max(0.0);
+                self.dirty |= topic::VIEW;
+            }
+            Act::QuickPage(page) => {
+                let next = page % 2;
+                if next != self.st.quick_page {
+                    self.st.page_swipe_dir = if next > self.st.quick_page { 1 } else { -1 };
+                    self.st.quick_page = next;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::SearchSelect(i) => {
+                let clamped = i.min(self.st.results.len().saturating_sub(1));
+                self.st.selected = clamped;
+                self.st.search_selected = clamped;
+                self.dirty |= topic::SEARCH | topic::VIEW;
+            }
+            Act::StartPage(p) => {
+                if p != self.st.start_page {
+                    self.st.page_swipe_dir = if p > self.st.start_page { 1 } else { -1 };
+                    self.st.start_page = p;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::StartDropApp { app_id, from_group, target } => {
+                self.apply_start_drop(app_id, from_group, target);
+            }
+            Act::OpenSwitcher => {
+                if self.panel() == Some(&What::Switcher) {
+                    self.close(true);
+                } else {
+                    self.windows();
+                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
+                    self.st.switch = self.switch_all.clone();
+                    self.st.selected = if self.st.switch.len() > 1 { 1 } else { 0 };
+                    self.st.drafts.remove(&Field::Filter);
+                    self.open(What::Switcher, Some(at.monitor), None);
+                }
+            }
+            Act::NoteNew => {
+                self.sync_active_note();
+                let next_id = self.st.quick_notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+                let note = QuickNote { id: next_id, title: String::new(), body: String::new(), updated: util::now() };
+                self.st.quick_notes.insert(0, note);
+                self.st.active_note = Some(next_id);
+                self.load_note_drafts();
+                self.set_field(Some(Field::NoteTitle));
+                self.notes_changed();
+            }
+            Act::NoteSelect(id) => {
+                self.sync_active_note();
+                if self.st.quick_notes.iter().any(|n| n.id == id) {
+                    self.st.active_note = Some(id);
+                    self.load_note_drafts();
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                }
+            }
+            Act::NoteRemove(id) => {
+                self.st.quick_notes.retain(|n| n.id != id);
+                if self.st.active_note == Some(id) {
+                    self.st.active_note = self.st.quick_notes.first().map(|n| n.id);
+                    self.load_note_drafts();
+                }
+                self.notes_changed();
+            }
+            Act::NoteCopy(id) => {
+                self.sync_active_note();
+                if let Some((title, out)) = self.st.quick_notes.iter().find(|n| n.id == id).map(|n| {
+                    let out = match (n.title.trim(), n.body.trim()) {
+                        ("", b) => b.to_string(),
+                        (t, "") => t.to_string(),
+                        (t, b) => format!("{t}\n\n{b}"),
+                    };
+                    (n.title.trim().to_string(), out)
+                }) {
+                    if !out.is_empty() && self.copy(&out) {
+                        self.say(tr("Copied"), &title);
+                    }
+                }
+            }
+            Act::LookStep(delta) => {
+                let all = smooth_core::config::PanelLook::ALL;
+                let cur = all.iter().position(|x| *x == self.st.cfg.look.panel_look).unwrap_or(0) as i32;
+                let next = all[(cur + delta).rem_euclid(all.len() as i32) as usize];
+                self.st.look_dir = delta.signum() as i8;
+                self.set(|c| c.look.panel_look = next);
+            }
+            Act::ToggleMicMute => {
+                self.st.sound.mic_muted ^= true;
+                self.st.call_levels.mic_muted = self.st.sound.mic_muted;
+                let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
+                self.dirty |= topic::SOUND | topic::PRIVACY | topic::PILL;
+            }
+            Act::ToggleCallMute => {
+                self.st.sound.call_muted ^= true;
+                self.st.call_levels.call_muted = self.st.sound.call_muted;
+                let _ = self.to.audio.send(audio::Cmd::ToggleCallMute);
+                self.dirty |= topic::SOUND | topic::PRIVACY | topic::PILL;
+            }
+            Act::InputDevice(id) => {
+                self.st.sound.input_device.clone_from(&id);
+                let _ = self.to.audio.send(audio::Cmd::InputDevice(id));
+                self.dirty |= topic::SOUND | topic::PRIVACY;
+            }
+            Act::CallOpenApp => {
+                if let Some(call) = self.st.active_live().cloned() {
+                    self.close(false);
+                    if !call.info.key.starts_with("demo:") {
+                        let act = call.activity.clone();
+                        let fallback_key = call.info.key.clone();
+                        let fallback_hwnd = self
+                            .st
+                            .wins
+                            .iter()
+                            .find(|w| (act.pid != 0 && w.pid == act.pid) || w.exe.eq_ignore_ascii_case(&fallback_key) || w.aumid.eq_ignore_ascii_case(&fallback_key))
+                            .map(|w| w.hwnd);
+                        util::thread("call-open", move || {
+                            if !smooth_platform::privacy::open_activity(&act) {
+                                if let Some(h) = fallback_hwnd {
+                                    wins::activate(h);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Act::CallHangUp => {
+                if let Some(call) = self.st.live_call.take() {
+                    self.st.call_levels = Default::default();
+                    if call.demo_until.is_none() {
+                        self.st.call_cooldown = Some((call.activity.key.clone(), call.activity.pid, Instant::now() + Duration::from_millis(5000)));
+                        let act = call.activity.clone();
+                        util::thread("call-hangup", move || {
+                            let _ = smooth_platform::privacy::hang_up(&act);
+                        });
+                    }
+                }
+                if self.panel() == Some(&What::Call) {
+                    self.close(false);
+                }
+                self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+            }
+            Act::StopRecording => {
+                if let Some(rec) = self.st.live_recording.clone() {
+                    if rec.demo_until.is_some() {
+                        self.st.live_recording = None;
+                    } else {
+                        let act = rec.activity.clone();
+                        util::thread("rec-stop", move || {
+                            let _ = smooth_platform::privacy::stop_recording(&act);
+                        });
+                    }
+                }
+                if self.panel() == Some(&What::Call) && self.st.active_call().is_none() {
+                    self.close(false);
+                }
+                self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+            }
+            Act::CallDismiss => {
+                if let Some(call) = &mut self.st.live_call {
+                    if call.demo_until.is_some() {
+                        self.st.live_call = None;
+                    } else {
+                        call.dismissed = true;
+                    }
+                } else if let Some(rec) = &mut self.st.live_recording {
+                    if rec.demo_until.is_some() {
+                        self.st.live_recording = None;
+                    } else {
+                        rec.dismissed = true;
+                    }
+                }
+                if self.panel() == Some(&What::Call) {
+                    self.close(false);
+                }
+                self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+            }
+            Act::PreviewToast => {
+                self.demo_toast_seq = self.demo_toast_seq.wrapping_add(1);
+                let (id, app, title, body) = match self.demo_toast_seq % 3 {
+                    1 => (9001, "WhatsApp", "Maya", "Are we still on for lunch at 12:30?"),
+                    2 => (9003, "ZapFast", "Jorge", "Sent the updated build link — looks super clean."),
+                    _ => (9004, "Mail", "Olek Kowal", "Design review starts in 10 minutes."),
+                };
+                let n = notify::Note {
+                    id,
+                    app: app.into(),
+                    aumid: app.into(),
+                    title: title.into(),
+                    body: body.into(),
+                    at: util::now(),
+                    face: None,
+                    link: None,
+                    can_reply: matches!(app, "WhatsApp" | "ZapFast"),
+                };
+                self.enqueue_toast(Toast::new(n, Duration::from_secs(self.st.cfg.alerts.seconds as u64), To::Sender), false);
+            }
+            Act::PreviewCall => {
+                let now = Instant::now();
+                let info = smooth_core::live::CallInfo {
+                    key: "demo:xbox-party".into(),
+                    app: "Xbox Party Chat Host".into(),
+                    detail: tr("Squad Party · 3 players").into(),
+                    kind: smooth_core::live::CallKind::Party,
+                    color: smooth_core::color::rgb(0x22c55e),
+                    camera: false,
+                };
+                let activity = smooth_platform::privacy::Activity {
+                    key: "demo:xbox-party".into(),
+                    icon_key: "Microsoft.XboxGamingOverlay".into(),
+                    pid: 0,
+                    exe: String::new(),
+                    aumid: "Microsoft.XboxGamingOverlay".into(),
+                    name: "Xbox Party Chat Host".into(),
+                    kind: smooth_platform::privacy::ActivityKind::Party,
+                    camera: false,
+                    screen: false,
+                };
+                self.st.live_call = Some(LiveCall { info, activity, started: now - Duration::from_secs(40), dismissed: false, demo_until: Some(now + Duration::from_secs(30)) });
+                self.st.call_levels = audio::CallLevels { you: 0.56, others: 0.42, mic_muted: self.st.sound.mic_muted, call_muted: self.st.sound.call_muted };
+                self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+            }
+            Act::PreviewRecording => {
+                let now = Instant::now();
+                let info = smooth_core::live::CallInfo {
+                    key: "demo:recording".into(),
+                    app: "Snipping Tool".into(),
+                    detail: tr("Recording screen").into(),
+                    kind: smooth_core::live::CallKind::Recording,
+                    color: smooth_core::color::rgb(0xef4444),
+                    camera: false,
+                };
+                let activity = smooth_platform::privacy::Activity {
+                    key: "demo:recording".into(),
+                    icon_key: "Microsoft.ScreenSketch_8wekyb3d8bbwe!App".into(),
+                    pid: 0,
+                    exe: String::new(),
+                    aumid: "Microsoft.ScreenSketch_8wekyb3d8bbwe!App".into(),
+                    name: "Snipping Tool".into(),
+                    kind: smooth_platform::privacy::ActivityKind::Recording,
+                    camera: false,
+                    screen: true,
+                };
+                self.st.live_recording = Some(LiveCall { info, activity, started: now - Duration::from_secs(7), dismissed: false, demo_until: Some(now + Duration::from_secs(25)) });
+                self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+            }
+            Act::ToastNext => self.advance_toast(),
+            Act::ShotCopy(id) => {
+                if let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) {
+                    if self.put_stash(&k) {
+                        self.drop_shot();
+                        if self.st.toast.as_ref().is_some_and(|t| t.shot_id == Some(id)) {
+                            self.advance_toast();
+                        }
+                    }
+                }
+            }
+            Act::ShotSave(id) => {
+                if let Some(path) = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string) {
+                    self.drop_shot();
+                    if self.st.toast.as_ref().is_some_and(|t| t.shot_id == Some(id)) {
+                        self.advance_toast();
+                    }
+                    util::thread("open", move || util::reveal(&path));
+                }
+            }
+            Act::ToggleStartAllApps => {
+                self.st.start_all_apps ^= true;
+                self.st.open_group = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::ToggleStartEdit => {
+                self.st.start_editing ^= true;
+                if !self.st.start_editing {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::GroupOpen(gid) => {
+                self.st.open_group = gid.clone();
+                if let Some(id) = gid.as_deref() {
+                    self.trigger_group_pop(id.to_string());
+                    if let Some(name) = self.st.group_by_id(id).map(|g| g.name.clone()) {
+                        self.st.drafts.insert(Field::GroupName, TextBox::new(&name));
+                    }
+                } else if self.st.field == Some(Field::GroupName) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::GroupDelete(gid) => {
+                if self.st.open_group.as_deref() == Some(gid.as_str()) {
+                    self.st.open_group = None;
+                    if self.st.field == Some(Field::GroupName) {
+                        self.set_field(None);
+                    }
+                }
+                self.set(|c| {
+                    c.bar.start_groups.retain(|g| g.id != gid);
+                });
+                self.dirty |= topic::VIEW;
+            }
+            Act::GroupUngroup(gid) => {
+                let mut pins = crate::views::start::pinned(&self.st);
+                let mut groups = self.st.cfg.bar.start_groups.clone();
+                if let Some(pos) = groups.iter().position(|g| g.id == gid) {
+                    let restored = groups.remove(pos).apps;
+                    for a in restored {
+                        if !pins.contains(&a) {
+                            pins.push(a);
+                        }
+                    }
+                }
+                if self.st.open_group.as_deref() == Some(gid.as_str()) {
+                    self.st.open_group = None;
+                    if self.st.field == Some(Field::GroupName) {
+                        self.set_field(None);
+                    }
+                }
+                self.set(|c| {
+                    c.bar.start_pins = Some(pins);
+                    c.bar.start_groups = groups;
+                });
+                self.dirty |= topic::VIEW;
+            }
+            Act::GroupRename(gid) => {
+                if let Some(name) = self.st.group_by_id(&gid).map(|g| g.name.clone()) {
+                    self.st.open_group = Some(gid);
+                    self.st.start_editing = true;
+                    self.st.drafts.insert(Field::GroupName, TextBox::new(&name));
+                    self.set_field(Some(Field::GroupName));
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                }
+            }
+            Act::GroupToggleApp(gid, app_id) => {
+                let pop_id = gid.clone();
+                self.set(|c| {
+                    if let Some(g) = c.bar.start_groups.iter_mut().find(|g| g.id == gid) {
+                        if let Some(pos) = g.apps.iter().position(|a| a == &app_id) {
+                            g.apps.remove(pos);
+                        } else {
+                            g.apps.push(app_id);
+                        }
+                    }
+                });
+                self.trigger_group_pop(pop_id);
+                self.dirty |= topic::VIEW;
+            }
+            Act::GroupRemoveApp(gid, app_id) => {
+                self.apply_start_drop(app_id, Some(gid), StartDrop::PullOutOfGroup(String::new()));
+            }
+            Act::StartPinMove(idx, delta) => {
+                let mut pins = crate::views::start::pinned(&self.st);
+                let to = (idx as isize + delta).clamp(0, pins.len().saturating_sub(1) as isize) as usize;
+                if idx < pins.len() && idx != to {
+                    smooth_core::layout::move_item(&mut pins, idx, to);
+                    self.set(|c| c.bar.start_pins = Some(pins));
+                }
+            }
+            Act::OpenShot(id) => {
+                let path = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string);
+                self.drop_shot();
+                if self.st.toast.as_ref().is_some_and(|t| t.shot_id == Some(id)) {
+                    self.advance_toast();
+                }
+                if let Some(p) = path {
+                    self.act(Act::Url(p), at);
+                }
+            }
+            Act::HomeFocus(f) => {
+                self.cancel(Tick::HomeLeave);
+                self.st.home_focus = f;
+                self.st.timer_expanded = f == HomeFocus::Timer || self.st.timer_presets_open;
+                self.set_home_split(Self::home_split_target(f));
+                self.dirty |= topic::VIEW | topic::TIMER;
+            }
+            Act::ToggleTimerPresets => {
+                self.cancel(Tick::HomeLeave);
+                self.st.timer_presets_open ^= true;
+                self.st.timer_expanded = self.st.timer_presets_open;
+                self.st.home_focus = if self.st.timer_presets_open { HomeFocus::Timer } else { HomeFocus::None };
+                self.set_home_split(Self::home_split_target(self.st.home_focus));
+                self.dirty |= topic::VIEW | topic::TIMER;
+            }
+            Act::TimerPreset(mins) => {
+                let mins = mins.clamp(1, 240);
+                self.cancel(Tick::HomeLeave);
+                self.st.timer_expanded = false;
+                self.st.timer_presets_open = false;
+                self.st.home_focus = HomeFocus::None;
+                self.set_home_split(0.50);
+                self.set(|c| c.home.focus_minutes = mins);
+                self.timer(mins * 60, false);
+            }
+            Act::ToggleBatterySaver => {
+                let next = !self.st.battery.is_some_and(|b| b.saver);
+                if let Some(b) = &mut self.st.battery {
+                    b.saver = next;
+                }
+                self.dirty |= topic::POWER | topic::VIEW;
+                util::thread("battery-saver", move || {
+                    let _ = power::set_battery_saver(next);
+                });
+            }
+            Act::ToggleNightLight => {
+                let next = !self.st.night_light;
+                self.st.night_light = next;
+                self.dirty |= topic::POWER | topic::VIEW;
+                util::thread("night-light-set", move || {
+                    let _ = power::set_night_light(next);
+                });
+            }
+            Act::OpenPowerSettings => {
+                self.expect();
+                self.close(false);
+                util::thread("power-settings", || {
+                    let _ = power::open_power_settings();
+                });
+            }
+            Act::ToggleStartup(id) => {
+                if let Some(item) = self.st.startup_apps.iter_mut().find(|s| s.id == id) {
+                    let next = !item.enabled;
+                    item.enabled = next;
+                    let cloned = item.clone();
+                    let link = self.link.clone();
+                    self.dirty |= topic::STATS | topic::VIEW;
+                    util::thread("startup-toggle", move || {
+                        let _ = startup::set_enabled(&cloned, next);
+                        // Always read back authoritative registry state without resetting scroll.
+                        link.send(crate::jobs::Msg::StartupApps(startup::list_all(false)));
+                    });
+                }
+            }
+            Act::OpenStartupSettings => {
+                self.expect();
+                self.close(false);
+                util::thread("startup-settings", || {
+                    let _ = startup::open_startup_settings();
+                });
+            }
+            Act::OpenTaskManager => {
+                self.expect();
+                self.close(false);
+                util::thread("taskmgr", || {
+                    let _ = startup::open_task_manager();
+                });
+            }
+            Act::SpaceRun(idx) => self.run_space(idx, at.monitor),
+            Act::SpaceEnd => self.end_space(),
+            Act::SpaceEdit(idx) => {
+                if let Some(sp) = self.st.cfg.spaces.items.get(idx).cloned() {
+                    self.st.drafts.insert(Field::SpaceName, TextBox::new(&sp.name));
+                    self.st.drafts.insert(Field::SpaceApp, TextBox::default());
+                    self.st.space_draft = Some(sp);
+                    self.st.space_draft_is_new = false;
+                    self.open(What::EditSpace, Some(at.monitor), None);
+                }
+            }
+            Act::SpaceNew => {
+                let id = format!("space-{}", util::now());
+                let sp = Space {
+                    id,
+                    name: String::new(),
+                    icon: SpaceIcon::Work,
+                    apps: vec![],
+                    layout: SpaceLayout::Halves,
+                    dnd: false,
+                    all_at_once: true,
+                    keep_open: true,
+                };
+                self.st.drafts.insert(Field::SpaceName, TextBox::default());
+                self.st.drafts.insert(Field::SpaceApp, TextBox::default());
+                self.st.space_draft = Some(sp);
+                self.st.space_draft_is_new = true;
+                self.open(What::EditSpace, Some(at.monitor), None);
+            }
+            Act::SpaceKeepOpen => {
+                let snap = wins::snapshot_open_apps(Some(at.monitor));
+                let mut apps = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for w in snap {
+                    let target = self
+                        .st
+                        .owner
+                        .get(&w.hwnd)
+                        .cloned()
+                        .or_else(|| (!w.aumid.is_empty()).then_some(w.aumid.clone()))
+                        .unwrap_or_else(|| w.exe.clone());
+                    let key = smooth_core::tasks::canonical_path(&target);
+                    if key.is_empty() || !seen.insert(key) {
+                        continue;
+                    }
+                    let name = self.st.app_name(&target);
+                    let bounds = w.bounds.map(|r| [r.x, r.y, r.w, r.h]);
+                    apps.push(SpaceApp { target, name, bounds });
+                }
+                let layout = match apps.len() {
+                    0 | 1 => SpaceLayout::Free,
+                    2 => SpaceLayout::Halves,
+                    3 => SpaceLayout::Thirds,
+                    _ => SpaceLayout::Grid,
+                };
+                let sp = Space {
+                    id: format!("space-{}", util::now()),
+                    name: tr("My space").into(),
+                    icon: SpaceIcon::Work,
+                    apps,
+                    layout,
+                    dnd: false,
+                    all_at_once: true,
+                    keep_open: true,
+                };
+                self.st.drafts.insert(Field::SpaceName, TextBox::new(&sp.name));
+                self.st.drafts.insert(Field::SpaceApp, TextBox::default());
+                self.st.space_draft = Some(sp);
+                self.st.space_draft_is_new = true;
+                self.open(What::EditSpace, Some(at.monitor), None);
+            }
+            Act::SpaceAddTemplate(idx) => {
+                if let Some((_, mut tpl)) = self.st.resolved_space_templates().into_iter().find(|(i, _)| *i == idx) {
+                    tpl.id = format!("space-{}-{}", tpl.name.to_lowercase(), util::now());
+                    self.set(|c| c.spaces.items.push(tpl));
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::SpaceDraftIcon(icon) => {
+                if let Some(d) = &mut self.st.space_draft {
+                    let prev_default = space_icon_name(d.icon);
+                    let cur = d.name.trim().to_string();
+                    d.icon = icon;
+                    if cur.is_empty() || cur.eq_ignore_ascii_case(prev_default) || cur.eq_ignore_ascii_case("My space") {
+                        d.name = space_icon_name(icon).into();
+                        self.st.drafts.insert(Field::SpaceName, TextBox::new(&d.name));
+                    }
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::SpaceDraftLayout(layout) => {
+                if let Some(d) = &mut self.st.space_draft {
+                    d.layout = layout;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftSwap(i) => {
+                if let Some(d) = &mut self.st.space_draft {
+                    let n = d.apps.len();
+                    if n > 1 && i < n {
+                        d.apps.swap(i, (i + 1) % n);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftToggleApp(target) => {
+                let target = target.trim().to_string();
+                if target.is_empty() {
+                    return;
+                }
+                let name = if target.starts_with("http://") || target.starts_with("https://") {
+                    target.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(&target).to_string()
+                } else {
+                    self.st.app_name(&target)
+                };
+                if let Some(d) = &mut self.st.space_draft {
+                    if let Some(pos) = d.apps.iter().position(|a| a.target.eq_ignore_ascii_case(&target)) {
+                        d.apps.remove(pos);
+                    } else {
+                        d.apps.push(SpaceApp { target, name, bounds: None });
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftRemoveApp(i) => {
+                if let Some(d) = &mut self.st.space_draft {
+                    if i < d.apps.len() {
+                        d.apps.remove(i);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftDnd => {
+                if let Some(d) = &mut self.st.space_draft {
+                    d.dnd ^= true;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftAllAtOnce => {
+                if let Some(d) = &mut self.st.space_draft {
+                    d.all_at_once ^= true;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftKeepOpen => {
+                if let Some(d) = &mut self.st.space_draft {
+                    d.keep_open ^= true;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftMoveApp(idx, delta) => {
+                if let Some(d) = &mut self.st.space_draft {
+                    let n = d.apps.len();
+                    if idx < n && n > 1 {
+                        let to = (idx as isize + delta).clamp(0, (n - 1) as isize) as usize;
+                        if to != idx {
+                            smooth_core::layout::move_item(&mut d.apps, idx, to);
+                        }
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::SpaceDraftSave => {
+                if let Some(mut d) = self.st.space_draft.take() {
+                    let typed = self.st.draft(Field::SpaceName).trim().to_string();
+                    d.name = if !typed.is_empty() {
+                        typed
+                    } else if !d.name.trim().is_empty() {
+                        d.name.trim().to_string()
+                    } else {
+                        space_icon_name(d.icon).into()
+                    };
+                    if d.id.is_empty() {
+                        d.id = format!("space-{}", util::now());
+                    }
+                    self.set(|c| {
+                        if let Some(existing) = c.spaces.items.iter_mut().find(|s| s.id == d.id) {
+                            *existing = d;
+                        } else {
+                            c.spaces.items.push(d);
+                        }
+                    });
+                }
+                self.st.space_draft_is_new = false;
+                self.open(What::Spaces, Some(at.monitor), None);
+            }
+            Act::SpaceDraftDelete => {
+                if let Some(d) = self.st.space_draft.take() {
+                    if self.st.active_space.as_deref() == Some(d.id.as_str()) {
+                        self.end_space();
+                    }
+                    self.set(|c| c.spaces.items.retain(|s| s.id != d.id));
+                }
+                self.st.space_draft_is_new = false;
+                self.open(What::Spaces, Some(at.monitor), None);
+            }
+            Act::SpaceSelect(idx) => {
+                if idx < self.st.cfg.spaces.items.len() {
+                    self.st.selected_space = if self.st.selected_space == Some(idx) { None } else { Some(idx) };
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::SpaceDeleteIdx(idx) => {
+                if let Some(sp) = self.st.cfg.spaces.items.get(idx).cloned() {
+                    if self.st.active_space.as_deref() == Some(sp.id.as_str()) {
+                        self.end_space();
+                    }
+                    self.st.selected_space = None;
+                    self.set(|c| {
+                        if idx < c.spaces.items.len() {
+                            c.spaces.items.remove(idx);
+                        }
+                    });
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::SpaceDelete(id) => {
+                if self.st.active_space.as_deref() == Some(id.as_str()) {
+                    self.end_space();
+                }
+                self.st.selected_space = None;
+                self.set(|c| c.spaces.items.retain(|s| s.id != id));
+                self.dirty |= topic::VIEW;
+            }
+            Act::HabitToggle(id) => {
+                let today = self.st.today();
+                if let Some(h) = self.st.habits.iter_mut().find(|h| h.id == id) {
+                    h.toggle(today);
+                }
+                self.habits_changed();
+            }
+            Act::HabitDelete(id) => {
+                self.st.habits.retain(|h| h.id != id);
+                self.habits_changed();
+            }
+            Act::HabitAdd(name) => {
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    let next_id = self.st.habits.iter().map(|h| h.id).max().unwrap_or(0) + 1;
+                    self.st.habits.push(Habit { id: next_id, name, days: vec![] });
+                    self.habits_changed();
+                }
+            }
+            Act::TrayNativeMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::DesktopRefresh => {
+                util::thread("desktop-refresh", || {
+                    let _ = desktop::refresh();
+                });
+            }
+            Act::DesktopNewFolder => {
+                let name = tr("New folder").to_string();
+                util::thread("desktop-folder", move || {
+                    let _ = desktop::create_new_folder(&name);
+                });
+            }
+            Act::DesktopOpenTerminal => {
+                self.expect();
+                self.close(false);
+                util::thread("desktop-term", || {
+                    let _ = desktop::open_terminal();
+                });
+            }
+            Act::DesktopToggleIcons => {
+                util::thread("desktop-icons", || {
+                    let _ = desktop::toggle_icons();
+                });
+            }
+            Act::TrayQuit(i) => {
+                if let Some(icon) = self.st.tray.get(i).cloned() {
+                    util::thread("tray-quit", move || {
+                        let _ = tray::quit(&icon);
+                    });
+                }
+            }
+            Act::TrayForceQuit(i) => {
+                if let Some(icon) = self.st.tray.get(i).cloned() {
+                    util::thread("tray-kill", move || {
+                        let _ = tray::force_quit(&icon);
+                    });
+                }
+            }
+            Act::CloseExe(exe) => {
+                util::thread("close-exe", move || {
+                    let _ = smooth_platform::stats::close_exe(&exe);
+                });
+                self.after(Tick::Stats, 350);
+            }
+            Act::TileWindows => {
+                self.close(false);
+                self.tile_windows(at.monitor);
+            }
+            Act::MailConnect => self.mail_connect(),
+            Act::MailRefresh => self.sync_mail(true),
+            Act::MailFilter(unread_only) => {
+                self.st.mail.unread_only = unread_only;
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailOpen(uid) => self.mail_open(uid),
+            Act::MailOpenAccount(_acct, uid) => {
+                self.st.mail.setup = false;
+                self.open(What::Mail, Some(at.monitor), None);
+                self.mail_open(uid);
+            }
+            Act::MailOpenSetup => {
+                let url = self
+                    .st
+                    .mail
+                    .detected
+                    .map(|p| p.setup_url)
+                    .or_else(|| self.st.mail.provider.map(|p| p.setup_url()))
+                    .unwrap_or("");
+                if !url.is_empty() {
+                    let url = url.to_string();
+                    util::thread("mail-setup-url", move || {
+                        util::open(&url);
+                    });
+                }
+            }
+            Act::MailLoadImage(uid, url) => {
+                if !self.st.mail.images.contains_key(&url) && self.st.mail.loading_images.insert(url.clone()) {
+                    smooth_platform::mail::fetch_mail_image_async(uid, url, self.link.post(crate::jobs::Msg::Mail));
+                }
+            }
+            Act::MailMarkUnread(uid, unread) => self.mail_mark_unread(uid, unread),
+            Act::MailBack => {
+                self.st.mail.clear_reader();
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailSetup(on) => {
+                self.st.mail.setup = on;
+                self.st.mail.error = None;
+                if on {
+                    self.set_field(Some(Field::MailEmail));
+                } else {
+                    self.st.drafts.remove(&Field::MailPassword);
+                    self.set_field(None);
+                }
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailProvider(p) => {
+                self.st.mail.provider = Some(p);
+                self.st.mail.detected = Some(smooth_platform::mail::ProviderPreset {
+                    provider: p,
+                    host: p.default_host(),
+                    port: p.default_port(),
+                    setup_url: p.setup_url(),
+                    setup_label: p.setup_label(),
+                    hint: p.hint(),
+                });
+                self.st.mail.custom_imap = p == smooth_platform::mail::Provider::Custom;
+                if !p.default_host().is_empty() {
+                    self.st.drafts.insert(Field::MailHost, TextBox::new(p.default_host()));
+                }
+                self.st.drafts.insert(Field::MailPort, TextBox::new(&p.default_port().to_string()));
+                self.dirty |= topic::MAIL | topic::EDIT | topic::VIEW;
+            }
+            Act::MailToggleCustom => {
+                self.st.mail.custom_imap ^= true;
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailRemove(email) => {
+                smooth_platform::mail::delete_password(&email);
+                let target = email.to_ascii_lowercase();
+                self.st.mail.messages.retain(|m| !m.account.eq_ignore_ascii_case(&target));
+                for list in self.st.mail.messages_by_folder.values_mut() {
+                    list.retain(|m| !m.account.eq_ignore_ascii_case(&target));
+                }
+                self.set(|c| c.feeds.mail.retain(|a| !a.email.eq_ignore_ascii_case(&target)));
+                if self.st.cfg.feeds.mail.is_empty() {
+                    self.st.mail.messages_by_folder.clear();
+                    self.st.mail.folder_synced.clear();
+                    self.st.mail.setup = true;
+                }
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailFolder(folder) => self.mail_switch_folder(folder),
+            Act::MailDelete(uid) => self.mail_delete(vec![uid]),
+            Act::MailDeleteSelected => {
+                let uids: Vec<u32> = self.st.mail.selected.iter().copied().collect();
+                self.st.mail.clear_selection();
+                self.mail_delete(uids);
+            }
+            Act::MailStar(uid) => self.mail_star(uid),
+            Act::MailMarkAllRead => self.mail_mark_all_read(),
+            Act::MailToggleSelectMode => {
+                self.st.mail.selecting ^= true;
+                if !self.st.mail.selecting {
+                    self.st.mail.selected.clear();
+                }
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailToggleSelect(uid) => {
+                if !self.st.mail.selected.remove(&uid) {
+                    self.st.mail.selected.insert(uid);
+                    self.st.mail.selecting = true;
+                }
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailSelectAll => {
+                let visible: Vec<u32> = self.st.mail.visible_messages().iter().map(|m| m.uid).collect();
+                let all_selected = !visible.is_empty() && visible.iter().all(|u| self.st.mail.selected.contains(u));
+                self.st.mail.selected.clear();
+                if !all_selected {
+                    self.st.mail.selecting = true;
+                    for u in visible {
+                        self.st.mail.selected.insert(u);
+                    }
+                }
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Act::MailMarkSelectedRead => self.mail_mark_selected_read(),
+            Act::MailReplyToggle => {
+                self.st.mail.reply_open ^= true;
+                if self.st.mail.reply_open {
+                    self.st.mail.forward_open = false;
+                    self.st.mail.reply_status = None;
+                    self.st.drafts.entry(Field::MailReply).or_default();
+                    self.set_field(Some(Field::MailReply));
+                } else if self.st.field == Some(Field::MailReply) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::MAIL | topic::EDIT | topic::VIEW;
+            }
+            Act::MailReplySend => {
+                let body = self.st.draft(Field::MailReply).trim().to_string();
+                let Some(uid) = self.st.mail.open_uid else { return };
+                if body.is_empty() || self.st.mail.reply_sending {
+                    return;
+                }
+                let rich = self.st.mail.open_rich.as_ref().filter(|(u, _)| *u == uid).map(|(_, r)| r);
+                let msg = self
+                    .st
+                    .mail
+                    .messages
+                    .iter()
+                    .find(|m| m.uid == uid)
+                    .or_else(|| self.st.mail.messages_by_folder.values().flatten().find(|m| m.uid == uid));
+                let Some(msg) = msg else { return };
+                let to = rich
+                    .map(|r| if !r.reply_to.trim().is_empty() { r.reply_to.trim() } else { r.from_addr.trim() })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(msg.from_email.trim())
+                    .to_string();
+                if to.is_empty() {
+                    self.st.mail.reply_status = Some(tr("Missing recipient address").into());
+                    self.dirty |= topic::MAIL | topic::VIEW;
+                    return;
+                }
+                let in_reply_to = rich.map(|r| r.message_id.clone()).unwrap_or_default();
+                let subject = msg.subject.clone();
+                let acct_email = msg.account.clone();
+                if let Some(acct) = self
+                    .st
+                    .mail_accounts()
+                    .into_iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&acct_email))
+                    .or_else(|| self.st.mail_accounts().into_iter().next())
+                {
+                    self.st.mail.reply_sending = true;
+                    self.st.mail.reply_status = None;
+                    smooth_platform::mail::send_reply_async(acct, uid, to, subject, in_reply_to, body, self.link.post(crate::jobs::Msg::Mail));
+                    self.dirty |= topic::MAIL | topic::VIEW;
+                }
+            }
+            Act::MailForwardToggle => {
+                self.st.mail.forward_open ^= true;
+                if self.st.mail.forward_open {
+                    self.st.mail.reply_open = false;
+                    self.st.mail.forward_status = None;
+                    self.st.drafts.entry(Field::MailForwardTo).or_default();
+                    self.st.drafts.entry(Field::MailForwardNote).or_default();
+                    self.set_field(Some(Field::MailForwardTo));
+                } else if matches!(self.st.field, Some(Field::MailForwardTo | Field::MailForwardNote)) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::MAIL | topic::EDIT | topic::VIEW;
+            }
+            Act::MailForwardSend => {
+                let to = self.st.draft(Field::MailForwardTo).trim().to_string();
+                let note = self.st.draft(Field::MailForwardNote).trim().to_string();
+                let Some(uid) = self.st.mail.open_uid else { return };
+                if self.st.mail.forward_sending {
+                    return;
+                }
+                if to.is_empty() || !to.contains('@') {
+                    self.st.mail.forward_status = Some(tr("Enter a valid email address").into());
+                    self.dirty |= topic::MAIL | topic::VIEW;
+                    return;
+                }
+                let rich = self.st.mail.open_rich.as_ref().filter(|(u, _)| *u == uid).map(|(_, r)| r);
+                let open_body = self.st.mail.open_body.as_ref().filter(|(u, _)| *u == uid).map(|(_, b)| b.as_str());
+                let msg = self
+                    .st
+                    .mail
+                    .messages
+                    .iter()
+                    .find(|m| m.uid == uid)
+                    .or_else(|| self.st.mail.messages_by_folder.values().flatten().find(|m| m.uid == uid));
+                let Some(msg) = msg else { return };
+                let original_from = if !msg.from_name.trim().is_empty() && !msg.from_email.trim().is_empty() {
+                    format!("{} <{}>", msg.from_name.trim(), msg.from_email.trim())
+                } else if !msg.from_email.trim().is_empty() {
+                    msg.from_email.clone()
+                } else {
+                    msg.from_name.clone()
+                };
+                let original_body = rich
+                    .map(|r| r.text.as_str())
+                    .or(open_body)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(msg.snippet.as_str())
+                    .to_string();
+                let subject = msg.subject.clone();
+                let original_date = msg.at;
+                let acct_email = msg.account.clone();
+                if let Some(acct) = self
+                    .st
+                    .mail_accounts()
+                    .into_iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&acct_email))
+                    .or_else(|| self.st.mail_accounts().into_iter().next())
+                {
+                    self.st.mail.forward_sending = true;
+                    self.st.mail.forward_status = None;
+                    smooth_platform::mail::send_forward_async(
+                        acct,
+                        uid,
+                        to,
+                        subject,
+                        original_from,
+                        original_date,
+                        original_body,
+                        note,
+                        self.link.post(crate::jobs::Msg::Mail),
+                    );
+                    self.dirty |= topic::MAIL | topic::VIEW;
+                }
+            }
+            Act::MailUnsubscribe(uid) => {
+                if self.st.mail.unsubscribing {
+                    return;
+                }
+                let rich = self.st.mail.open_rich.as_ref().filter(|(u, _)| *u == uid).map(|(_, r)| r).cloned();
+                let Some(rich) = rich else { return };
+                if rich.list_unsubscribe_url.is_none() && rich.list_unsubscribe_mailto.is_none() {
+                    return;
+                }
+                let acct_email = self
+                    .st
+                    .mail
+                    .messages
+                    .iter()
+                    .find(|m| m.uid == uid)
+                    .or_else(|| self.st.mail.messages_by_folder.values().flatten().find(|m| m.uid == uid))
+                    .map(|m| m.account.clone())
+                    .unwrap_or_default();
+                if let Some(acct) = self
+                    .st
+                    .mail_accounts()
+                    .into_iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&acct_email))
+                    .or_else(|| self.st.mail_accounts().into_iter().next())
+                {
+                    self.st.mail.unsubscribing = true;
+                    self.st.mail.unsub_status = None;
+                    smooth_platform::mail::unsubscribe_async(
+                        acct,
+                        uid,
+                        rich.list_unsubscribe_url,
+                        rich.list_unsubscribe_mailto,
+                        rich.list_unsubscribe_post,
+                        self.link.post(crate::jobs::Msg::Mail),
+                    );
+                    self.dirty |= topic::MAIL | topic::VIEW;
+                }
+            }
+            Act::MuteNotify(aumid) => {
+                if !aumid.is_empty() {
+                    self.set(|c| {
+                        if !c.alerts.muted.contains(&aumid) {
+                            c.alerts.muted.push(aumid);
+                        }
+                    });
+                }
+                if let Some(t) = self.st.toast.take() {
+                    if t.note.id != 0 {
+                        self.dismiss(t.note.id);
+                    }
+                }
+                self.dirty |= topic::NOTES;
+            }
+            Act::Paste(id) => self.paste(id),
+            Act::StashCopy(id) => self.copy_item(id),
+            Act::Sort(s) => self.sort_clips(s),
+            Act::Edit(p) => self.draw_on(p),
+            Act::StashPin(id) => {
+                if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
+                    i.pinned ^= true;
+                }
+                self.forget_pictures(vec![]);
+            }
+            Act::StashDelete(id) => {
+                let gone = self.st.stash.remove(id);
+                self.forget_pictures(gone);
+            }
+            Act::StashClear => {
+                let gone = self.st.stash.clear();
+                self.st.clips_selecting = false;
+                self.st.clips_selected.clear();
+                self.forget_pictures(gone);
+                self.st.clip_history.clear_unpinned_async();
+            }
+            Act::ClipsToggleSelectMode => {
+                self.st.clips_selecting ^= true;
+                if !self.st.clips_selecting {
+                    self.st.clips_selected.clear();
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::ClipsToggleSelect(id) => {
+                if !self.st.clips_selected.remove(&id) {
+                    self.st.clips_selected.insert(id);
+                    self.st.clips_selecting = true;
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::ClipsSelectAll => {
+                let visible = self.st.clips.clone();
+                let all_selected = !visible.is_empty() && visible.iter().all(|id| self.st.clips_selected.contains(id));
+                self.st.clips_selected.clear();
+                if !all_selected {
+                    self.st.clips_selecting = true;
+                    for id in visible {
+                        self.st.clips_selected.insert(id);
+                    }
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::ClipsDelete(id) => {
+                self.st.clips_selected.remove(&id);
+                let gone = self.st.stash.remove(id);
+                self.st.clip_history.delete_async(id);
+                self.forget_pictures(gone);
+            }
+            Act::ClipsDeleteSelected => {
+                let ids: Vec<u64> = self.st.clips_selected.drain().collect();
+                self.st.clips_selecting = false;
+                if !ids.is_empty() {
+                    let mut gone = Vec::new();
+                    for id in ids {
+                        gone.extend(self.st.stash.remove(id));
+                        self.st.clip_history.delete_async(id);
+                    }
+                    self.forget_pictures(gone);
+                } else {
+                    self.dirty |= topic::LISTS | topic::VIEW;
+                }
+            }
+            Act::ClipPin(id) => {
+                self.st.clip_history.toggle_pin_async(id);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::ClipCopy(id) => {
+                if self.st.clip_history.copy_to_clipboard(self.link_host(), id) {
+                    self.close(true);
+                    self.say(tr("Copied"), "");
+                }
+            }
+            Act::ClipPaste(id) => {
+                let prev = self.before();
+                self.close(false);
+                let _ = self.st.clip_history.paste_item(self.link_host(), id, prev);
+            }
+            Act::ClipDelete(id) => {
+                self.st.clip_history.delete_async(id);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::ClipClear => {
+                self.st.clip_history.clear_unpinned_async();
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::TodoDone(i) => {
+                if let Some(t) = self.st.todos.get_mut(i) {
+                    t.done ^= true;
+                }
+                self.todos_changed();
+            }
+            Act::TodoDelete(i) => {
+                if i < self.st.todos.len() {
+                    self.st.todos.remove(i);
+                }
+                self.todos_changed();
+            }
+            Act::Agent(id) => {
+                if self.st.toast.as_ref().is_some_and(|t| t.to == To::Thread(id.clone())) {
+                    self.st.toast = None;
+                    self.dirty |= topic::NOTES;
+                }
+                if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
+                    self.act(Act::Url(link), at);
+                }
+            }
+            Act::NoteOpen(id) => {
+                // 1. Screenshot toast: open the saved image directly.
+                if let Some(shot_id) = self.st.toast.as_ref().filter(|t| t.note.id == id).and_then(|t| t.shot_id) {
+                    self.act(Act::OpenShot(shot_id), at);
+                    return;
+                }
+                let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
+                self.dismiss(id);
+                if let Some(n) = note {
+                    // 2. Smooth Mail notification: jump straight into Smooth Mail to that exact message.
+                    if let Some(m) = self.st.mail.messages.iter().find(|m| {
+                        n.app.eq_ignore_ascii_case("Mail")
+                            && ((!n.title.is_empty() && (m.from_name.eq_ignore_ascii_case(&n.title) || m.subject.eq_ignore_ascii_case(&n.title)))
+                                || (!n.body.is_empty() && m.subject.eq_ignore_ascii_case(&n.body)))
+                    }) {
+                        let (acct, uid) = (m.account.clone(), m.uid);
+                        self.act(Act::MailOpenAccount(acct, uid), at);
+                        return;
+                    }
+                    // 3. Precise Windows notification activation (matches sender/conversation window, then app window, then AUMID launch).
+                    self.expect();
+                    self.close(false);
+                    util::thread("activate-note", move || {
+                        let _ = notify::activate_note(&n);
+                    });
+                }
+            }
+            Act::ToggleNoteGroup(key) => {
+                if !self.st.expanded_note_groups.remove(&key) {
+                    self.st.expanded_note_groups.insert(key);
+                }
+                self.dirty |= topic::NOTES | topic::VIEW;
+            }
+            Act::NotifyReplyOpen(note_id) => {
+                let note = self
+                    .st
+                    .notes
+                    .iter()
+                    .find(|n| n.id == note_id)
+                    .or_else(|| self.st.toast.as_ref().filter(|t| t.note.id == note_id).map(|t| &t.note))
+                    .cloned();
+                if let Some(n) = note {
+                    let thread_key = State::note_thread_key(&n);
+                    self.st.reply_target = Some(ReplyTarget {
+                        note_id: n.id,
+                        thread_key,
+                        app: n.app.clone(),
+                        title: n.title.clone(),
+                    });
+                    self.st.reply_sending = false;
+                    self.st.reply_status = None;
+                    self.st.drafts.insert(Field::NotifyReply, TextBox::default());
+                    self.set_field(Some(Field::NotifyReply));
+                    if !self.run.hands_off {
+                        if let Some(h) = self.screen(at.monitor).map(|s| s.input) {
+                            let front = wins::foreground();
+                            if !self.screens.iter().any(|s| s.input == front) {
+                                self.before = front;
+                            }
+                            crate::win::focus_edit(h, true);
+                        }
+                    }
+                    self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
+                }
+            }
+            Act::NotifyReplyCancel => {
+                self.st.reply_target = None;
+                self.st.reply_sending = false;
+                self.st.reply_status = None;
+                self.st.drafts.remove(&Field::NotifyReply);
+                if self.st.field == Some(Field::NotifyReply) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
+            }
+            Act::NotifyReplySend => {
+                let text = self.st.draft(Field::NotifyReply).trim().to_string();
+                let Some(target) = self.st.reply_target.clone() else { return };
+                if text.is_empty() || self.st.reply_sending {
+                    return;
+                }
+                let note = self
+                    .st
+                    .notes
+                    .iter()
+                    .find(|n| n.id == target.note_id)
+                    .or_else(|| self.st.toast.as_ref().filter(|t| t.note.id == target.note_id).map(|t| &t.note))
+                    .cloned();
+                if let Some(n) = note {
+                    // Optimistic 0 ms append scoped strictly to this exact conversation's thread key.
+                    self.st.record_thread_reply_optimistic(&n, text.clone(), util::now());
+                    self.st.drafts.insert(Field::NotifyReply, TextBox::default());
+                    self.st.reply_sending = true;
+                    self.st.reply_status = Some(tr("Sending…").into());
+                    notify::send_reply_async(n, target.thread_key, text, self.link.post(crate::jobs::Msg::ReplyResult));
+                    self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
+                }
+            }
+            Act::NoteDismiss(id) => self.dismiss(id),
+            Act::NotesClear => {
+                self.to.notes(notify::Cmd::Clear);
+                self.st.notes.clear();
+                self.st.expanded_note_groups.clear();
+                self.st.reply_target = None;
+                self.st.toast = None;
+                self.st.toast_queue.clear();
+                self.dirty |= topic::NOTES;
+            }
+            Act::CopyCode => {
+                if let Some(c) = self.st.code.clone() {
+                    if self.copy(&c.digits) {
+                        let now = Instant::now();
+                        self.st.code = Some(Code {
+                            copied: true,
+                            copied_at: Some(now),
+                            compact: c.compact,
+                            until: now + Duration::from_millis(3800),
+                            ..c
+                        });
+                        self.dirty |= topic::PILL;
+                    }
+                }
+            }
+
+            Act::Day(d) | Act::SelectDay(d) => {
+                self.st.day = d;
+                self.st.selected_day = d;
+                self.dirty |= topic::VIEW | topic::AGENDA;
+            }
+            Act::Month => {
+                self.st.month ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::EventDelete(i) => {
+                if i < self.st.own.len() {
+                    self.st.own.remove(i);
+                }
+                self.events_changed();
+            }
+            Act::Field(f) => self.set_field(Some(f)),
+            Act::Submit(f) => self.submit(f),
+            Act::Result(i) => {
+                if let Some(h) = self.st.results.get(i).cloned() {
+                    self.act(h.act, at);
+                }
+            }
+
+            Act::Session(s) => {
+                self.close(false);
+                self.save_sync();
+                match s {
+                    Session::Lock => util::session::lock(),
+                    Session::Sleep => util::session::sleep(),
+                    Session::SignOut => util::session::sign_out(),
+                    Session::Restart => util::session::restart(),
+                    Session::ShutDown => util::session::shut_down(),
+                }
+            }
+
+            Act::Wifi(on) => {
+                self.st.net.wifi = Some(on);
+                let _ = self.to.net.send(net::Cmd::WifiPower(on));
+                if on {
+                    self.after(Tick::Rescan, 0);
+                }
+                self.dirty |= topic::NET;
+            }
+            Act::RefreshWifi => self.after(Tick::Rescan, 0),
+            Act::Bluetooth(on) => {
+                self.st.net.bluetooth = Some(on);
+                let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
+                self.dirty |= topic::NET;
+            }
+            Act::Connect(ssid, ask) => {
+                if ask {
+                    self.st.drafts.insert(Field::WifiPassword, TextBox::default());
+                    self.st.wifi_ask = Some(ssid);
+                    self.set_field(Some(Field::WifiPassword));
+                    self.dirty |= topic::VIEW;
+                } else {
+                    self.st.wifi_ask = None;
+                    let _ = self.to.net.send(net::Cmd::Connect(ssid, None));
+                }
+            }
+            Act::Disconnect => {
+                let _ = self.to.net.send(net::Cmd::Disconnect);
+            }
+            Act::Output(id) => {
+                self.st.sound.device.clone_from(&id);
+                let _ = self.to.audio.send(audio::Cmd::Device(id));
+                self.dirty |= topic::SOUND;
+            }
+            Act::Mixer => {
+                self.st.mixer ^= true;
+                let _ = self.to.audio.send(audio::Cmd::Watch(self.st.mixer));
+                self.dirty |= topic::SOUND | topic::VIEW;
+            }
+            Act::Mute => {
+                self.st.sound.muted ^= true;
+                let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                self.dirty |= topic::SOUND;
+            }
+            Act::MuteApp(exe, on) => {
+                for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
+                    s.muted = on;
+                }
+                let _ = self.to.audio.send(audio::Cmd::SessionMute(exe, on));
+                self.dirty |= topic::SOUND;
+            }
+            Act::Mode(m) => {
+                self.st.mode = Some(m);
+                self.send_power(power::Pick::Mode(m));
+                self.dirty |= topic::POWER;
+            }
+            Act::Plan(id) => {
+                self.st.plans.iter_mut().for_each(|p| p.active = p.id == id);
+                self.send_power(power::Pick::Plan(id));
+                self.dirty |= topic::POWER;
+            }
+
+            Act::Tray(i) => {
+                let again = self.tray_click.take().is_some_and(|(k, t)| k == i && t.elapsed() < tray::double_click_time());
+                if !again {
+                    self.tray_click = Some((i, Instant::now()));
+                    self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
+                }
+                self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
+            }
+            Act::TrayMenu(i) => self.open_menu(What::Menu(Menu::TrayApp(i)), at.monitor, at.x, at.y),
+
+            Act::Wallpaper(p) => util::thread("set wallpaper", move || {
+                wallpaper::set(&p);
+            }),
+            Act::ScreenDay(d) => {
+                self.st.screen_day = d.clamp(-59, 0);
+                self.dirty |= topic::VIEW | topic::SCREEN;
+            }
+            Act::Url(u) => {
+                self.expect();
+                self.close(false);
+                let shot = u.starts_with("ms-screenclip:");
+                if shot {
+                    smooth_platform::keys::mark_snip();
+                }
+                util::thread("open", move || {
+                    if shot {
+                        // Our own panel should not be in the picture.
+                        std::thread::sleep(Duration::from_millis(350));
+                        smooth_platform::keys::mark_snip();
+                    }
+                    util::open(&u);
+                });
+            }
+            Act::Reveal(p) => {
+                self.expect();
+                self.close(false);
+                util::thread("open", move || util::reveal(&p));
+            }
+            Act::Copy(t) => {
+                if self.copy(&t) {
+                    self.close(true);
+                    self.say(tr("Copied"), &t);
+                }
+            }
+            Act::Town(t) => {
+                self.st.drafts.insert(Field::Town, TextBox::default());
+                self.set_field(None);
+                self.set(|c| c.weather.town = Some(t));
+            }
+            Act::RefreshWeather => {
+                jobs::weather(&self.link, self.st.cfg.weather.town.as_ref());
+            }
+            Act::Set(f) => self.set(|c| f(c)),
+            Act::ThemeTarget(part) => {
+                self.st.theme_target = part;
+                self.dirty |= topic::VIEW;
+            }
+            Act::SetTheme(part, theme) => {
+                self.set(|c| c.look.set_theme(part, theme));
+            }
+            Act::SetThemeGlobal(theme) => {
+                self.st.theme_target = smooth_core::config::ThemePart::Everywhere;
+                self.set(|c| c.look.set_theme(smooth_core::config::ThemePart::Everywhere, theme));
+            }
+            Act::ResetPartTheme(part) => {
+                self.set(|c| c.look.reset_part(part));
+            }
+            Act::SetMusicStyle(style) => {
+                self.set(|c| c.look.music_style = style);
+            }
+            Act::SelectSettingsPanel(key) => {
+                self.st.settings_panel_pick = key;
+                self.dirty |= topic::VIEW;
+            }
+            Act::SetPanelStyle(panel_key, style) => {
+                self.set(|c| c.look.set_panel_style(&panel_key, style));
+            }
+            Act::ApplyWallpaperPreset(preset) => {
+                let accent = self
+                    .st
+                    .cfg
+                    .look
+                    .wallpaper
+                    .color
+                    .as_deref()
+                    .and_then(smooth_core::color::Color::parse)
+                    .or(Some(self.st.pal.accent));
+                let preset_id = preset.id().to_string();
+                self.set(|c| c.look.wallpaper.preset = Some(preset_id));
+                let link = self.link.clone();
+                util::thread("wall-apply", move || {
+                    let _ = wallpaper::backup_original_wallpaper();
+                    let _ = wallpaper::apply_preset(preset, accent);
+                    link.send(crate::jobs::Msg::WallpaperRestored(wallpaper::has_original_wallpaper()));
+                });
+            }
+            Act::SetWallpaperAccent(hex) => {
+                let clean = hex.filter(|s| !s.is_empty() && smooth_core::color::Color::parse(s).is_some());
+                let accent = clean.as_deref().and_then(smooth_core::color::Color::parse).or(Some(self.st.pal.accent));
+                let active_preset = self.st.cfg.look.wallpaper.preset.as_deref().and_then(wallpaper::Preset::from_id);
+                // Evict stale procedural previews so Settings -> Wallpaper immediately re-renders with the new accent.
+                self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::WALL_PRESET));
+                self.set(|c| c.look.wallpaper.color = clean);
+                if let Some(preset) = active_preset {
+                    let link = self.link.clone();
+                    util::thread("wall-recolor", move || {
+                        let _ = wallpaper::apply_preset(preset, accent);
+                        link.send(crate::jobs::Msg::WallpaperRestored(wallpaper::has_original_wallpaper()));
+                    });
+                }
+            }
+            Act::RestoreWallpaper => {
+                self.set(|c| c.look.wallpaper.preset = None);
+                let link = self.link.clone();
+                util::thread("wall-restore", move || {
+                    let _ = wallpaper::restore_original_wallpaper();
+                    link.send(crate::jobs::Msg::WallpaperRestored(wallpaper::has_original_wallpaper()));
+                });
+            }
+            Act::Autostart(on) => {
+                if let Err(e) = crate::install::set_autostart(on) {
+                    self.say(tr("That did not work"), &e.message());
+                }
+                self.st.autostart = crate::install::autostart();
+                self.dirty |= topic::VIEW;
+            }
+            Act::Claude(to) => {
+                let done = if to == Claude::Code { crate::install::claude_setup() } else { crate::install::claude_undo() };
+                match &done {
+                    Ok(()) if to == Claude::Code => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
+                    Ok(()) => {}
+                    Err(e) => self.say(tr("That did not work"), e),
+                }
+                if done.is_ok() || to == Claude::Off {
+                    self.set(|c| c.ai.claude = to != Claude::Off);
+                }
+                self.after(Tick::Limits, 0);
+                self.st.claude_ready = crate::install::claude_ready();
+                self.dirty |= topic::VIEW | topic::LIMITS;
+            }
+            Act::LookForUpdate => self.look_for_update(),
+            Act::Update => {
+                if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
+                    self.st.update.stage = Stage::Fetching(0.0);
+                    self.dirty |= topic::UPDATE | topic::PILL;
+                    crate::update::fetch(&self.link, r, self.run.trial);
+                }
+            }
+            Act::UpdateDismiss => self.dismiss_update(),
+            Act::ChangelogOpen => self.open(What::Changelog, Some(at.monitor), None),
+            Act::ChangelogDismiss => {
+                self.dismiss_changelog();
+                if self.panel() == Some(&What::Changelog) {
+                    self.close(true);
+                }
+            }
+            Act::ColorPicker => {
+                self.close(false);
+                crate::pick::colour(&self.link);
+            }
+            Act::Quit => self.quit(),
+            Act::RestartExplorer => util::thread("explorer", || {
+                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
+                pids.dedup();
+                for p in pids {
+                    wins::end(p);
+                }
+                // Windows usually starts it again by itself.
+                std::thread::sleep(Duration::from_secs(3));
+                if taskbar::explorer_bars().is_empty() {
+                    util::run("explorer.exe", "", false);
+                }
+            }),
+        }
+    }
+
+    fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
+        self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
+    }
+    /// A click on an app: start it, bring it forward, put it away, or go to its next window.
+    fn app(&mut self, id: &str, monitor: isize) {
+        let w = self.windows_of(id, monitor);
+        let front = w.iter().position(|h| *h == self.st.active);
+        let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
+        let Some(first) = w.first().copied() else {
+            return self.launch(id.to_string(), false);
+        };
+        match front.filter(|_| !away) {
+            Some(i) if w.len() == 1 => {
+                self.close(false);
+                self.animate_app_window(id, w[i], monitor, false);
+                self.poke(id, Poke::Dip);
+                wins::minimize(w[i]);
+            }
+            Some(_) => {
+                let target = *w.last().unwrap();
+                let was_min = self.st.wins.iter().any(|x| x.hwnd == target && x.minimized);
+                self.close(false);
+                self.poke(id, Poke::Hop(STEP));
+                if was_min && self.animate_app_window(id, target, monitor, true) {
+                    self.pending_activate = Some((target, Instant::now() + Duration::from_millis(115)));
+                    self.later(Tick::Activate, 115);
+                } else {
+                    // The one at the very back comes next, so clicking again goes through all of them.
+                    wins::activate(target);
+                }
+            }
+            None => {
+                let was_min = self.st.wins.iter().any(|x| x.hwnd == first && x.minimized);
+                self.close(false);
+                self.poke(id, Poke::Hop(STEP));
+                if was_min && self.animate_app_window(id, first, monitor, true) {
+                    self.pending_activate = Some((first, Instant::now() + Duration::from_millis(115)));
+                    self.later(Tick::Activate, 115);
+                } else {
+                    wins::activate(first);
+                }
+            }
+        }
+    }
+    fn launch(&mut self, id: String, admin: bool) {
+        self.expect();
+        self.close(false);
+        self.starts(&id);
+        util::thread("launch", move || {
+            apps::launch(&id, admin);
+        });
+    }
+    fn timer(&mut self, secs: i64, focus: bool) {
+        self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
+        self.cancel(Tick::Second);
+        self.dirty |= topic::TIMER;
+        if self.panel() == Some(&What::Start) {
+            self.close(true);
+        }
+    }
+    fn dismiss(&mut self, id: u32) {
+        if id != 0 {
+            self.to.notes(notify::Cmd::Remove(id));
+            self.st.notes.retain(|n| n.id != id);
+        }
+        self.st.toast_queue.retain(|t| t.note.id != id || id == 0);
+        if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
+            self.advance_toast();
+        }
+        self.dirty |= topic::NOTES | topic::PILL;
+    }
+    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
+        // Keyboard users can have their pointer on an entirely different monitor.
+        if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
+            let point = |x: f32, y: f32| (screen.m.x + (x * screen.scale).round() as i32, screen.m.y + (y * screen.scale).round() as i32);
+            let (x, y) = point(at.x, at.y);
+            let ((left, top), (right, bottom)) = (point(at.from.x, at.from.y), point(at.from.right(), at.from.bottom()));
+            // Some programs open their menu with the left button too.
+            if c == tray::Click::Right || self.shown.panel.is_none() {
+                self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
+            }
+            tray::click(&t, c, x, y, RECT { left, top, right, bottom });
+        }
+    }
+    pub fn copy(&self, t: &str) -> bool {
+        // Automatic checks leave the user's clipboard alone.
+        if self.run.hands_off {
+            return true;
+        }
+        clipboard::write(self.link_host(), &clipboard::Clip::Text(t.into()))
+    }
+    fn todos_changed(&mut self) {
+        self.unsaved.todos = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::LISTS;
+    }
+    fn events_changed(&mut self) {
+        self.unsaved.own = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::AGENDA;
+    }
+    pub fn notes_changed(&mut self) {
+        self.unsaved.notes = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::LISTS | topic::VIEW;
+    }
+    pub fn habits_changed(&mut self) {
+        self.unsaved.habits = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::LISTS | topic::VIEW;
+    }
+    pub fn run_space(&mut self, idx: usize, monitor: isize) {
+        let Some(space) = self.st.cfg.spaces.items.get(idx).cloned() else { return };
+        let Some(screen) = self.screen(monitor).or_else(|| self.screens.first()) else { return };
+        let m = screen.m.clone();
+        let bar_h = if self.st.cfg.bar.hide == Hide::Never { (crate::layout::strip(&self.st) * screen.scale).round() as i32 } else { 0 };
+        let work = match self.st.cfg.bar.edge {
+            Edge::Bottom => rect(m.x as f32, m.y as f32, m.w as f32, (m.h - bar_h).max(200) as f32),
+            Edge::Top => rect(m.x as f32, (m.y + bar_h) as f32, m.w as f32, (m.h - bar_h).max(200) as f32),
+        };
+        if space.dnd {
+            if self.space_dnd_prev.is_none() {
+                self.space_dnd_prev = Some(self.st.cfg.alerts.do_not_disturb);
+            }
+            if !self.st.cfg.alerts.do_not_disturb {
+                self.set(|c| c.alerts.do_not_disturb = true);
+            }
+        }
+        self.st.active_space = Some(space.id.clone());
+        let targets: Vec<wins::SpaceTarget> = space
+            .apps
+            .iter()
+            .map(|a| {
+                let exe = self
+                    .st
+                    .app(&a.target)
+                    .map(|app| app.target.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| if a.target.contains(":\\") { a.target.clone() } else { String::new() });
+                wins::SpaceTarget {
+                    target: a.target.clone(),
+                    exe,
+                    bounds: a.bounds.map(|[x, y, w, h]| rect(x, y, w, h)),
+                }
+            })
+            .collect();
+        let layout = match space.layout {
+            SpaceLayout::Free => wins::SpaceLayout::Free,
+            SpaceLayout::Halves => wins::SpaceLayout::Halves,
+            SpaceLayout::Focus => wins::SpaceLayout::Focus,
+            SpaceLayout::Thirds => wins::SpaceLayout::Thirds,
+            SpaceLayout::Grid => wins::SpaceLayout::Grid,
+        };
+        let all_at_once = space.all_at_once;
+        let keep_open = space.keep_open;
+        self.expect();
+        self.close(false);
+        self.dirty |= topic::VIEW;
+        if !targets.is_empty() {
+            util::thread("space-run", move || {
+                let _ = wins::launch_space(&targets, layout, work, all_at_once, keep_open);
+            });
+            self.after(Tick::Windows, 500);
+            self.after(Tick::Windows, 1600);
+        }
+    }
+    fn trigger_group_pop(&mut self, key: String) {
+        self.st.group_pop_seq = self.st.group_pop_seq.wrapping_add(1).max(1);
+        self.st.group_pop = Some((key, Instant::now() + Duration::from_millis(420)));
+    }
+    pub fn apply_start_drop(&mut self, app_id: String, from_group: Option<String>, target: StartDrop) {
+        let mut pins = crate::views::start::pinned(&self.st);
+        let mut groups = self.st.cfg.bar.start_groups.clone();
+        let tiles = self.st.start_tile_rects.borrow().clone();
+        let mut popped_key: Option<String> = None;
+
+        // Helper: remove `app_id` from a group and auto-dissolve groups with <= 1 remaining app.
+        let remove_from_group = |groups: &mut Vec<smooth_core::config::AppGroup>, pins: &mut Vec<String>, gid: &str, app: &str| -> bool {
+            let mut dissolved = false;
+            if let Some(pos) = groups.iter().position(|g| g.id == gid) {
+                groups[pos].apps.retain(|a| a != app);
+                if groups[pos].apps.len() <= 1 {
+                    let leftover = groups.remove(pos).apps;
+                    for a in leftover {
+                        if !pins.contains(&a) {
+                            pins.push(a);
+                        }
+                    }
+                    dissolved = true;
+                }
+            }
+            dissolved
+        };
+
+        match target {
+            StartDrop::PullOutOfGroup(gid) => {
+                let effective = if gid.is_empty() { from_group.as_deref().unwrap_or("") } else { gid.as_str() };
+                let dissolved = remove_from_group(&mut groups, &mut pins, effective, &app_id);
+                popped_key = Some(app_id.clone());
+                if !pins.contains(&app_id) {
+                    pins.push(app_id);
+                }
+                if dissolved && self.st.open_group.as_deref() == Some(effective) {
+                    self.st.open_group = None;
+                }
+            }
+            StartDrop::StackOn(idx) => {
+                let Some((target_id, is_group, _)) = tiles.get(idx).cloned() else { return };
+                if !is_group && target_id == app_id {
+                    return;
+                }
+                if let Some(gid) = from_group.as_deref() {
+                    if is_group && gid == target_id {
+                        return;
+                    }
+                    if remove_from_group(&mut groups, &mut pins, gid, &app_id) && self.st.open_group.as_deref() == Some(gid) {
+                        self.st.open_group = None;
+                    }
+                }
+                pins.retain(|p| p != &app_id);
+                if is_group {
+                    if let Some(g) = groups.iter_mut().find(|g| g.id == target_id) {
+                        if !g.apps.contains(&app_id) {
+                            g.apps.push(app_id);
+                        }
+                    }
+                    popped_key = Some(target_id);
+                } else {
+                    pins.retain(|p| p != &target_id);
+                    let id = format!("grp-{}", util::now());
+                    popped_key = Some(id.clone());
+                    groups.push(smooth_core::config::AppGroup {
+                        id,
+                        name: tr("New group").into(),
+                        apps: vec![target_id, app_id],
+                    });
+                }
+            }
+            StartDrop::Reorder(idx) => {
+                if let Some(gid) = from_group.as_deref() {
+                    if remove_from_group(&mut groups, &mut pins, gid, &app_id) && self.st.open_group.as_deref() == Some(gid) {
+                        self.st.open_group = None;
+                    }
+                }
+                let group_count = groups.len();
+                let pin_idx = idx.saturating_sub(group_count).min(pins.len());
+                if let Some(cur) = pins.iter().position(|p| p == &app_id) {
+                    let to = pin_idx.min(pins.len().saturating_sub(1));
+                    if cur != to {
+                        smooth_core::layout::move_item(&mut pins, cur, to);
+                    }
+                } else {
+                    pins.insert(pin_idx.min(pins.len()), app_id);
+                }
+            }
+        }
+        if let Some(key) = popped_key {
+            self.trigger_group_pop(key);
+        }
+        self.set(|c| {
+            c.bar.start_pins = Some(pins);
+            c.bar.start_groups = groups;
+        });
+        self.dirty |= topic::VIEW;
+    }
+    pub fn end_space(&mut self) {
+        self.st.active_space = None;
+        if let Some(prev) = self.space_dnd_prev.take() {
+            self.set(|c| c.alerts.do_not_disturb = prev);
+        }
+        self.dirty |= topic::VIEW;
+    }
+    pub fn load_note_drafts(&mut self) {
+        let (title, body) = self
+            .st
+            .active_note
+            .and_then(|id| self.st.quick_notes.iter().find(|n| n.id == id))
+            .map_or_else(Default::default, |n| (n.title.clone(), n.body.clone()));
+        self.st.drafts.insert(Field::NoteTitle, TextBox::new(&title));
+        self.st.drafts.insert(Field::NoteBody, TextBox::new(&body));
+    }
+    pub fn sync_active_note(&mut self) {
+        let title = self.st.draft(Field::NoteTitle).to_string();
+        let body = self.st.draft(Field::NoteBody).to_string();
+        if self.st.active_note.is_none() {
+            if title.trim().is_empty() && body.trim().is_empty() {
+                return;
+            }
+            let next_id = self.st.quick_notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+            self.st.quick_notes.insert(0, QuickNote { id: next_id, title, body, updated: util::now() });
+            self.st.active_note = Some(next_id);
+            self.notes_changed();
+            return;
+        }
+        let Some(id) = self.st.active_note else { return };
+        if let Some(n) = self.st.quick_notes.iter_mut().find(|n| n.id == id) {
+            if n.title != title || n.body != body {
+                n.title = title;
+                n.body = body;
+                n.updated = util::now();
+                self.notes_changed();
+            }
+        }
+    }
+
+    /// Enter in a field, or the button next to it.
+    pub fn submit(&mut self, f: Field) {
+        let text = self.st.draft(f).trim().to_string();
+        let clear = |a: &mut App| {
+            a.st.drafts.insert(f, TextBox::default());
+            a.dirty |= topic::EDIT;
+        };
+        match f {
+            Field::Search | Field::Filter | Field::Clips => {}
+            Field::Todo | Field::Agenda => {
+                let today = self.st.today();
+                // On another day's page a day has to be named only to mean a different one.
+                let page = if f == Field::Agenda { self.st.day } else { today };
+                let Some(e) = quickadd::parse(&text, today, page) else { return };
+                let day = e.day;
+                match (f, e.minutes) {
+                    (Field::Todo, None) => {
+                        let next_id = self.st.todos.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                        self.st.todos.push(Todo { id: next_id, text: e.title, done: false, day });
+                        self.todos_changed();
+                    }
+                    (_, m) => {
+                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
+                        self.events_changed();
+                        if f == Field::Todo {
+                            self.st.day = day;
+                        }
+                    }
+                }
+                clear(self);
+            }
+            Field::Timer => {
+                if let Some(s) = quickadd::duration(&text) {
+                    clear(self);
+                    self.set_field(None);
+                    self.timer(s, false);
+                }
+            }
+            Field::WifiPassword => {
+                if let Some(ssid) = self.st.wifi_ask.take() {
+                    let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(self.st.draft(f).to_string())));
+                }
+                clear(self);
+                self.set_field(None);
+                self.dirty |= topic::VIEW;
+            }
+            Field::Town => {
+                if let Some(t) = self.st.towns.first().cloned() {
+                    clear(self);
+                    self.set_field(None);
+                    self.set(|c| c.weather.town = Some(t));
+                }
+            }
+            Field::Calendar => {
+                let url = text.replacen("webcal://", "https://", 1);
+                if url.starts_with("http://") {
+                    self.say(tr("Only addresses that start with https:// work"), "");
+                } else if url.starts_with("https://") {
+                    clear(self);
+                    self.set_field(None);
+                    self.set(|c| {
+                        if !c.feeds.calendars.contains(&url) {
+                            c.feeds.calendars.push(url)
+                        }
+                    });
+                }
+            }
+            Field::Limits => {
+                // Explorer copies paths in quotes.
+                let from = text.trim().trim_matches('"').to_string();
+                if from.starts_with("http://") {
+                    self.say(tr("Only addresses that start with https:// work"), "");
+                } else if from.starts_with("https://") || std::path::Path::new(&from).is_file() {
+                    clear(self);
+                    self.set_field(None);
+                    self.set(|c| {
+                        if !c.ai.sources.contains(&from) {
+                            c.ai.sources.push(from)
+                        }
+                    });
+                } else if !from.is_empty() {
+                    self.say(tr("There is no such file"), &from);
+                }
+            }
+            Field::Convert => {
+                let at = self.keyboard();
+                self.act(Act::ConvertCopy, at);
+            }
+            Field::NoteTitle => {
+                self.sync_active_note();
+                self.set_field(Some(Field::NoteBody));
+            }
+            Field::NoteBody => {
+                self.st.drafts.entry(Field::NoteBody).or_default().insert_newline();
+                self.sync_active_note();
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Field::MailEmail => {
+                let email = self.st.draft(Field::MailEmail).trim().to_string();
+                if !email.is_empty() && self.st.mail.provider.is_none() {
+                    self.st.mail.provider = Some(smooth_platform::mail::Provider::infer(&email));
+                }
+                self.set_field(Some(Field::MailPassword));
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
+            Field::MailPassword | Field::MailHost | Field::MailPort => {
+                self.mail_connect();
+            }
+            Field::SpaceName => {
+                let at = self.keyboard();
+                self.act(Act::SpaceDraftSave, at);
+            }
+            Field::SpaceApp => {
+                if !text.is_empty() {
+                    let target = smooth_core::search::as_url(&text).unwrap_or_else(|| text.clone());
+                    clear(self);
+                    let at = self.keyboard();
+                    self.act(Act::SpaceDraftToggleApp(target), at);
+                }
+            }
+            Field::Habit => {
+                if !text.is_empty() {
+                    clear(self);
+                    let at = self.keyboard();
+                    self.act(Act::HabitAdd(text), at);
+                }
+            }
+            Field::GroupName => {
+                self.set_field(None);
+            }
+            Field::NotifyReply => {
+                let at = self.keyboard();
+                self.act(Act::NotifyReplySend, at);
+            }
+            Field::MailReply => {
+                let at = self.keyboard();
+                self.act(Act::MailReplySend, at);
+            }
+            Field::MailForwardTo => {
+                self.set_field(Some(Field::MailForwardNote));
+                self.dirty |= topic::MAIL | topic::EDIT;
+            }
+            Field::MailForwardNote => {
+                let at = self.keyboard();
+                self.act(Act::MailForwardSend, at);
+            }
+            Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch => self.set_field(None),
+        }
+    }
+    /// Fields that hold a setting take effect when they are left.
+    pub fn commit_field(&mut self) {
+        let Some(f) = self.st.field else { return };
+        let t = self.st.draft(f).trim().to_string();
+        match f {
+            Field::Name => self.set(|c| c.general.name = t),
+            Field::Font => self.set(|c| c.look.font = t),
+            Field::Accent => {
+                if t.is_empty() || t.eq_ignore_ascii_case("windows") || smooth_core::color::Color::parse(&t).is_some() {
+                    let v = if t.is_empty() {
+                        String::new()
+                    } else if t.eq_ignore_ascii_case("windows") {
+                        "windows".into()
+                    } else {
+                        smooth_core::color::Color::parse(&t).map_or_else(String::new, |c| c.hex())
+                    };
+                    self.set(|c| c.look.accent = v);
+                }
+            }
+            Field::NoteTitle | Field::NoteBody => self.sync_active_note(),
+            Field::Github => {
+                // A pasted address of the profile is fine too.
+                let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
+                self.set(|c| c.feeds.github = name)
+            }
+            _ => {}
+        }
+    }
+
+    /// The colour under the pointer, and the click that takes it.
+    pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
+        self.shown.picker = None;
+        self.dirty |= topic::VIEW;
+        let Some((c, x, y, taken)) = p else { return };
+        let hex = c.hex();
+        if taken {
+            self.copy(&hex);
+            self.keep(StashKind::Text(hex.clone()));
+            self.say(tr("Copied"), &hex);
+        } else {
+            self.cursor_tip(hex, x, y);
+        }
+    }
+
+    /// To-dos ticked off before today have done their duty.
+    pub fn tidy(&mut self) {
+        let today = self.st.today();
+        self.st.todos.retain(|t| !(t.done && t.day < today));
+        let old = self.st.now - 90 * 86400;
+        self.st.own.retain(|e| e.start > old);
+    }
+}
+
+fn space_icon_name(icon: SpaceIcon) -> &'static str {
+    match icon {
+        SpaceIcon::Work => "Work",
+        SpaceIcon::Code => "Code",
+        SpaceIcon::Study => "Study",
+        SpaceIcon::Web => "Web",
+        SpaceIcon::Gaming => "Gaming",
+        SpaceIcon::Create => "Create",
+        SpaceIcon::Music => "Music",
+        SpaceIcon::Evening => "Evening",
+    }
+}

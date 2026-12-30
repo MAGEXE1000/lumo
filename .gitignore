@@ -1,0 +1,10 @@
+/target/
+/setup/target/
+/releases/
+/out/
+/dark
+/light
+*.pdb
+*.log
+*.tmp
+

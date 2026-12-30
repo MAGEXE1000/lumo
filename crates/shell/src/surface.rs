@@ -1,0 +1,2188 @@
+//! A piece of glass together with what is in it. Painting happens only here; everything that
+//! moves is handed to the compositor.
+use crate::state::{Field, State, What};
+use crate::ui::{draw_slider_overlay, draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::views;
+use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::parts::{enter_visual, glide, soft_edges, Caret, Countdown, Frame, Lens, Marquee, MoonFill, RingGauge, SliderBar, Wave, WavyBar};
+use smooth_compose::play;
+use smooth_compose::{DustVanish, Entrance, Gfx, Glass, GlassStyle, Layer, Shape};
+use smooth_core::color::Color;
+use smooth_core::config::Edge;
+use smooth_core::{rect, Rect};
+use smooth_motion::{Motion, ScrollSpring, Spring};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::UI::Composition::*;
+use windows_numerics::{Vector2, Vector3};
+
+/// What painting needs to know.
+pub struct Cx<'a> {
+    pub gfx: &'a Rc<Gfx>,
+    pub st: &'a State,
+    pub motion: Motion,
+    pub ctx: Ctx,
+    pub scale: f32,
+    pub lens: &'a Lens,
+}
+
+const TILE: f32 = 480.0;
+/// Where strip `i` begins and how high it is. It ends on a whole pixel, or two strips would share one,
+/// and what is translucent would show a line there.
+fn strip(i: i32, total: f32, k: f32) -> (f32, f32) {
+    let tile = tile(k);
+    let y = i as f32 * tile;
+    // A hair less than whole pixels, as layers round up.
+    (y, (tile - 0.01 / k).min(total - y).max(1.0))
+}
+fn tile(k: f32) -> f32 {
+    (TILE * k).round() / k
+}
+
+pub fn px(r: Rect, k: f32) -> Rect {
+    let (x, y) = ((r.x * k).round(), (r.y * k).round());
+    rect(x, y, (r.right() * k).round() - x, (r.bottom() * k).round() - y)
+}
+
+/// One of the clickable places of a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Chrome(usize),
+    Body(usize),
+}
+
+/// The scrolled part. It is painted in strips, and only the ones near the view exist.
+struct Body {
+    clip: ContainerVisual,
+    scroller: ContainerVisual,
+    sprites_host: ContainerVisual,
+    strips: BTreeMap<i32, Layer>,
+    /// Per-strip view declarations kept in sync with `strips` and merged into `out` so a multi-strip
+    /// scrollable body (`total > TILE`) NEVER overwrites/drops spots or sprites from earlier strips.
+    strip_outs: BTreeMap<i32, Out>,
+    sprites: HashMap<String, Live>,
+    gone: Vec<(ContainerVisual, Visual, Instant)>,
+    dust: Vec<(ContainerVisual, DustVanish, Instant)>,
+    hover: Frame,
+    ring: Option<Frame>,
+    focus: Option<Frame>,
+    caret: Option<Caret>,
+    thumb: SpriteVisual,
+    area: Rect,
+    total: f32,
+    scroll: ScrollSpring,
+    /// Last painted `(from, to)` strip index range so wheel ticks inside painted strips skip D2D repaint.
+    last_range: Option<(i32, i32)>,
+    /// Last time the scrollbar thumb fade animation was restarted (throttled for 120Hz touchpads).
+    thumb_fade_at: Option<Instant>,
+    /// Becomes `true` after the first paint so scroll-revealed strips don't replay open entrance bounces.
+    entered: bool,
+    out: Out,
+}
+
+/// Merge per-strip `Out` declarations in ascending strip order into one unified `Out`,
+/// preserving every unique `Spot`, `Sprite`, `Edit`, and `Thumb` across all active strips
+/// while deduplicating items emitted by multiple strips.
+fn merge_strip_outs(strip_outs: &BTreeMap<i32, Out>) -> Out {
+    let mut merged = Out::default();
+    let mut seen_spots = std::collections::HashSet::<(i32, i32, i32, i32, String)>::new();
+    let mut sprite_idx = HashMap::<String, usize>::new();
+    let mut seen_edits = std::collections::HashSet::<Field>::new();
+    let mut seen_thumbs = std::collections::HashSet::<isize>::new();
+
+    for so in strip_outs.values() {
+        for spot in &so.spots {
+            let key = (
+                (spot.r.x * 4.0).round() as i32,
+                (spot.r.y * 4.0).round() as i32,
+                (spot.r.w * 4.0).round() as i32,
+                (spot.r.h * 4.0).round() as i32,
+                spot.label.clone(),
+            );
+            if seen_spots.insert(key) {
+                merged.spots.push(spot.clone());
+            }
+        }
+        for sprite in &so.sprites {
+            if let Some(&idx) = sprite_idx.get(&sprite.key) {
+                merged.sprites[idx] = sprite.clone();
+            } else {
+                sprite_idx.insert(sprite.key.clone(), merged.sprites.len());
+                merged.sprites.push(sprite.clone());
+            }
+        }
+        for edit in &so.edits {
+            if seen_edits.insert(edit.0) {
+                merged.edits.push(*edit);
+            }
+        }
+        for thumb in &so.thumbs {
+            if seen_thumbs.insert(thumb.source) {
+                merged.thumbs.push(*thumb);
+            }
+        }
+        if so.ring.is_some() {
+            merged.ring = so.ring;
+        }
+        if so.caret.is_some() {
+            merged.caret = so.caret;
+        }
+        if so.wave.is_some() {
+            merged.wave = so.wave;
+        }
+        if so.countdown.is_some() {
+            merged.countdown = so.countdown;
+        }
+        if so.marquee.is_some() {
+            merged.marquee.clone_from(&so.marquee);
+        }
+        if merged.entrance.is_none() && so.entrance.is_some() {
+            merged.entrance = so.entrance;
+        }
+        if so.auto_scroll_y.is_some() {
+            merged.auto_scroll_y = so.auto_scroll_y;
+        }
+    }
+    merged
+}
+
+impl Body {
+    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32) -> Result<Body> {
+        let c = &cx.gfx.compositor;
+        let k = cx.scale;
+        let a = px(area, k);
+        let clip = c.CreateContainerVisual()?;
+        clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0.0 })?;
+        clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
+        clip.SetClip(&c.CreateInsetClip()?)?;
+        let scroller = c.CreateContainerVisual()?;
+        clip.Children()?.InsertAtTop(&scroller)?;
+        let sprites_host = c.CreateContainerVisual()?;
+        scroller.Children()?.InsertAtTop(&sprites_host)?;
+        let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
+        scroller.Children()?.InsertAtTop(&hover.visual)?;
+        let thumb = c.CreateSpriteVisual()?;
+        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
+        thumb.SetOpacity(0.0)?;
+        clip.Children()?.InsertAtTop(&thumb)?;
+        host.Children()?.InsertAtTop(&clip)?;
+        let max_scroll = (total - area.h).max(0.0);
+        Ok(Body {
+            clip,
+            scroller,
+            sprites_host,
+            strips: BTreeMap::new(),
+            strip_outs: BTreeMap::new(),
+            sprites: HashMap::new(),
+            gone: vec![],
+            dust: vec![],
+            hover,
+            ring: None,
+            focus: None,
+            caret: None,
+            thumb,
+            area,
+            total,
+            scroll: ScrollSpring::new(0.0, max_scroll),
+            last_range: None,
+            thumb_fade_at: None,
+            entered: false,
+            out: Out::default(),
+        })
+    }
+    fn scroll_pos(&self) -> f32 {
+        self.scroll.target()
+    }
+    fn strip_range(&self, k: f32) -> (i32, i32) {
+        let tile = tile(k);
+        let pos = self.scroll_pos();
+        let last = ((self.total / tile).ceil() as i32 - 1).max(0);
+        let from = (((pos - tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let to = (((pos + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        (from, to)
+    }
+    /// Update scroll viewport/content bounds IN PLACE across background data refreshes
+    /// (`Stats`, `Timer`, `Net`) without destroying `Body`, resetting scroll, or replaying sprites!
+    fn resize_in_place(&mut self, cx: &Cx, area: Rect, total: f32) -> Result<()> {
+        let k = cx.scale;
+        let area_changed = self.area != area;
+        self.area = area;
+        self.total = total;
+        self.last_range = None;
+        if area_changed {
+            let a = px(area, k);
+            self.clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0.0 })?;
+            self.clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
+        }
+        let prev = self.scroll.target();
+        let spring = cx.motion.wheel_scroll();
+        let next = self.scroll.preserve_bounds(Instant::now(), self.limit(), spring);
+        if (next - prev).abs() > 0.5 {
+            play::scroll_to(&self.scroller.cast()?, -(next * k).round(), spring)?;
+        }
+        self.mark(k, None)
+    }
+    fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
+        let k = cx.scale;
+        let (from, to) = self.strip_range(k);
+        let kids = self.scroller.Children()?;
+        self.strips.retain(|i, l| {
+            let keep = (from - !again as i32..=to + !again as i32).contains(i);
+            if !keep {
+                let _ = kids.Remove(&l.visual);
+                l.release();
+            }
+            keep
+        });
+        self.strip_outs.retain(|i, _| self.strips.contains_key(i));
+        for i in from..=to {
+            if self.strips.contains_key(&i) && !again {
+                continue;
+            }
+            let (y, h) = strip(i, self.total, k);
+            let fresh = !self.strips.contains_key(&i);
+            if fresh {
+                self.strips.insert(i, cx.gfx.layer()?);
+            }
+            let l = &self.strips[&i];
+            let mut strip_out = Out::default();
+            let pal = cx.st.palette_for(w);
+            l.paint(self.area.w, h, k, |p| {
+                p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
+                    let mut ui = Ui::with_palette(p, cx.st, cx.ctx, pal);
+                    views::body(&mut ui, w);
+                    strip_out = ui.out;
+                })
+            })?;
+            self.strip_outs.insert(i, strip_out);
+            if fresh {
+                let top = (y * k).round();
+                l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
+                if self.limit() > 0.0 {
+                    soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
+                }
+                kids.InsertAtBottom(&l.visual)?;
+            }
+        }
+        self.last_range = Some((from, to));
+        self.out = merge_strip_outs(&self.strip_outs);
+        match self.out.ring {
+            Some((r, q)) => {
+                let pal = cx.st.palette_for(w);
+                if self.ring.is_none() {
+                    let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), pal.accent)?;
+                    kids.InsertAtTop(&f.visual)?;
+                    self.ring = Some(f);
+                }
+                let f = self.ring.as_ref().unwrap();
+                if cx.st.cfg.bar.venom {
+                    f.go_venom(px(r, k), q * k, cx.motion.venom_lead(), cx.motion.venom_trail(), Duration::ZERO)?;
+                } else {
+                    f.go(px(r, k), q * k, cx.motion.follow(), Duration::ZERO)?;
+                }
+            }
+            None => {
+                if let Some(f) = self.ring.take() {
+                    kids.Remove(&f.visual)?;
+                }
+            }
+        }
+        let pal = cx.st.palette_for(w);
+        match (self.out.caret, &self.caret) {
+            (Some(r), Some(c)) => c.place(px(r, k))?,
+            (Some(r), None) => {
+                let c = Caret::new(cx.gfx, pal.accent)?;
+                kids.InsertAtTop(&c.visual)?;
+                c.place(px(r, k))?;
+                self.caret = Some(c);
+            }
+            (None, _) => {
+                if let Some(c) = self.caret.take() {
+                    kids.Remove(&c.visual)?;
+                }
+            }
+        }
+        let body_size = rect(0.0, 0.0, self.area.w * k, self.total * k);
+        let list = std::mem::take(&mut self.out.sprites);
+        let allow_enter = !self.entered;
+        sync_sprites(cx, &pal, &mut self.sprites, &mut self.gone, &mut self.dust, &self.sprites_host, &self.sprites_host, body_size, None, &list, allow_enter)?;
+        self.entered = true;
+        self.out.sprites = list;
+        Ok(())
+    }
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.gone.retain(|(host, v, t)| {
+            if now >= *t {
+                let _ = host.Children().and_then(|c| c.Remove(v));
+            }
+            now < *t
+        });
+        self.dust.retain_mut(|(host, d, t)| {
+            if now >= *t {
+                let _ = host.Children().and_then(|c| c.Remove(&d.visual));
+                d.release();
+            }
+            now < *t
+        });
+        self.gone.iter().map(|g| g.2).chain(self.dust.iter().map(|d| d.2)).min()
+    }
+    /// Scroll no further than it takes to see all of `r`.
+    fn show(&mut self, cx: &Cx, w: &What, r: Rect) -> Result<()> {
+        let spring = cx.motion.scroll();
+        let pos = self.scroll_pos();
+        // Clear of the edges, where everything fades. At the top the heading above it comes along.
+        const EDGE: f32 = 24.0;
+        if r.y < 60.0 {
+            self.go(cx, w, 0.0, spring)
+        } else if r.y - EDGE < pos {
+            self.go(cx, w, r.y - EDGE, spring)
+        } else if r.bottom() + EDGE > pos + self.area.h {
+            self.go(cx, w, r.bottom() + EDGE - self.area.h, spring)
+        } else {
+            Ok(())
+        }
+    }
+    fn limit(&self) -> f32 {
+        (self.total - self.area.h).max(0.0)
+    }
+    /// Put the mark on the right edge where the scrolling has got to.
+    fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
+        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
+        let y = (self.area.h - h) * self.scroll_pos() / self.limit().max(1.0);
+        self.thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: h * k })?;
+        glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
+    }
+    fn flash_thumb(&mut self, cx: &Cx, now: Instant) -> Result<()> {
+        if self.thumb_fade_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(220)) {
+            return Ok(());
+        }
+        self.thumb_fade_at = Some(now);
+        let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
+        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
+            a.InsertKeyFrame(t, v)?;
+        }
+        a.SetDuration(smooth_compose::glass::span(Duration::from_millis(900)))?;
+        self.thumb.StartAnimation(h!("Opacity"), &a)
+    }
+    fn wheel(&mut self, cx: &Cx, w: &What, delta: f32) -> Result<()> {
+        let now = Instant::now();
+        let spring = cx.motion.wheel_scroll();
+        let prev = self.scroll.target();
+        let next = self.scroll.wheel(now, delta, spring);
+        if (next - prev).abs() < 0.05 {
+            return Ok(());
+        }
+        if self.last_range != Some(self.strip_range(cx.scale)) {
+            self.paint(cx, w, false)?;
+        }
+        play::scroll_to(&self.scroller.cast()?, -(next * cx.scale).round(), spring)?;
+        self.mark(cx.scale, spring)?;
+        self.flash_thumb(cx, now)
+    }
+    fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
+        let now = Instant::now();
+        let prev = self.scroll.target();
+        let next = self.scroll.go(now, to, spring);
+        if (next - prev).abs() < 0.05 {
+            return Ok(());
+        }
+        if self.last_range != Some(self.strip_range(cx.scale)) {
+            self.paint(cx, w, false)?;
+        }
+        play::scroll_to(&self.scroller.cast()?, -(next * cx.scale).round(), spring)?;
+        // Show for a moment where we are.
+        self.mark(cx.scale, spring)?;
+        self.flash_thumb(cx, now)
+    }
+    /// Begin where the page before this one had got to.
+    fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
+        let next = self.scroll.go(Instant::now(), at, None);
+        self.paint(cx, w, false)?;
+        play::scroll_to(&self.scroller.cast()?, -(next * cx.scale).round(), None)?;
+        self.mark(cx.scale, None)
+    }
+}
+
+/// A picture sprite: `holder` glides to its slot, `wave` rides the cursor wave,
+/// and `layer` handles press squash, hops and emerge animations.
+struct Pic {
+    holder: ContainerVisual,
+    wave: ContainerVisual,
+    layer: Layer,
+    _lens: Option<CompositionPropertySet>,
+}
+
+/// GPU-composited capsule slider sprite: `bar` runs 60–120Hz fill springs on the GPU while
+/// `overlay` paints ONLY the crisp left icon & right numeric readout on top (repainted only when
+/// the readout or ink contrast crosses a threshold).
+struct SliderLive {
+    holder: ContainerVisual,
+    bar: SliderBar,
+    overlay: Layer,
+    overlay_key: (Option<char>, String, bool, bool, Color, Color),
+}
+
+/// A sprite on screen.
+struct Live {
+    sprite: Sprite,
+    host: ContainerVisual,
+    pic: Option<Pic>,
+    dot: Option<Frame>,
+    ring: Option<RingGauge>,
+    slider: Option<SliderLive>,
+    wavy: Option<WavyBar>,
+    moon: Option<MoonFill>,
+}
+
+/// Start a subtle infinite GPU breathing pulse on a live indicator dot (0% CPU).
+fn start_pulse(v: &Visual) -> Result<()> {
+    let c = v.Compositor()?;
+    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
+    let dur = smooth_compose::glass::span(Duration::from_millis(1400));
+    for prop in [h!("Scale.X"), h!("Scale.Y")] {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, 0.92)?;
+        a.InsertKeyFrameWithEasingFunction(0.5, 1.18, &ease)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, 0.92, &ease)?;
+        a.SetDuration(dur)?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        v.StartAnimation(prop, &a)?;
+    }
+    let op = c.CreateScalarKeyFrameAnimation()?;
+    op.InsertKeyFrame(0.0, 0.72)?;
+    op.InsertKeyFrameWithEasingFunction(0.5, 1.0, &ease)?;
+    op.InsertKeyFrameWithEasingFunction(1.0, 0.72, &ease)?;
+    op.SetDuration(dur)?;
+    op.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    v.StartAnimation(h!("Opacity"), &op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_sprites(
+    cx: &Cx,
+    pal: &smooth_core::color::Palette,
+    map: &mut HashMap<String, Live>,
+    gone: &mut Vec<(ContainerVisual, Visual, Instant)>,
+    dust: &mut Vec<(ContainerVisual, DustVanish, Instant)>,
+    host_in: &ContainerVisual,
+    host_above: &ContainerVisual,
+    area: Rect,
+    held: Option<&str>,
+    list: &[Sprite],
+    allow_enter: bool,
+) -> Result<()> {
+    let k = cx.scale;
+    let first = map.is_empty();
+    let mut old = std::mem::take(map);
+    let ground_of = |d: &Drawn, h: f32| match d {
+        Drawn::Mark(_)
+        | Drawn::PillDigit { .. }
+        | Drawn::ToggleThumb { .. }
+        | Drawn::SegmentPill { .. }
+        | Drawn::BadgePill { .. }
+        | Drawn::PulseDot { .. }
+        | Drawn::ToastBadge { .. }
+        | Drawn::CheckDot { .. }
+        | Drawn::PresetPill { .. }
+        | Drawn::Ring { .. }
+        | Drawn::EnterCard { .. }
+        | Drawn::GroupTile { .. }
+        | Drawn::Slider { .. }
+        | Drawn::Text { .. }
+        | Drawn::Wavy { .. }
+        | Drawn::MoonToggle { .. }
+        | Drawn::NotifyCard { .. }
+        | Drawn::ClipCard { .. }
+        | Drawn::SuccessCheck { .. } => h / 2.0,
+        _ => {
+            if cx.st.cfg.bar.edge == Edge::Bottom {
+                h
+            } else {
+                0.0
+            }
+        }
+    };
+    for s in list {
+        let r = px(s.r, k);
+        let was = old.remove(&s.key);
+        let fresh = was.is_none();
+        let host = if s.magnify { host_above } else { host_in };
+        let kids = host.Children()?;
+        let mut live = was.unwrap_or_else(|| Live { sprite: s.clone(), host: host.clone(), pic: None, dot: None, ring: None, slider: None, wavy: None, moon: None });
+        let q = r.h / 2.0;
+        match &s.draw {
+            Drawn::Dot(col) => {
+                if live.dot.is_none() {
+                    let f = Frame::new(cx.gfx, (area.w * 4.0, area.h * 2.0), 0.0, *col)?;
+                    kids.InsertAtBottom(&f.visual)?;
+                    live.dot = Some(f);
+                }
+                let d = live.dot.as_ref().unwrap();
+                if live.sprite.draw != s.draw {
+                    d.color(cx.gfx, *col)?;
+                }
+                if cx.st.cfg.bar.venom {
+                    d.go_venom(r, q, cx.motion.venom_lead(), cx.motion.venom_trail(), cx.motion.content_in())?;
+                } else {
+                    d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
+                }
+            }
+            Drawn::Ring { col, track, stroke, value, delay_ms } => {
+                let stroke_px = (*stroke * k).max(1.5);
+                if let Some(rg) = live.ring.as_ref() {
+                    let rect_changed = px(live.sprite.r, k) != r;
+                    let style_changed = match &live.sprite.draw {
+                        Drawn::Ring { col: pc, track: pt, stroke: ps, .. } => *pc != *col || *pt != *track || (*ps - *stroke).abs() > 0.05,
+                        _ => true,
+                    };
+                    if rect_changed {
+                        rg.set_rect(r, stroke_px)?;
+                    }
+                    if style_changed {
+                        rg.color(cx.gfx, *col, *track)?;
+                    }
+                    rg.update(*value, cx.motion.follow(), cx.motion.content_in())?;
+                } else {
+                    let rg = RingGauge::new(cx.gfx, r, stroke_px, *col, *track)?;
+                    kids.InsertAtTop(&rg.visual)?;
+                    let delay = Duration::from_millis((*delay_ms as u64).max(s.delay_ms as u64));
+                    rg.load(*value, cx.motion.ring_load(), delay)?;
+                    live.ring = Some(rg);
+                }
+            }
+            Drawn::Slider { fill_col, track_col, value, glyph, readout, on_fill, on_track } => {
+                let v = value.clamp(0.0, 1.0);
+                let zero = v <= 0.01;
+                let fill_w = if zero { 0.0 } else { (s.r.h + (s.r.w - s.r.h) * v).clamp(s.r.h, s.r.w) };
+                let text_on_fill = fill_w >= s.r.w - 42.0;
+                let okey = (*glyph, readout.clone(), zero, text_on_fill, *on_fill, *on_track);
+                let size_changed = live.sprite.r.w != s.r.w || live.sprite.r.h != s.r.h;
+                let local_r = rect(0.0, 0.0, r.w, r.h);
+                if let Some(sl) = live.slider.as_mut() {
+                    let prev_colors = match &live.sprite.draw {
+                        Drawn::Slider { fill_col: pf, track_col: pt, .. } => (*pf, *pt),
+                        _ => (*fill_col, *track_col),
+                    };
+                    if size_changed {
+                        sl.holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                        sl.bar.set_rect(local_r)?;
+                    }
+                    if prev_colors != (*fill_col, *track_col) {
+                        sl.bar.color(cx.gfx, *fill_col, *track_col)?;
+                    }
+                    sl.bar.set(v, cx.motion.slider_glide())?;
+                    glide(&sl.holder, r.x, r.y, cx.motion.follow())?;
+                    if size_changed || sl.overlay_key != okey || sl.overlay.stale() {
+                        sl.overlay.paint(s.r.w, s.r.h, k, |p| {
+                            draw_slider_overlay(p, p.area(), v, *glyph, readout, *on_fill, *on_track);
+                        })?;
+                        sl.overlay.stretch()?;
+                        sl.overlay.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                        sl.overlay_key = okey;
+                    }
+                } else {
+                    let holder = cx.gfx.compositor.CreateContainerVisual()?;
+                    holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                    let bar = SliderBar::new(cx.gfx, local_r, v, *fill_col, *track_col)?;
+                    let overlay = cx.gfx.layer()?;
+                    overlay.paint(s.r.w, s.r.h, k, |p| {
+                        draw_slider_overlay(p, p.area(), v, *glyph, readout, *on_fill, *on_track);
+                    })?;
+                    overlay.stretch()?;
+                    overlay.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                    holder.Children()?.InsertAtTop(&bar.visual)?;
+                    holder.Children()?.InsertAtTop(&overlay.visual)?;
+                    kids.InsertAtTop(&holder)?;
+                    glide(&holder, r.x, r.y, None)?;
+                    live.slider = Some(SliderLive { holder, bar, overlay, overlay_key: okey });
+                }
+            }
+            Drawn::Wavy { value, active_col, track_col, moving } => {
+                let v = if *value < 0.0 { -1.0 } else { value.clamp(0.0, 1.0) };
+                let active_motion = *moving && !cx.motion.reduced;
+                if let Some(wb) = live.wavy.as_ref() {
+                    let rect_changed = px(live.sprite.r, k) != r;
+                    let cols_changed = match &live.sprite.draw {
+                        Drawn::Wavy { active_col: pa, track_col: pt, .. } => *pa != *active_col || *pt != *track_col,
+                        _ => true,
+                    };
+                    if rect_changed {
+                        wb.set_rect(r, k)?;
+                    }
+                    if cols_changed {
+                        wb.color(cx.gfx, *active_col, *track_col)?;
+                    }
+                    wb.set(v, cx.motion.follow())?;
+                    wb.set_active(active_motion)?;
+                } else {
+                    let wb = WavyBar::new(cx.gfx, r, k, v, *active_col, *track_col)?;
+                    kids.InsertAtTop(&wb.visual)?;
+                    wb.set_active(active_motion)?;
+                    live.wavy = Some(wb);
+                }
+            }
+            Drawn::MoonToggle { on, size, dim_col, active_col } => {
+                if let Some(m) = live.moon.as_ref() {
+                    m.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+                    m.set(*on, *size, k, *dim_col, *active_col, cx.motion)?;
+                } else {
+                    let m = MoonFill::new(cx.gfx, *size, k, *dim_col, *active_col, *on)?;
+                    m.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+                    kids.InsertAtTop(&m.visual)?;
+                    live.moon = Some(m);
+                }
+            }
+            _ => {
+                let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w || live.sprite.r.h != s.r.h;
+                let size_changed = live.sprite.r.w != s.r.w || live.sprite.r.h != s.r.h;
+                let moved = (live.sprite.r.x - s.r.x).abs() > 0.5 || (live.sprite.r.y - s.r.y).abs() > 0.5;
+                if live.pic.is_none() {
+                    let c = &cx.gfx.compositor;
+                    let (holder, wave, layer) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, cx.gfx.layer()?);
+                    wave.Children()?.InsertAtTop(&layer.visual)?;
+                    holder.Children()?.InsertAtTop(&wave)?;
+                    kids.InsertAtTop(&holder)?;
+                    live.pic = Some(Pic { holder, wave, layer, _lens: None });
+                }
+                let pic = live.pic.as_mut().unwrap();
+                if fresh || changed || pic.layer.stale() {
+                    let more = if s.magnify { 2.0 } else { 1.0 };
+                    pic.layer.paint(s.r.w, s.r.h, k * more, |p| {
+                        let a = p.area();
+                        draw_sprite(p, pal, &s.draw, a)
+                    })?;
+                    pic.layer.stretch()?;
+                    pic.layer.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                    pic.wave.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                    pic.holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                }
+                if fresh || size_changed {
+                    let ground = ground_of(&s.draw, r.h);
+                    pic.layer.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
+                    if s.magnify {
+                        let g = if cx.st.cfg.bar.edge == Edge::Bottom { r.h } else { 0.0 };
+                        pic.wave.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: g, Z: 0.0 })?;
+                        pic.holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: g, Z: 0.0 })?;
+                        if !cx.motion.reduced {
+                            pic._lens = Some(cx.lens.attach(&pic.holder.cast()?, &pic.wave.cast()?, r.w / 2.0)?);
+                        }
+                    }
+                    if matches!(s.draw, Drawn::PulseDot { .. }) && !cx.motion.reduced {
+                        start_pulse(&pic.layer.visual.cast()?)?;
+                    }
+                }
+                if held != Some(s.key.as_str()) {
+                    let move_spring = if fresh || matches!(s.draw, Drawn::PresetPill { .. }) {
+                        None
+                    } else if matches!(s.draw, Drawn::ToggleThumb { .. }) {
+                        cx.motion.bounce()
+                    } else if matches!(s.draw, Drawn::SegmentPill { .. }) {
+                        cx.motion.tab_slide()
+                    } else {
+                        cx.motion.follow()
+                    };
+                    glide(&pic.holder, r.x, r.y, move_spring)?;
+                }
+                let delay = Duration::from_millis(s.delay_ms as u64);
+                let pop_always = matches!(
+                    s.draw,
+                    Drawn::PillDigit { .. }
+                        | Drawn::ToastBadge { .. }
+                        | Drawn::BadgePill { .. }
+                        | Drawn::PresetPill { .. }
+                        | Drawn::EnterCard { .. }
+                        | Drawn::GroupTile { .. }
+                        | Drawn::SuccessCheck { .. }
+                );
+                if fresh && (!first || pop_always) {
+                    match &s.draw {
+                        Drawn::EnterCard { entrance, .. } if allow_enter && entrance.is_active() => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            let sp = if entrance.rise_px <= 12.5 { cx.motion.text_enter() } else { cx.motion.card_enter() };
+                            let boosted = Entrance::new(
+                                entrance.stagger_ms.saturating_add(32),
+                                entrance.rise_px.max(14.0),
+                                entrance.from_scale.min(0.93),
+                            );
+                            enter_visual(&v, boosted, k, sp, cx.motion.content_in())?;
+                        }
+                        Drawn::EnterCard { .. } => {}
+                        Drawn::GroupTile { drop_target, pop_seq, entrance, .. } => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            if *pop_seq > 0 {
+                                play::group_merge_pop(&v, cx.motion.group_pop())?;
+                            } else if allow_enter && entrance.is_active() {
+                                enter_visual(&v, *entrance, k, cx.motion.card_enter(), cx.motion.content_in())?;
+                            }
+                            if *drop_target {
+                                play::group_target_bloom(&v, true, cx.motion.group_target())?;
+                            }
+                        }
+                        Drawn::PresetPill { .. } => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            let idx = (s.delay_ms / 22) as usize;
+                            play::preset_pop_in(&v, idx, cx.motion.panel(), cx.motion.content_in())?;
+                        }
+                        Drawn::CheckDot { .. } => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            play::row_enter(&v, -8.0 * k, cx.motion.follow(), cx.motion.content_in(), delay)?;
+                        }
+                        Drawn::NotifyCard { stack_order: Some(idx), .. } => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            let from_dy = -((*idx + 1) as f32 * 22.0).min(88.0) * k;
+                            play::stack_deploy(&v, from_dy, *idx, cx.motion.stack_deploy(), cx.motion.content_in())?;
+                        }
+                        Drawn::NotifyCard { stack_order: None, .. } | Drawn::ClipCard { .. } => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            play::row_enter(&v, 10.0 * k, cx.motion.card_enter(), cx.motion.content_in(), delay)?;
+                        }
+                        Drawn::SuccessCheck { .. } => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            play::success_check_pop(&v, cx.motion.bounce())?;
+                        }
+                        _ => {
+                            fade(&pic.holder, Some(0.0), 1.0, cx.motion.content_in(), delay)?;
+                            let from_scale = match s.draw {
+                                Drawn::PillDigit { .. } => 0.50,
+                                Drawn::ToastBadge { .. } => 0.42,
+                                Drawn::BadgePill { .. } => 0.35,
+                                _ => 0.40,
+                            };
+                            scale(&pic.layer.visual, Some(from_scale), 1.0, cx.motion.bounce(), delay)?;
+                        }
+                    }
+                } else if !fresh && !cx.motion.reduced {
+                    match &s.draw {
+                        Drawn::GroupTile { drop_target, pop_seq, .. } => {
+                            let (prev_target, prev_pop) = match &live.sprite.draw {
+                                Drawn::GroupTile { drop_target: pd, pop_seq: pp, .. } => (*pd, *pp),
+                                _ => (false, 0),
+                            };
+                            let v: Visual = pic.layer.visual.cast()?;
+                            if *pop_seq > 0 && *pop_seq != prev_pop {
+                                play::group_merge_pop(&v, cx.motion.group_pop())?;
+                            }
+                            if prev_target != *drop_target {
+                                play::group_target_bloom(&v, *drop_target, cx.motion.group_target())?;
+                            }
+                        }
+                        Drawn::PillDigit { .. } if changed => {
+                            scale(&pic.layer.visual, Some(0.82), 1.0, cx.motion.bounce(), delay)?;
+                        }
+                        Drawn::ToggleThumb { .. } if moved => {
+                            scale(&pic.layer.visual, Some(0.80), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                        }
+                        Drawn::SegmentPill { .. } if moved || changed => {
+                            scale(&pic.layer.visual, Some(0.92), 1.0, cx.motion.follow(), Duration::ZERO)?;
+                        }
+                        Drawn::BadgePill { .. } if changed => {
+                            scale(&pic.layer.visual, Some(0.72), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                        }
+                        Drawn::CheckDot { .. } if changed => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            play::row_pulse(&v, cx.motion.bounce())?;
+                        }
+                        Drawn::PresetPill { .. } if changed => {
+                            let v: Visual = pic.layer.visual.cast()?;
+                            play::row_pulse(&v, cx.motion.follow())?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        live.sprite = s.clone();
+        map.insert(s.key.clone(), live);
+    }
+    let out = cx.motion.popover();
+    let mut notify_dust_items: Vec<(u16, Live)> = Vec::new();
+    let mut vanish_items: Vec<(u16, Live)> = Vec::new();
+    let mut collapse_items: Vec<(usize, Live)> = Vec::new();
+    for (_, l) in old {
+        match l.sprite.draw {
+            Drawn::NotifyCard { stack_order: Some(idx), .. } => {
+                collapse_items.push((idx, l));
+                continue;
+            }
+            Drawn::NotifyCard { vanish_order, stack_order: None, .. } => {
+                notify_dust_items.push((vanish_order, l));
+                continue;
+            }
+            Drawn::ClipCard { vanish_order, .. } => {
+                vanish_items.push((vanish_order, l));
+                continue;
+            }
+            _ => {}
+        }
+        let v: Visual = match (&l.pic, &l.dot, &l.ring, &l.slider, &l.wavy, &l.moon) {
+            (Some(pic), _, _, _, _, _) => {
+                match l.sprite.draw {
+                    Drawn::CheckDot { .. } | Drawn::PresetPill { .. } => {
+                        let lv: Visual = pic.layer.visual.cast()?;
+                        play::row_exit(&lv, -6.0 * k, cx.motion.retreat(), out)?;
+                        gone.push((l.host, pic.holder.cast()?, Instant::now() + out));
+                        continue;
+                    }
+                    _ => {
+                        zoom(&pic.layer.visual, None, 0.4, out)?;
+                        pic.holder.cast()?
+                    }
+                }
+            }
+            (_, Some(d), _, _, _, _) => d.visual.cast()?,
+            (_, _, Some(rg), _, _, _) => rg.visual.cast()?,
+            (_, _, _, Some(sl), _, _) => {
+                sl.overlay.release();
+                sl.holder.cast()?
+            }
+            (_, _, _, _, Some(wb), _) => {
+                let _ = wb.set_active(false);
+                wb.visual.cast()?
+            }
+            (_, _, _, _, _, Some(m)) => {
+                m.release();
+                m.visual.cast()?
+            }
+            _ => continue,
+        };
+        fade(&v, None, 0.0, out, Duration::ZERO)?;
+        gone.push((l.host, v, Instant::now() + out));
+    }
+    // Zero-CPU GPU Thanos pixel-dust disintegration for dismissed / cleared notification cards.
+    notify_dust_items.sort_by_key(|(ord, _)| *ord);
+    let dust_count = notify_dust_items.len();
+    let dust_density = if dust_count <= 2 { 48 } else if dust_count <= 5 { 28 } else { 0 };
+    for (idx, (_, l)) in notify_dust_items.into_iter().enumerate() {
+        if let Some(pic) = l.pic {
+            let delay_ms = if dust_count > 1 { (idx as u64).min(6) * 55 } else { 0 };
+            if idx < 6 && dust_density > 0 && !cx.motion.reduced {
+                let _ = l.host.Children().and_then(|c| c.Remove(&pic.holder));
+                let _ = pic.wave.Children().and_then(|c| c.Remove(&pic.layer.visual));
+                let rect_px = px(l.sprite.r, k);
+                if let Ok((dv, total_dur)) = play::thanos_vanish(cx.gfx, pic.layer, rect_px, k, delay_ms, dust_density, cx.motion) {
+                    let _ = l.host.Children().and_then(|c| c.InsertAtTop(&dv.visual));
+                    dust.push((l.host, dv, Instant::now() + total_dur + Duration::from_millis(30)));
+                }
+            } else {
+                let lv: Visual = pic.layer.visual.cast()?;
+                let total_dur = play::card_vanish_scaled(&lv, delay_ms, k, cx.motion)?;
+                gone.push((l.host, pic.holder.cast()?, Instant::now() + total_dur + Duration::from_millis(20)));
+            }
+        }
+    }
+    vanish_items.sort_by_key(|(ord, _)| *ord);
+    let stagger = vanish_items.len() > 1;
+    for (idx, (_, l)) in vanish_items.into_iter().enumerate() {
+        if let Some(pic) = l.pic {
+            let lv: Visual = pic.layer.visual.cast()?;
+            let delay_ms = if stagger { (idx as u64).min(8) * 22 } else { 0 };
+            let total_dur = play::card_vanish_scaled(&lv, delay_ms, k, cx.motion)?;
+            gone.push((l.host, pic.holder.cast()?, Instant::now() + total_dur + Duration::from_millis(20)));
+        }
+    }
+    collapse_items.sort_by_key(|(idx, _)| *idx);
+    for (idx, l) in collapse_items {
+        if let Some(pic) = l.pic {
+            let lv: Visual = pic.layer.visual.cast()?;
+            let to_dy = -((idx + 1) as f32 * 20.0).min(80.0) * k;
+            let total_dur = play::stack_collapse(&lv, to_dy, idx, cx.motion)?;
+            gone.push((l.host, pic.holder.cast()?, Instant::now() + total_dur + Duration::from_millis(20)));
+        }
+    }
+    Ok(())
+}
+
+/// What can happen to a picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Poke {
+    Down,
+    Up,
+    /// So many units high.
+    Hop(f32),
+    Dip,
+}
+/// How far a hop goes when something opens, and when it only comes to the front.
+pub const LEAP: f32 = 15.0;
+pub const STEP: f32 = 6.0;
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        for (_, d, _) in &mut self.dust {
+            d.release();
+        }
+        for l in self.strips.values() {
+            l.release();
+        }
+        for s in self.sprites.values() {
+            if let Some(pic) = &s.pic {
+                pic.layer.release();
+            }
+            if let Some(sl) = &s.slider {
+                sl.overlay.release();
+            }
+            if let Some(wb) = &s.wavy {
+                wb.release();
+            }
+            if let Some(m) = &s.moon {
+                m.release();
+            }
+        }
+    }
+}
+
+/// One content of the glass. Another panel is a new page fading in; another list under the
+/// same chrome keeps this page and cross-fades only the list.
+/// `pin_root` and `pin_above` stay pinned to the glass shape via expression animations so
+/// local transition animations (slide/scale) on `root` and `above` never overwrite `glass.pin()`.
+pub struct Page {
+    pin_root: ContainerVisual,
+    pin_above: ContainerVisual,
+    root: ContainerVisual,
+    above: ContainerVisual,
+    sprites_in: ContainerVisual,
+    chrome: Layer,
+    size: Rect,
+    body: Option<Body>,
+    hover: Option<Frame>,
+    ring: Option<Frame>,
+    focus: Option<Frame>,
+    caret: Option<Caret>,
+    wave: Option<(Rect, Color, Wave)>,
+    countdown: Option<(u64, Rect, bool, Countdown)>,
+    marquee: Option<(Rect, String, Marquee)>,
+    sprites: HashMap<String, Live>,
+    /// On their way out: from where to take them, and when.
+    gone: Vec<(ContainerVisual, Visual, Instant)>,
+    /// Active GPU Thanos pixel-dust animations released deterministically on completion.
+    dust: Vec<(ContainerVisual, DustVanish, Instant)>,
+    /// Outgoing `Body` decks kept alive until their crossfade/horizontal swipe completes, then released cleanly.
+    old_bodies: Vec<(Body, Instant)>,
+    /// Last hovered spot rectangle in page physical pixels so hover glides seamlessly across Chrome <-> Body.
+    last_hover_page_rect: Option<(Rect, Instant)>,
+    turned: bool,
+    /// Becomes `true` after the first sprite sync so 1s ticks/typing NEVER replay open entrance bounces.
+    entered: bool,
+    /// Follows the pointer, so it is not told where to be.
+    pub held: Option<String>,
+    pub out: Out,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        for (_, d, _) in &mut self.dust {
+            d.release();
+        }
+        self.chrome.release();
+        self.old_bodies.clear();
+        for s in self.sprites.values() {
+            if let Some(pic) = &s.pic {
+                pic.layer.release();
+            }
+            if let Some(sl) = &s.slider {
+                sl.overlay.release();
+            }
+            if let Some(wb) = &s.wavy {
+                wb.release();
+            }
+            if let Some(m) = &s.moon {
+                m.release();
+            }
+        }
+    }
+}
+
+impl Page {
+    fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
+        let c = &cx.gfx.compositor;
+        let (pin_root, pin_above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let (root, above, sprites_in) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let chrome = cx.gfx.layer()?;
+        root.Children()?.InsertAtTop(&chrome.visual)?;
+        root.Children()?.InsertAtTop(&sprites_in)?;
+        pin_root.Children()?.InsertAtTop(&root)?;
+        pin_above.Children()?.InsertAtTop(&above)?;
+        glass.content.Children()?.InsertAtTop(&pin_root)?;
+        glass.above.Children()?.InsertAtTop(&pin_above)?;
+        Ok(Page {
+            pin_root,
+            pin_above,
+            root,
+            above,
+            sprites_in,
+            chrome,
+            size: Rect::default(),
+            body: None,
+            hover: None,
+            ring: None,
+            focus: None,
+            caret: None,
+            wave: None,
+            countdown: None,
+            marquee: None,
+            sprites: HashMap::new(),
+            gone: vec![],
+            dust: vec![],
+            old_bodies: vec![],
+            last_hover_page_rect: None,
+            turned: false,
+            entered: false,
+            held: None,
+            out: Out::default(),
+        })
+    }
+
+    fn pin_size(&mut self, glass: &Glass, p: Rect) -> Result<()> {
+        self.size = p;
+        glass.pin(&self.pin_root, p.w, p.h)?;
+        glass.pin(&self.pin_above, p.w, p.h)?;
+        self.root.SetSize(Vector2 { X: p.w, Y: p.h })?;
+        self.above.SetSize(Vector2 { X: p.w, Y: p.h })
+    }
+
+    fn drop_part(&self, v: &impl Interface) {
+        if let Ok(v) = v.cast::<Visual>() {
+            let _ = self.root.Children().and_then(|c| c.Remove(&v));
+        }
+    }
+
+    /// The list that was there fades out under the new one, keeping its strips alive until faded out.
+    fn retire(&mut self, cx: &Cx, old: Body) -> Result<()> {
+        let out = cx.motion.content_out();
+        fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
+        self.old_bodies.push((old, Instant::now() + out));
+        Ok(())
+    }
+
+    /// `at`: the glass' target in units of the interface. `swap`: another list under the same
+    /// chrome, so the list cross-fades or horizontally swipes inside its clipped deck and starts at its top.
+    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool) -> Result<()> {
+        let k = cx.scale;
+        let p = px(at, k);
+        if (p.w, p.h) != (self.size.w, self.size.h) {
+            self.pin_size(glass, p)?;
+            // These are as large as the page.
+            for f in [self.hover.take(), self.ring.take(), self.focus.take()].into_iter().flatten() {
+                self.drop_part(&f.visual);
+            }
+            self.last_hover_page_rect = None;
+        }
+        let mut out = Out::default();
+        let pal = cx.st.palette_for(w);
+        self.chrome.paint(at.w, at.h, k, |p| {
+            let mut ui = Ui::with_palette(p, cx.st, cx.ctx, pal);
+            views::draw(&mut ui, w);
+            out = ui.out;
+        })?;
+        self.out = out;
+        self.parts(cx, &pal)?;
+        self.sprites(cx, &pal)?;
+        match self.out.body {
+            Some((area, total)) => {
+                if swap || self.body.is_none() {
+                    let was = self.body.take();
+                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    if swap {
+                        if cx.st.page_swipe_dir != 0 {
+                            let dir = cx.st.page_swipe_dir;
+                            let width_px = (area.w * k).max(40.0);
+                            let sp = cx.motion.page_swipe();
+                            let out_dur = cx.motion.content_in().max(Duration::from_millis(140));
+                            b.scroller.SetCenterPoint(Vector3 { X: (area.w * k) * 0.5, Y: (area.h * k) * 0.5, Z: 0.0 })?;
+                            // Suppress competing vertical enter bounce while sliding horizontally across deck pages.
+                            b.entered = true;
+                            if let Some(old) = was {
+                                play::swipe_deck_transition(&old.scroller.cast()?, &b.scroller.cast()?, dir, width_px, sp, out_dur)?;
+                                self.old_bodies.push((old, Instant::now() + out_dur));
+                            } else {
+                                play::page_swipe_in(&b.scroller.cast()?, dir, width_px, sp)?;
+                            }
+                        } else {
+                            fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                            if let Some(sp) = cx.motion.card_enter() {
+                                go(&b.scroller, h!("Offset.Y"), Some(16.0 * k), 0.0, Some(sp), Duration::ZERO)?;
+                            }
+                            if let Some(old) = was {
+                                self.retire(cx, old)?;
+                            }
+                        }
+                    } else if let Some(old) = was {
+                        self.drop_part(&old.clip);
+                        let pos = b.scroll.go(Instant::now(), old.scroll_pos(), None);
+                        glide(&b.scroller, 0.0, -(pos * k).round(), None)?;
+                    }
+                    // It must be in its place before it is seen for the first time.
+                    b.mark(k, None)?;
+                    self.body = Some(b);
+                } else if let Some(b) = self.body.as_mut() {
+                    if b.area != area || (b.total - total).abs() > 0.5 {
+                        b.resize_in_place(cx, area, total)?;
+                    }
+                }
+                let b = self.body.as_mut().unwrap();
+                b.paint(cx, w, true)?;
+                if let Some(auto_y) = self.out.auto_scroll_y.or(b.out.auto_scroll_y) {
+                    let target = auto_y.clamp(0.0, b.limit());
+                    if (b.scroll_pos() - target).abs() > 1.5 {
+                        let sp = if swap { None } else { cx.motion.scroll() };
+                        b.go(cx, w, target, sp)?;
+                    }
+                }
+            }
+            None => {
+                if let Some(b) = self.body.take() {
+                    if swap {
+                        self.retire(cx, b)?;
+                    } else {
+                        self.drop_part(&b.clip);
+                    }
+                }
+            }
+        }
+        if swap {
+            // Places have new numbers: no frame may stay on the place it had.
+            self.last_hover_page_rect = None;
+            if let Some(f) = &self.hover {
+                f.reset();
+            }
+            if let Some(b) = &self.body {
+                b.hover.reset();
+            }
+            self.hover(cx, None)?;
+            self.focus(cx, w, None)?;
+        }
+        Ok(())
+    }
+
+    fn parts(&mut self, cx: &Cx, pal: &smooth_core::color::Palette) -> Result<()> {
+        let (k, kids) = (cx.scale, self.root.Children()?);
+        let area = (self.size.w, self.size.h);
+        match self.out.ring {
+            Some((r, q)) => {
+                if self.ring.is_none() {
+                    let f = Frame::new(cx.gfx, area, (2.0 * k).round(), pal.accent)?;
+                    kids.InsertAtTop(&f.visual)?;
+                    self.ring = Some(f);
+                }
+                let f = self.ring.as_ref().unwrap();
+                if cx.st.cfg.bar.venom {
+                    f.go_venom(px(r, k), q * k, cx.motion.venom_lead(), cx.motion.venom_trail(), Duration::ZERO)?;
+                } else {
+                    f.go(px(r, k), q * k, cx.motion.follow(), Duration::ZERO)?;
+                }
+            }
+            None => {
+                if let Some(f) = self.ring.take() {
+                    self.drop_part(&f.visual);
+                }
+            }
+        }
+        match self.out.wave {
+            Some((r, c)) => {
+                let r = px(r, k);
+                match &mut self.wave {
+                    Some((at, col, w)) if *at == r => {
+                        if *col != c {
+                            *col = c;
+                            w.color(cx.gfx, c)?;
+                        }
+                    }
+                    _ => {
+                        if let Some(w) = self.wave.take() {
+                            self.drop_part(&w.2.visual);
+                        }
+                        let w = Wave::new(cx.gfx, r, c)?;
+                        kids.InsertAtTop(&w.visual)?;
+                        self.wave = Some((r, c, w));
+                    }
+                }
+            }
+            None => {
+                if let Some(w) = self.wave.take() {
+                    self.drop_part(&w.2.visual);
+                }
+            }
+        }
+        match self.out.countdown {
+            Some((id, r, frac, dur, paused, col, track)) => {
+                let r = px(r, k);
+                match &mut self.countdown {
+                    Some((cur_id, at, was_paused, cd)) if *cur_id == id && *at == r => {
+                        cd.color(cx.gfx, col, track)?;
+                        if *was_paused != paused {
+                            *was_paused = paused;
+                            if paused || cx.motion.reduced {
+                                cd.hold(frac)?;
+                            } else {
+                                cd.run(frac, dur)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(cd) = self.countdown.take() {
+                            self.drop_part(&cd.3.visual);
+                        }
+                        let cd = Countdown::new(cx.gfx, r, (2.0 * k).max(1.5), col, track)?;
+                        if paused || cx.motion.reduced {
+                            cd.hold(frac)?;
+                        } else {
+                            cd.run(frac, dur)?;
+                        }
+                        kids.InsertAtTop(&cd.visual)?;
+                        self.countdown = Some((id, r, paused, cd));
+                    }
+                }
+            }
+            None => {
+                if let Some(cd) = self.countdown.take() {
+                    self.drop_part(&cd.3.visual);
+                }
+            }
+        }
+        match self.out.marquee.clone() {
+            Some((r, t, s)) => {
+                let r = px(r, k);
+                if self.marquee.as_ref().is_none_or(|m| m.0 != r || m.1 != t) {
+                    if let Some(m) = self.marquee.take() {
+                        self.drop_part(&m.2.visual);
+                    }
+                    let m = Marquee::new(cx.gfx, r, k, &t, s)?;
+                    kids.InsertAtTop(&m.visual)?;
+                    self.marquee = Some((r, t, m));
+                }
+            }
+            None => {
+                if let Some(m) = self.marquee.take() {
+                    self.drop_part(&m.2.visual);
+                }
+            }
+        }
+        match self.out.caret {
+            Some(r) => {
+                if self.caret.is_none() {
+                    let c = Caret::new(cx.gfx, pal.accent)?;
+                    kids.InsertAtTop(&c.visual)?;
+                    self.caret = Some(c);
+                }
+                self.caret.as_ref().unwrap().place(px(r, k))?;
+            }
+            None => {
+                if let Some(c) = self.caret.take() {
+                    self.drop_part(&c.visual);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
+    fn sprites(&mut self, cx: &Cx, pal: &smooth_core::color::Palette) -> Result<()> {
+        let list = std::mem::take(&mut self.out.sprites);
+        let allow_enter = !self.entered;
+        sync_sprites(cx, pal, &mut self.sprites, &mut self.gone, &mut self.dust, &self.sprites_in, &self.above, self.size, self.held.as_deref(), &list, allow_enter)?;
+        self.entered = true;
+        self.out.sprites = list;
+        Ok(())
+    }
+    /// Put a held sprite under the pointer.
+    pub fn carry(&self, key: &str, x: f32, k: f32) -> Result<()> {
+        if let Some((pic, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
+            glide(&pic.holder, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
+        }
+        Ok(())
+    }
+
+    /// Let a picture feel what happened to it.
+    pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
+        let Some(pic) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
+        let bottom = cx.st.cfg.bar.edge == Edge::Bottom;
+        let up = if bottom { cx.scale } else { -cx.scale };
+        let v: Visual = pic.layer.visual.cast()?;
+        match p {
+            _ if cx.motion.reduced => Ok(()),
+            Poke::Down if cx.st.cfg.bar.venom => {
+                go(&v, h!("Scale.X"), None, 1.10, cx.motion.feedback(), Duration::ZERO)?;
+                go(&v, h!("Scale.Y"), None, 0.78, cx.motion.feedback(), Duration::ZERO)
+            }
+            Poke::Down => scale(&v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
+            Poke::Up => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
+            Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
+            // Tactile macOS dock bounce on launch / restore.
+            Poke::Hop(high) if high >= LEAP - 0.5 => play::icon_bounce(&v, bottom, cx.motion.bounce()),
+            // A smaller hop takes less time.
+            Poke::Hop(high) => play::hop(&v, high * up, cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
+            Poke::Dip => play::dip(&v, 7.0 * up, cx.motion.bounce()),
+        }
+    }
+    /// Icons rise together in a tight, symmetrical center-out wave (never staggered jumping).
+    pub fn emerge(&self, cx: &Cx, center_x: f32, after: Duration) -> Result<()> {
+        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 12.0 } else { -12.0 } * cx.scale;
+        let sprites: Vec<_> = self.sprites.values().filter(|l| l.sprite.magnify).collect();
+        let max_far = sprites.iter().map(|l| (l.sprite.r.cx() - center_x).abs()).fold(1.0f32, f32::max);
+        for l in sprites {
+            let Some(pic) = &l.pic else { continue };
+            let far = (l.sprite.r.cx() - center_x).abs();
+            let t = (far / max_far).clamp(0.0, 1.0);
+            let icon_delay = after + cx.motion.center_wave(far * 0.45);
+            let on = cx.motion.center_emerge(t);
+            go(&pic.layer.visual, h!("Offset.Y"), on.map(|_| down), 0.0, on, icon_delay)?;
+            scale(&pic.layer.visual, on.map(|_| 0.86), 1.0, on, icon_delay)?;
+        }
+        Ok(())
+    }
+    /// Visual response of the Start mark while Start is open: Smooth's 4-drop mark rotates 90°,
+    /// while the Windows grid icon gives a subtle spring scale pulse so it stays upright.
+    pub fn turn(&mut self, cx: &Cx, on: bool) -> Result<()> {
+        if std::mem::replace(&mut self.turned, on) == on {
+            return Ok(());
+        }
+        let Some(live) = self.sprites.values().find(|l| matches!(l.sprite.draw, Drawn::Mark(_))) else { return Ok(()) };
+        let Some(pic) = live.pic.as_ref() else { return Ok(()) };
+        match live.sprite.draw {
+            Drawn::Mark(smooth_core::config::StartIcon::Smooth) => {
+                go(&pic.layer.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO)
+            }
+            _ => {
+                go(&pic.layer.visual, h!("RotationAngleInDegrees"), None, 0.0, None, Duration::ZERO)?;
+                scale(&pic.layer.visual, None, if on { 0.90 } else { 1.0 }, cx.motion.panel(), Duration::ZERO)
+            }
+        }
+    }
+
+    /// A place gives way under the finger and lights up from there; `None` when it is let go.
+    pub fn press(&mut self, cx: &Cx, p: Place, at: Option<(f32, f32)>) -> Result<()> {
+        let k = cx.scale;
+        let frame = match p {
+            Place::Chrome(_) => self.hover.as_ref(),
+            Place::Body(_) => self.body.as_ref().map(|b| &b.hover),
+        };
+        if let Some(f) = frame {
+            let (by, on) = if at.is_some() { (2.0 * k, cx.motion.feedback()) } else { (0.0, cx.motion.bounce()) };
+            f.squeeze(by, on)?;
+        }
+        let time = cx.motion.bloom();
+        let Some(((x, y), (r, q))) = at.zip(self.spot(p).and_then(|s| Some((s.r, s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
+        let c = cx.st.pal.glow;
+        let light = c.alpha((c.a * 3.2).min(0.5));
+        // Above what is painted, below what moves.
+        let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
+            (Place::Body(_), Some(b)) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll_pos()),
+            _ => (self.root.clone(), self.chrome.visual.cast()?, x, y),
+        };
+        let v = play::bloom(cx.gfx, px(r, k), q * k, (x * k, y * k), light, time)?;
+        host.Children()?.InsertAbove(&v, &above)?;
+        self.gone.push((host, v.cast()?, Instant::now() + time));
+        Ok(())
+    }
+
+    pub fn levels(&self, v: &[f32; 5], time: Duration) {
+        if let Some(w) = &self.wave {
+            let _ = w.2.set(v, time);
+        }
+    }
+    pub fn has_wave(&self) -> bool {
+        self.wave.is_some()
+    }
+
+    /// What is at a point of the page. Later spots lie on top of earlier ones.
+    pub fn hit(&self, x: f32, y: f32) -> Option<Place> {
+        if let Some(b) = self.body.as_ref().filter(|b| b.area.contains(x, y)) {
+            let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll_pos());
+            return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
+        }
+        self.out.spots.iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
+    }
+    pub fn spot(&self, p: Place) -> Option<&Spot> {
+        match p {
+            Place::Chrome(i) => self.out.spots.get(i),
+            Place::Body(i) => self.body.as_ref()?.out.spots.get(i),
+        }
+    }
+    /// Where a spot is on the page, scrolling included.
+    pub fn place(&self, p: Place) -> Option<Rect> {
+        let r = self.spot(p)?.r;
+        Some(match (p, &self.body) {
+            (Place::Body(_), Some(b)) => r.offset(b.area.x, b.area.y - b.scroll_pos()),
+            _ => r,
+        })
+    }
+    /// Whether something in the scrolled part can be seen.
+    pub fn in_view(&self, r: Rect) -> bool {
+        self.body.as_ref().is_none_or(|b| r.bottom() > b.area.y + 2.0 && r.y < b.area.bottom() - 2.0)
+    }
+    /// All places in reading order: what is above the scrolled part, the part itself, the rest.
+    pub fn order(&self) -> Vec<Place> {
+        let chrome = (0..self.out.spots.len()).map(Place::Chrome);
+        let Some(b) = &self.body else { return chrome.collect() };
+        let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
+        top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
+    }
+    /// The place of a field's text on the page and the size of its letters.
+    pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
+        let find = |o: &Out| o.edits.iter().find(|e| e.0 == f).map(|e| (e.1, e.2));
+        find(&self.out).or_else(|| {
+            let b = self.body.as_ref()?;
+            find(&b.out).map(|(r, s)| (r.offset(b.area.x, b.area.y - b.scroll_pos()), s))
+        })
+    }
+    /// The caret on the page, for input methods.
+    pub fn caret(&self) -> Option<Rect> {
+        self.out.caret.or_else(|| {
+            let b = self.body.as_ref()?;
+            b.out.caret.map(|r| r.offset(b.area.x, b.area.y - b.scroll_pos()))
+        })
+    }
+
+    pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
+        let k = cx.scale;
+        let venom = cx.st.cfg.bar.venom;
+        let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
+        let time = cx.motion.content_in().mul_f32(0.6);
+        let glide_sp = cx.motion.hover_glide();
+        // Resolve the most recent hovered rect in page physical pixels so hover glides seamlessly
+        // across unequal-width controls, button gaps (<=260 ms), AND Chrome <-> Body boundaries!
+        let prev_chrome = self.hover.as_ref().and_then(Frame::at);
+        let prev_body = self
+            .body
+            .as_ref()
+            .and_then(|b| b.hover.at().map(|r| body_to_page_px(r, b.area, b.scroll_pos(), k)));
+        let prev_page = prev_chrome.or(prev_body).or_else(|| {
+            self.last_hover_page_rect
+                .filter(|(_, t)| t.elapsed() <= Duration::from_millis(260))
+                .map(|(r, _)| r)
+        });
+        let move_frame = |f: &Frame, r: Rect, q: f32| -> Result<()> {
+            if venom && glide_sp.is_some() {
+                f.go_venom(r, q * k, cx.motion.venom_lead(), cx.motion.venom_trail(), time)
+            } else {
+                f.go(r, q * k, glide_sp, time)
+            }
+        };
+        let mut done = [false; 2];
+        match glow {
+            Some((Place::Chrome(_), r, q)) => {
+                if self.hover.is_none() {
+                    let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
+                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    self.hover = Some(f);
+                }
+                let target_px = px(r, k);
+                let f = self.hover.as_ref().unwrap();
+                if f.at().is_none() {
+                    if let Some(seed) = prev_page.filter(|old| should_glide_hover(*old, target_px, k)) {
+                        f.seed_at(seed)?;
+                    }
+                }
+                move_frame(f, target_px, q)?;
+                self.last_hover_page_rect = Some((target_px, Instant::now()));
+                done[0] = true;
+            }
+            Some((Place::Body(_), r, q)) => {
+                if let Some(b) = &self.body {
+                    let target_px = px(r, k);
+                    let target_page = body_to_page_px(target_px, b.area, b.scroll_pos(), k);
+                    if b.hover.at().is_none() {
+                        if let Some(seed_page) = prev_page.filter(|old| should_glide_hover(*old, target_page, k)) {
+                            let seed_body = page_to_body_px(seed_page, b.area, b.scroll_pos(), k);
+                            b.hover.seed_at(seed_body)?;
+                        }
+                    }
+                    move_frame(&b.hover, target_px, q)?;
+                    self.last_hover_page_rect = Some((target_page, Instant::now()));
+                    done[1] = true;
+                }
+            }
+            None => {}
+        }
+        if let Some(f) = self.hover.as_ref().filter(|_| !done[0]) {
+            f.hide(time)?;
+        }
+        if let Some(b) = self.body.as_ref().filter(|_| !done[1]) {
+            b.hover.hide(time)?;
+        }
+        Ok(())
+    }
+
+    /// The frame that shows where the keyboard is.
+    pub fn focus(&mut self, cx: &Cx, w: &What, p: Option<Place>) -> Result<()> {
+        if let Some(f) = &self.focus {
+            f.hide(Duration::ZERO)?;
+        }
+        if let Some(f) = self.body.as_ref().and_then(|b| b.focus.as_ref()) {
+            f.hide(Duration::ZERO)?;
+        }
+        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
+        let k = cx.scale;
+        let pal = cx.st.palette_for(w);
+        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), pal.text);
+        match p {
+            Place::Chrome(_) => {
+                if self.focus.is_none() {
+                    let f = make(self.size.w, self.size.h)?;
+                    self.root.Children()?.InsertAtTop(&f.visual)?;
+                    self.focus = Some(f);
+                }
+                self.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)
+            }
+            Place::Body(_) => {
+                let Some(b) = &mut self.body else { return Ok(()) };
+                if b.focus.is_none() {
+                    let f = make(b.area.w * k, b.total * k)?;
+                    b.scroller.Children()?.InsertAtTop(&f.visual)?;
+                    b.focus = Some(f);
+                }
+                b.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)?;
+                b.show(cx, w, r)
+            }
+        }
+    }
+
+    /// Bring what is selected in the scrolled part into view.
+    pub fn reveal(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        match self.body.as_mut().and_then(|b| Some((b.out.ring?.0, b))) {
+            Some((r, b)) => b.show(cx, w, r),
+            None => Ok(()),
+        }
+    }
+    /// Current vertical scroll offset of `Body` in DIPs (`0.0` when unscrolled / no body).
+    pub fn body_scroll(&self) -> f32 {
+        self.body.as_ref().map_or(0.0, Body::scroll_pos)
+    }
+    /// Returns whether there was anything to scroll. Uses inertial `ScrollSpring` so wheel ticks
+    /// glide effortlessly and never jump across background data refreshes.
+    pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
+        match self.body.as_mut().filter(|b| b.limit() > 0.0) {
+            Some(b) => b.wheel(cx, w, by).map(|_| true),
+            None => Ok(false),
+        }
+    }
+
+    fn leave(&self, time: Duration, spring: Option<Spring>) -> Result<()> {
+        fade(&self.pin_root, None, 0.0, time, Duration::ZERO)?;
+        fade(&self.pin_above, None, 0.0, time, Duration::ZERO)?;
+        if !time.is_zero() {
+            for v in [&self.root, &self.above] {
+                v.SetCenterPoint(Vector3 { X: self.size.w * 0.5, Y: self.size.h * 0.5, Z: 0.0 })?;
+                if spring.is_some() {
+                    scale(v, None, 0.92, spring, Duration::ZERO)?;
+                } else {
+                    zoom(v, None, 0.94, time)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn remove(&self, glass: &Glass) {
+        let _ = glass.content.Children().and_then(|c| c.Remove(&self.pin_root));
+        let _ = glass.above.Children().and_then(|c| c.Remove(&self.pin_above));
+    }
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        // Touching the compositor without need would wake this thread again, forever.
+        self.gone.retain(|(host, v, t)| {
+            if now >= *t {
+                let _ = host.Children().and_then(|c| c.Remove(v));
+            }
+            now < *t
+        });
+        self.dust.retain_mut(|(host, d, t)| {
+            if now >= *t {
+                let _ = host.Children().and_then(|c| c.Remove(&d.visual));
+                d.release();
+            }
+            now < *t
+        });
+        let root = &self.root;
+        self.old_bodies.retain(|(old, t)| {
+            if now >= *t {
+                let _ = root.Children().and_then(|c| c.Remove(&old.clip));
+            }
+            now < *t
+        });
+        let b = self.body.as_mut().and_then(|b| b.tick(now));
+        self.gone
+            .iter()
+            .map(|g| g.2)
+            .chain(self.dust.iter().map(|d| d.2))
+            .chain(self.old_bodies.iter().map(|o| o.1))
+            .chain(b)
+            .min()
+    }
+}
+
+pub struct Surface {
+    pub what: What,
+    key: views::Key,
+    /// The list under the chrome changed since anyone asked: places have new numbers.
+    pub swapped: bool,
+    pub glass: Glass,
+    pub page: Page,
+    old: Vec<(Page, Instant)>,
+    /// Where it is or is heading, in units of the interface.
+    pub rect: Rect,
+    /// Whether `play::working_pulse` is currently active on `self.page.root` (0% idle wakeups).
+    working_pulse: bool,
+}
+
+impl Surface {
+    /// `anchor`: the point that stays while the glass grows.
+    pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+        let glass = Glass::new(cx.gfx, overlay)?;
+        if matches!(what, What::Menu(_)) {
+            glass.over()?;
+        }
+        let pal = cx.st.palette_for(what);
+        glass.style(style, &pal)?;
+        glass.set_anchor(anchor.0, anchor.1)?;
+        let mut s = Surface {
+            what: what.clone(),
+            key: views::key(cx.st, what),
+            swapped: false,
+            page: Page::new(cx, &glass)?,
+            glass,
+            old: vec![],
+            rect: r,
+            working_pulse: false,
+        };
+        s.glass.move_to(s.shape(cx, r), None)?;
+        s.page.paint(cx, &s.glass, what, r, false)?;
+        let ent = s.page.out.entrance.filter(|e| e.is_active()).or_else(|| {
+            (!matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
+                .then(|| Entrance::new(0, 18.0, 0.95))
+        });
+        if let Some(ent) = ent {
+            let boosted = Entrance::new(ent.stagger_ms, ent.rise_px.max(18.0), ent.from_scale.min(0.95));
+            for v in [&s.page.root, &s.page.above] {
+                let _ = v.SetCenterPoint(Vector3 { X: s.page.size.w * anchor.0, Y: s.page.size.h * anchor.1, Z: 0.0 });
+                let vis: Visual = v.cast()?;
+                let _ = enter_visual(&vis, boosted, cx.scale, cx.motion.card_enter(), cx.motion.content_in());
+            }
+        }
+        Ok(s)
+    }
+    fn shape(&self, cx: &Cx, r: Rect) -> Shape {
+        Shape { rect: px(r, cx.scale), radius: views::radius(cx.st, &self.what, r.h) * cx.scale }
+    }
+    /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
+    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+        self.update_fluid(cx, what, r, dirty, spring, None, true)
+    }
+    /// Show `what` at `r`, optionally lagging one axis behind the other for a liquid morph.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_fluid(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>, secondary: Option<Spring>, grow_h_leads: bool) -> Result<()> {
+        let key = views::key(cx.st, what);
+        let mut change = views::change(&self.key, &key);
+        let other = self.what != *what;
+        if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
+            change = views::Change::Page;
+        }
+        let is_toast_swap = change == views::Change::Page
+            && (matches!(what, What::Toast)
+                || (matches!(what, What::Island(smooth_core::config::Island::Pill)) && cx.st.pill() == crate::state::Pill::Toast));
+        let pal = cx.st.palette_for(what);
+        self.what = what.clone();
+        let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
+        if change == views::Change::Content {
+            // The chrome is painted again where it stands; only the list cross-fades.
+            self.key = key;
+            self.swapped = true;
+            self.page.paint(cx, &self.glass, what, r, true)?;
+        } else if change == views::Change::Page {
+            self.key = key;
+            let ring = self.page.ring.as_ref().and_then(|f| f.at());
+            let mut next = Page::new(cx, &self.glass)?;
+            // The selection frame crosses over from the old page.
+            if let Some(at) = ring {
+                let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), pal.accent)?;
+                f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
+                next.root.Children()?.InsertAtTop(&f.visual)?;
+                next.pin_size(&self.glass, px(r, cx.scale))?;
+                next.ring = Some(f);
+            }
+            next.paint(cx, &self.glass, what, r, false)?;
+            let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
+            let was = std::mem::replace(&mut self.page, next);
+            if is_toast_swap && !into.is_zero() {
+                // Same-card multi-notification bounce swap: tactile elastic slide & spring pop on the same pill.
+                let next_root: Visual = self.page.root.cast()?;
+                let next_above: Visual = self.page.above.cast()?;
+                let old_root: Visual = was.root.cast()?;
+                let old_above: Visual = was.above.cast()?;
+                play::crossfade_slide(&next_root, Some(&old_root), 0.0, 14.0 * cx.scale, cx.motion.notify(), into, out)?;
+                play::crossfade_slide(&next_above, Some(&old_above), 0.0, 14.0 * cx.scale, cx.motion.notify(), into, out)?;
+            } else {
+                if !into.is_zero() {
+                    let (ax, ay) = self.glass.anchor();
+                    let horiz = if matches!(what, What::Quick(crate::state::Quick::Look)) && cx.st.look_dir != 0 {
+                        cx.st.look_dir as f32 * 46.0 * cx.scale
+                    } else {
+                        0.0
+                    };
+                    let page_entrance = self.page.out.entrance.filter(|e| e.is_active()).or_else(|| {
+                        (horiz == 0.0 && !matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
+                            .then(|| Entrance::new(0, 18.0, 0.95))
+                    });
+                    if let Some(ent) = page_entrance.filter(|_| horiz == 0.0) {
+                        // ALWAYS bounce `page.root` & `page.above` up visibly on fresh open / page switch
+                        // (even when `Drawn::EnterCard` sprites also fire secondary staggered pops!).
+                        let boosted = Entrance::new(ent.stagger_ms, ent.rise_px.max(18.0), ent.from_scale.min(0.95));
+                        let sp = if matches!(what, What::Call) { cx.motion.notify() } else { cx.motion.card_enter() };
+                        for v in [&self.page.root, &self.page.above] {
+                            v.SetCenterPoint(Vector3 { X: self.page.size.w * ax, Y: self.page.size.h * ay, Z: 0.0 })?;
+                            let vis: Visual = v.cast()?;
+                            enter_visual(&vis, boosted, cx.scale, sp, into)?;
+                        }
+                    } else {
+                        let slide = if horiz != 0.0 {
+                            0.0
+                        } else if ay > 0.7 {
+                            18.0 * cx.scale
+                        } else if ay < 0.3 {
+                            -18.0 * cx.scale
+                        } else {
+                            0.0
+                        };
+                        let is_pill_alert = matches!(what, What::Island(smooth_core::config::Island::Pill | smooth_core::config::Island::Activity))
+                            && (matches!(cx.st.pill(), crate::state::Pill::Toast | crate::state::Pill::Code) || cx.st.active_live().is_some());
+                        let page_spring = if is_pill_alert {
+                            cx.motion.notify()
+                        } else if matches!(what, What::Home | What::Start | What::Tools | What::Spaces | What::EditSpace | What::Settings(_)) {
+                            cx.motion.card_enter()
+                        } else {
+                            cx.motion.panel()
+                        };
+                        for v in [&self.page.root, &self.page.above] {
+                            fade(v, Some(0.0), 1.0, into, out.mul_f32(0.20))?;
+                            v.SetCenterPoint(Vector3 { X: self.page.size.w * ax, Y: self.page.size.h * ay, Z: 0.0 })?;
+                            if page_spring.is_some() {
+                                scale(v, Some(if horiz != 0.0 { 0.94 } else { 0.92 }), 1.0, page_spring, Duration::ZERO)?;
+                                if horiz != 0.0 {
+                                    go(v, h!("Offset.X"), Some(horiz), 0.0, page_spring, Duration::ZERO)?;
+                                } else if slide != 0.0 {
+                                    go(v, h!("Offset.Y"), Some(slide), 0.0, page_spring, Duration::ZERO)?;
+                                }
+                            } else {
+                                zoom(v, Some(0.95), 1.0, into * 3)?;
+                            }
+                        }
+                    }
+                }
+                was.leave(out, cx.motion.retreat())?;
+            }
+            self.working_pulse = false;
+            self.old.push((was, Instant::now() + out));
+        } else if sized || other || dirty & views::topics(what) != 0 {
+            self.page.paint(cx, &self.glass, what, r, false)?;
+        }
+        self.rect = r;
+        if is_toast_swap {
+            self.glass.morph_to(self.shape(cx, r), spring, secondary, 0.955)
+        } else {
+            self.glass.move_to_fluid(self.shape(cx, r), spring, secondary, grow_h_leads)
+        }
+    }
+    /// Directional horizontal spring nudge (e.g. Alt+Tab CoverFlow carousel step).
+    pub fn nudge_x(&self, dx: f32, spring: Option<Spring>) -> Result<()> {
+        let Some(s) = spring else { return Ok(()) };
+        self.page.root.SetCenterPoint(Vector3 { X: self.page.size.w * 0.5, Y: self.page.size.h * 0.5, Z: 0.0 })?;
+        go(&self.page.root, h!("Offset.X"), Some(dx), 0.0, Some(s), Duration::ZERO)?;
+        scale(&self.page.root, Some(0.965), 1.0, Some(s), Duration::ZERO)
+    }
+    /// Toggle the GPU-only AI working breathing pulse on `self.page.root` (only restarts on state
+    /// transitions so idle surfaces consume strictly 0% GPU/CPU wakeups).
+    pub fn set_working_pulse(&mut self, active: bool) -> Result<()> {
+        if self.working_pulse == active {
+            return Ok(());
+        }
+        self.working_pulse = active;
+        self.page.root.SetCenterPoint(Vector3 { X: self.page.size.w * 0.5, Y: self.page.size.h * 0.5, Z: 0.0 })?;
+        play::working_pulse(&self.page.root.cast()?, active)
+    }
+    /// Butter-smooth horizontal page swipe entrance (`dir > 0` next from right, `dir < 0` prev from left)
+    /// for Quick Settings, Start, Mail folders, and paginated panels.
+    #[allow(dead_code)]
+    pub fn swipe_page(&self, dir: i8, motion: Motion) -> Result<()> {
+        if dir == 0 {
+            return Ok(());
+        }
+        let sp = motion.page_swipe();
+        let w = self.page.size.w;
+        play::page_swipe_in(&self.page.root.cast()?, dir, w, sp)?;
+        play::page_swipe_in(&self.page.above.cast()?, dir, w, sp)
+    }
+    /// Update surface palette/pack brushes and repaint cleanly in place without tearing down animations.
+    pub fn restyle_in_place(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+        let pal = cx.st.palette_for(&self.what);
+        self.glass.style(style, &pal)?;
+        if let Some(f) = &self.page.hover {
+            let _ = f.color(cx.gfx, pal.glow);
+        }
+        if let Some(f) = &self.page.ring {
+            let _ = f.color(cx.gfx, pal.accent);
+        }
+        if let Some(b) = &self.page.body {
+            let _ = b.hover.color(cx.gfx, pal.glow);
+            if let Some(f) = &b.ring {
+                let _ = f.color(cx.gfx, pal.accent);
+            }
+        }
+        let what = self.what.clone();
+        self.page.paint(cx, &self.glass, &what, self.rect, false)
+    }
+    /// Colours or sizes changed: start over, without a transition.
+    pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+        self.glass.style(style, &cx.st.pal)?;
+        for (p, _) in self.old.drain(..) {
+            p.remove(&self.glass);
+        }
+        let mut next = Page::new(cx, &self.glass)?;
+        next.paint(cx, &self.glass, &self.what, self.rect, false)?;
+        if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
+            b.resume(cx, &self.what, old.scroll_pos())?;
+        }
+        self.working_pulse = false;
+        std::mem::replace(&mut self.page, next).remove(&self.glass);
+        Ok(())
+    }
+    /// A point of the overlay as a point of the page, if it is on this glass.
+    pub fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.rect.contains(x, y).then_some((x - self.rect.x, y - self.rect.y))
+    }
+    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        let glass = &self.glass;
+        self.old.retain(|(p, t)| {
+            if now >= *t {
+                p.remove(glass);
+            }
+            now < *t
+        });
+        if self.old.is_empty() && self.old.capacity() > 4 {
+            self.old.shrink_to_fit();
+        }
+        let a = self.glass.tick(now).ok().flatten();
+        let b = self.page.tick(now);
+        self.old.iter().map(|o| o.1).chain(a).chain(b).min()
+    }
+}
+
+/// Whether hovering from `from` to `to` (both in page physical pixels) should glide smoothly.
+/// Smooth glides universally across ANY two buttons, cards, tiles, or tabs within the same panel
+/// regardless of width, height, or alignment.
+fn should_glide_hover(from: Rect, to: Rect, k: f32) -> bool {
+    (from.cx() - to.cx()).hypot(from.cy() - to.cy()) < 1600.0 * k.max(1.0)
+}
+
+/// Convert a body-scroller local physical-pixel rect into page physical pixels.
+fn body_to_page_px(r: Rect, body_area: Rect, scroll_pos: f32, k: f32) -> Rect {
+    r.offset(body_area.x * k, (body_area.y - scroll_pos) * k)
+}
+
+/// Convert a page physical-pixel rect into body-scroller local physical pixels.
+fn page_to_body_px(r: Rect, body_area: Rect, scroll_pos: f32, k: f32) -> Rect {
+    r.offset(-body_area.x * k, (-body_area.y + scroll_pos) * k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn universal_hover_glides_across_unequal_sizes_and_chrome_body_boundary() {
+        // Unequal-width, non-collinear controls (e.g. wide Wi-Fi card -> small icon button) ALWAYS glide!
+        let wifi_card = rect(14.0, 60.0, 170.0, 64.0);
+        let tiny_btn = rect(312.0, 18.0, 28.0, 28.0);
+        assert!(should_glide_hover(wifi_card, tiny_btn, 1.5));
+
+        // Chrome <-> Body coordinate handoff is exact inverse across DPI & scroll offsets.
+        let area = rect(14.0, 120.0, 340.0, 260.0);
+        let scroll = 48.0;
+        let k = 1.5;
+        let body_local = rect(8.0, 92.0, 100.0, 44.0);
+        let page = body_to_page_px(body_local, area, scroll, k);
+        let back = page_to_body_px(page, area, scroll, k);
+        assert!((back.x - body_local.x).abs() < 1e-3);
+        assert!((back.y - body_local.y).abs() < 1e-3);
+        assert!((back.w - body_local.w).abs() < 1e-3);
+        assert!((back.h - body_local.h).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mail_state_isolates_folders_and_scopes_unread_only_to_inbox() {
+        use smooth_platform::mail::{MailFolder, Message};
+        let msg = |uid: u32, folder: MailFolder, unread: bool| Message {
+            uid,
+            account: "a@b.com".into(),
+            from_name: "Sender".into(),
+            from_email: "s@b.com".into(),
+            subject: format!("Sub {uid}"),
+            snippet: String::new(),
+            at: 100,
+            unread,
+            starred: folder == MailFolder::Starred,
+            folder,
+        };
+        let mut ms = crate::state::MailState::default();
+        ms.set_folder_messages(MailFolder::Inbox, vec![msg(1, MailFolder::Inbox, true), msg(2, MailFolder::Inbox, false)]);
+        ms.set_folder_messages(MailFolder::Sent, vec![msg(10, MailFolder::Sent, false)]);
+        ms.unread_only = true;
+        // Inbox respects unread_only.
+        assert_eq!(ms.visible_messages().iter().map(|m| m.uid).collect::<Vec<_>>(), vec![1]);
+        // Switching to Sent NEVER leaks Inbox emails and NEVER hides read Sent emails!
+        ms.folder = MailFolder::Sent;
+        assert_eq!(ms.visible_messages().iter().map(|m| m.uid).collect::<Vec<_>>(), vec![10]);
+        // Switching to an uncached folder (Trash) returns empty while syncing — NEVER Inbox!
+        ms.folder = MailFolder::Trash;
+        assert!(ms.visible_messages().is_empty());
+    }
+    #[test]
+    fn strips_meet_without_sharing_a_pixel() {
+        for screen in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for size in [0.88, 1.0, 1.14, 1.3] {
+                let k: f32 = screen * size;
+                for i in 0..20 {
+                    let (y, h) = strip(i, 1e5, k);
+                    let next = strip(i + 1, 1e5, k).0;
+                    assert_eq!((y * k).round() + (h * k).ceil(), (next * k).round(), "strip {i} at {k}");
+                    assert!(((y * k) - (y * k).round()).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn page_transition_preserves_glass_pin_and_runs_countdown() {
+        use smooth_compose::Backdrop;
+        use smooth_core::config::Island;
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = Gfx::new().unwrap();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.bar.venom = true;
+        let lens = Lens::new(&gfx).unwrap();
+        let style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 1.0).unwrap();
+        let motion = Motion::default();
+        let ctx = Ctx { apps: 6, monitor: 1, w: 1920.0, h: 1080.0 };
+        let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+        let mut s = Surface::new(&cx, &style, (1920.0, 1080.0), &What::Island(Island::Pill), rect(800.0, 1030.0, 240.0, 42.0), (0.5, 1.0)).unwrap();
+
+        // Transition Pill -> Home -> Tools -> Music with venom slide/scale animations active.
+        for (what, r) in [
+            (What::Home, rect(750.0, 460.0, 412.0, 612.0)),
+            (What::Tools, rect(760.0, 576.0, 384.0, 496.0)),
+            (What::Music, rect(770.0, 576.0, 360.0, 496.0)),
+        ] {
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+            s.update_fluid(&cx, &what, r, views::topic::ALL, motion.panel(), motion.morph_lag(), true).unwrap();
+            assert_ne!(s.page.pin_root, s.page.root, "pin_root must stay distinct from animated root");
+            assert_ne!(s.page.pin_above, s.page.above, "pin_above must stay distinct from animated above");
+            assert_eq!(s.page.root.Parent().unwrap().cast::<ContainerVisual>().unwrap(), s.page.pin_root);
+            assert_eq!(s.page.above.Parent().unwrap().cast::<ContainerVisual>().unwrap(), s.page.pin_above);
+        }
+
+        // Transition to standalone What::Toast with GPU Countdown ring, hover-pause, resume, and same-card swap.
+        let note = smooth_platform::notify::Note { id: 7, app: "Mail".into(), aumid: "Mail".into(), title: "Olek".into(), body: "Lunch?".into(), at: 10, face: None, link: None, can_reply: false };
+        st.toast = Some(crate::state::Toast::new(note, Duration::from_secs(6), crate::state::To::Sender));
+        let toast_r = rect(1546.0, 912.0, 360.0, 114.0);
+        {
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+            s.update_fluid(&cx, &What::Toast, toast_r, views::topic::ALL, motion.notify(), motion.morph_lag(), true).unwrap();
+            assert!(s.page.countdown.is_some());
+            assert!(!s.page.countdown.as_ref().unwrap().2);
+        }
+        st.toast.as_mut().unwrap().pause(Instant::now());
+        {
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+            s.update_fluid(&cx, &What::Toast, toast_r, views::topic::PILL | views::topic::NOTES, motion.notify(), None, false).unwrap();
+            assert!(s.page.countdown.as_ref().unwrap().2, "countdown must pause on hover");
+        }
+        st.toast.as_mut().unwrap().resume(Instant::now());
+        {
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+            s.update_fluid(&cx, &What::Toast, toast_r, views::topic::PILL | views::topic::NOTES, motion.notify(), None, false).unwrap();
+            assert!(!s.page.countdown.as_ref().unwrap().2, "countdown must resume after hover");
+        }
+    }
+
+    #[test]
+    fn live_call_body_sprites_and_pack_restyle_in_place_work_cleanly() {
+        use smooth_compose::Backdrop;
+        use smooth_core::config::{Island, PanelLook};
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = Gfx::new().unwrap();
+        // Deliberately simulate a Windows PC with SPI_GETCLIENTAREAANIMATION = false!
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        assert!(st.cfg.look.animations, "Smooth animations stay ON by default even when Windows animations are off");
+        assert!(!st.cfg.look.outline, "glossy outline is OFF by default");
+        let motion = Motion { reduced: !st.cfg.look.animations, ..Default::default() };
+        assert!(!motion.reduced);
+        let lens = Lens::new(&gfx).unwrap();
+        let style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 1.0).unwrap();
+        let ctx = Ctx { apps: 6, monitor: 1, w: 1920.0, h: 1080.0 };
+
+        // Settings body produces animated ToggleThumb and SegmentPill sprites inside scrolled Body.
+        let mut settings = {
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+            Surface::new(&cx, &style, (1920.0, 1080.0), &What::Settings(crate::state::Page::Look), rect(520.0, 200.0, 880.0, 620.0), (0.5, 0.5)).unwrap()
+        };
+        let body = settings.page.body.as_ref().expect("Settings has a scrollable body");
+        assert!(body.sprites.keys().any(|k| k.starts_with("tog:")), "toggles emit GPU sprites inside Body");
+        assert!(body.sprites.keys().any(|k| k.starts_with("seg:")), "segments emit GPU sprites inside Body");
+
+        // Switching across all 6 app-wide Design Packs via restyle_in_place keeps the page alive.
+        let root_before = settings.page.root.clone();
+        for pack in PanelLook::ALL {
+            st.cfg.look.panel_look = *pack;
+            st.pal = smooth_core::color::Palette::for_pack(true, pack.pack().default_accent(true), st.cfg.look.tint, pack.pack(), false);
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+            settings.restyle_in_place(&cx, &style).unwrap();
+        }
+        assert_eq!(settings.page.root, root_before, "in-place pack restyle must not tear down page visuals");
+
+        // Live Xbox Party call pill (dedicated Island::Activity) & expanded What::Call panel.
+        st.live_call = Some(crate::state::LiveCall {
+            info: smooth_core::live::CallInfo {
+                key: "demo:xbox-party".into(),
+                app: "Xbox Party Chat Host".into(),
+                detail: "In party".into(),
+                kind: smooth_core::live::CallKind::Party,
+                color: smooth_core::color::rgb(0x22c55e),
+                camera: false,
+            },
+            activity: smooth_platform::privacy::Activity {
+                key: "demo:xbox-party".into(),
+                icon_key: "Microsoft.XboxGamingOverlay".into(),
+                pid: 0,
+                exe: String::new(),
+                aumid: "Microsoft.XboxGamingOverlay".into(),
+                name: "Xbox Party Chat Host".into(),
+                kind: smooth_platform::privacy::ActivityKind::Party,
+                camera: false,
+                screen: false,
+            },
+            started: Instant::now() - Duration::from_secs(95),
+            dismissed: false,
+            demo_until: Some(Instant::now() + Duration::from_secs(30)),
+        });
+        assert_eq!(st.activity_pill(), Some(crate::state::ActivityPill::Call));
+        let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+        let mut pill = Surface::new(&cx, &style, (1920.0, 1080.0), &What::Island(Island::Activity), rect(980.0, 1028.0, 176.0, 44.0), (0.0, 1.0)).unwrap();
+        pill.update_fluid(&cx, &What::Call, rect(980.0, 500.0, 352.0, 560.0), views::topic::ALL, motion.notify(), motion.morph_lag(), true).unwrap();
+    }
+
+    #[test]
+    fn multi_strip_body_preserves_and_deduplicates_spots_across_tall_panels() {
+        use crate::state::Act;
+        use crate::ui::Role;
+        use smooth_compose::Backdrop;
+        use windows::Win32::System::WinRT::*;
+
+        // 1. Pure unit test for `merge_strip_outs`: Strip 0 spots survive Strip 1, duplicates collapse.
+        let mk_spot = |x, y, w, h, label: &str| Spot {
+            r: rect(x, y, w, h),
+            act: Act::None,
+            alt: Act::None,
+            label: label.into(),
+            detail: String::new(),
+            role: Role::Button,
+            glow: Some(12.0),
+            value: 0.0,
+            tip: None,
+            drag: None,
+            take: None,
+            pic: None,
+        };
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            Out {
+                spots: vec![mk_spot(0.0, 10.0, 360.0, 98.0, "Study"), mk_spot(0.0, 460.0, 360.0, 58.0, "Keep what's open")],
+                ..Default::default()
+            },
+        );
+        map.insert(
+            1,
+            Out {
+                spots: vec![mk_spot(0.0, 460.0, 360.0, 58.0, "Keep what's open"), mk_spot(0.0, 560.0, 360.0, 50.0, "Code")],
+                ..Default::default()
+            },
+        );
+        let merged = merge_strip_outs(&map);
+        let labels: Vec<&str> = merged.spots.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Study", "Keep what's open", "Code"]);
+
+        // 2. Real compositor multi-strip Body test on What::Spaces (body height > 480 DIP => 2 strips).
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = Gfx::new().unwrap();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let st = State::new(Default::default(), look);
+        let lens = Lens::new(&gfx).unwrap();
+        let style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 1.0).unwrap();
+        let motion = Motion::default();
+        let ctx = Ctx { apps: 6, monitor: 1, w: 1920.0, h: 1080.0 };
+        let (sw, sh) = views::size(&st, &gfx.shared, ctx, &What::Spaces);
+        let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+        let spaces = Surface::new(&cx, &style, (1920.0, 1080.0), &What::Spaces, rect(760.0, 400.0, sw, sh), (0.5, 1.0)).unwrap();
+        let body = spaces.page.body.as_ref().expect("Spaces has scrollable body");
+        assert!(body.strips.len() >= 2, "default Spaces spans >= 2 strips (total={})", body.total);
+        // Every Space card in Strip 0 MUST have live spots even though Strip 1 painted after Strip 0!
+        for name in ["Study", "Work", "Gaming"] {
+            assert!(body.out.spots.iter().any(|s| s.label == name), "Strip 0 Space card '{name}' lost its Spot!");
+        }
+        assert!(body.out.spots.iter().any(|s| matches!(s.act, Act::SpaceEdit(0))), "SpaceEdit(0) spot missing!");
+        assert!(body.out.spots.iter().any(|s| matches!(s.act, Act::SpaceNew)), "SpaceNew spot missing!");
+        // Direct hit-test on Space 0 card coordinates inside Spaces panel must resolve to Place::Body(_).
+        let hit = spaces.page.hit(body.area.x + 60.0, body.area.y + 40.0);
+        assert!(matches!(hit, Some(Place::Body(_))), "clicking Study card must hit Place::Body, got {hit:?}");
+    }
+
+    #[test]
+    fn full_card_spot_first_with_nested_button_second_preserves_order_and_hit_priority() {
+        use crate::state::Act;
+        use crate::ui::Role;
+
+        let card_spot = Spot {
+            r: rect(12.0, 20.0, 340.0, 74.0),
+            act: Act::NoteOpen(1),
+            alt: Act::None,
+            label: "Card".into(),
+            detail: String::new(),
+            role: Role::Button,
+            glow: Some(16.0),
+            value: 0.0,
+            tip: None,
+            drag: None,
+            take: None,
+            pic: None,
+        };
+        let btn_spot = Spot {
+            r: rect(316.0, 41.0, 26.0, 26.0),
+            act: Act::NoteDismiss(1),
+            alt: Act::None,
+            label: "Dismiss".into(),
+            detail: String::new(),
+            role: Role::Button,
+            glow: Some(13.0),
+            value: 0.0,
+            tip: None,
+            drag: None,
+            take: None,
+            pic: None,
+        };
+        let mut map = BTreeMap::new();
+        map.insert(0, Out { spots: vec![card_spot, btn_spot], ..Default::default() });
+        let merged = merge_strip_outs(&map);
+        assert_eq!(merged.spots.len(), 2);
+        // Hit on left/middle/right padding of card -> hits full-width card spot (index 0).
+        let hit_card = merged.spots.iter().rposition(|s| s.r.contains(345.0, 24.0));
+        assert_eq!(hit_card, Some(0), "card right edge must still highlight the full 100% card");
+        // Hit directly on circular X button -> nested button emitted second wins via rposition (index 1).
+        let hit_btn = merged.spots.iter().rposition(|s| s.r.contains(329.0, 54.0));
+        assert_eq!(hit_btn, Some(1), "circular action button inside card must win hit-testing");
+    }
+}

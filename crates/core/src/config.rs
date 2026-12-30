@@ -1,0 +1,1284 @@
+//! Settings. One TOML file; anything missing or wrong falls back to its default.
+pub use crate::color::ColorTheme;
+use crate::color::Color;
+use crate::feeds::Town;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+macro_rules! choice {
+    ($(#[$m:meta])* $n:ident { $($v:ident),+ }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $n { #[default] $($v),+ }
+        impl $n { pub const ALL: &'static [$n] = &[$($n::$v),+]; }
+    };
+}
+
+choice!(Edge { Bottom, Top });
+choice!(
+    /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
+    /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
+    AppsOn { Everywhere, MainAndOwn, Own }
+);
+choice!(
+    /// When the bar leaves by itself.
+    Hide { Never, Covered, Always }
+);
+choice!(
+    /// Which limit of an account stands for all of them.
+    Number { Fullest, Session, Week }
+);
+choice!(
+    /// What the numbers and rings of the AI limits stand for.
+    Count { Left, Used }
+);
+choice!(
+    /// How much of the AI limits the bar shows: only rings, one inside the other, or also words.
+    Detail { Rings, Numbers, Names }
+);
+choice!(
+    /// Which news of the agents in T3 Code the pill tells: none, only when one cannot go on alone, or also when one is done.
+    Agents { Off, Needed, All }
+);
+choice!(
+    /// Where an AI account is shown.
+    Seat { Bar, Panel, Hidden }
+);
+choice!(
+    /// What the disk island tells: the space that is left, or how busy the drive is.
+    DiskShows { Free, Activity }
+);
+choice!(Glass { Solid, Live, Wallpaper });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelLook {
+    #[default]
+    #[serde(alias = "refract", alias = "lumo")]
+    Smooth,
+    Pebbles,
+    Graphite,
+    Ink,
+    Glow,
+    Poster,
+}
+
+impl PanelLook {
+    pub const ALL: &'static [PanelLook] = &[
+        PanelLook::Smooth,
+        PanelLook::Pebbles,
+        PanelLook::Graphite,
+        PanelLook::Ink,
+        PanelLook::Glow,
+        PanelLook::Poster,
+    ];
+    pub const fn pack(self) -> smooth_shapes::color::Pack {
+        match self {
+            PanelLook::Smooth => smooth_shapes::color::Pack::Smooth,
+            PanelLook::Pebbles => smooth_shapes::color::Pack::Pebbles,
+            PanelLook::Graphite => smooth_shapes::color::Pack::Graphite,
+            PanelLook::Ink => smooth_shapes::color::Pack::Ink,
+            PanelLook::Glow => smooth_shapes::color::Pack::Glow,
+            PanelLook::Poster => smooth_shapes::color::Pack::Poster,
+        }
+    }
+}
+
+/// Visual layout style for the expanded Music player (`Settings -> Music`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MusicStyle {
+    #[default]
+    Original,
+    Pebbles,
+    Poster,
+    Ink,
+    TintedCards,
+    Vinyl,
+    Mini,
+}
+
+impl MusicStyle {
+    pub const ALL: &'static [MusicStyle] = &[
+        MusicStyle::Original,
+        MusicStyle::Pebbles,
+        MusicStyle::Poster,
+        MusicStyle::Ink,
+        MusicStyle::TintedCards,
+        MusicStyle::Vinyl,
+        MusicStyle::Mini,
+    ];
+    pub const fn label(self) -> &'static str {
+        match self {
+            MusicStyle::Original => "Original",
+            MusicStyle::Pebbles => "Pebbles",
+            MusicStyle::Poster => "Poster",
+            MusicStyle::Ink => "Ink",
+            MusicStyle::TintedCards => "Tinted cards",
+            MusicStyle::Vinyl => "Vinyl",
+            MusicStyle::Mini => "Mini",
+        }
+    }
+}
+
+/// Per-panel visual shape style (`Settings -> Panels`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelStyle {
+    #[default]
+    #[serde(alias = "smooth", alias = "lumo")]
+    Original,
+    Pebbles,
+    Graphite,
+    Ink,
+    Glow,
+    Poster,
+    Workshop,
+    Columns,
+}
+
+impl PanelStyle {
+    pub const ALL: &'static [PanelStyle] = &[
+        PanelStyle::Original,
+        PanelStyle::Pebbles,
+        PanelStyle::Graphite,
+        PanelStyle::Ink,
+        PanelStyle::Glow,
+        PanelStyle::Poster,
+        PanelStyle::Workshop,
+        PanelStyle::Columns,
+    ];
+    pub const fn label(self) -> &'static str {
+        match self {
+            PanelStyle::Original => "Original",
+            PanelStyle::Pebbles => "Pebbles",
+            PanelStyle::Graphite => "Graphite",
+            PanelStyle::Ink => "Ink",
+            PanelStyle::Glow => "Glow",
+            PanelStyle::Poster => "Poster",
+            PanelStyle::Workshop => "Workshop",
+            PanelStyle::Columns => "Columns",
+        }
+    }
+    pub const fn pack(self) -> smooth_shapes::color::Pack {
+        match self {
+            PanelStyle::Original | PanelStyle::Workshop | PanelStyle::Columns => smooth_shapes::color::Pack::Smooth,
+            PanelStyle::Pebbles => smooth_shapes::color::Pack::Pebbles,
+            PanelStyle::Graphite => smooth_shapes::color::Pack::Graphite,
+            PanelStyle::Ink => smooth_shapes::color::Pack::Ink,
+            PanelStyle::Glow => smooth_shapes::color::Pack::Glow,
+            PanelStyle::Poster => smooth_shapes::color::Pack::Poster,
+        }
+    }
+    pub const fn from_panel_look(look: PanelLook) -> PanelStyle {
+        match look {
+            PanelLook::Smooth => PanelStyle::Original,
+            PanelLook::Pebbles => PanelStyle::Pebbles,
+            PanelLook::Graphite => PanelStyle::Graphite,
+            PanelLook::Ink => PanelStyle::Ink,
+            PanelLook::Glow => PanelStyle::Glow,
+            PanelLook::Poster => PanelStyle::Poster,
+        }
+    }
+}
+
+/// Procedural desktop wallpaper settings (`Settings -> Wallpaper`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperCfg {
+    /// Active procedural preset ID (`"horizon"`, `"dunes"`, `"silk"`, `"pebbles"`, `"contours"`, `"aurora"`).
+    pub preset: Option<String>,
+    /// Optional custom hex color override (`None` = Auto / follows active Theme accent).
+    pub color: Option<String>,
+}
+
+choice!(
+    /// Icon preset for a Space workspace.
+    SpaceIcon { Work, Code, Study, Web, Gaming, Create, Music, Evening }
+);
+choice!(
+    /// How windows in a Space are arranged on screen.
+    SpaceLayout { Free, Halves, Focus, Thirds, Grid }
+);
+
+/// One app or URL belonging to a Space.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceApp {
+    /// Installed app ID, executable path, or `https://...` URL.
+    pub target: String,
+    /// Display label shown in the Spaces list & monitor preview.
+    pub name: String,
+    /// Optional saved `[x, y, w, h]` desktop bounds for `SpaceLayout::Free`.
+    pub bounds: Option<[f32; 4]>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A named workspace that launches and tiles a group of apps/URLs in one go (`Win+Alt+1..9`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Space {
+    pub id: String,
+    pub name: String,
+    pub icon: SpaceIcon,
+    pub apps: Vec<SpaceApp>,
+    pub layout: SpaceLayout,
+    pub dnd: bool,
+    pub all_at_once: bool,
+    /// When `false`, minimizes other unrelated windows on the target monitor when launching this Space.
+    #[serde(default = "yes")]
+    pub keep_open: bool,
+}
+
+impl Default for Space {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            icon: SpaceIcon::Work,
+            apps: vec![],
+            layout: SpaceLayout::Free,
+            dnd: false,
+            all_at_once: true,
+            keep_open: true,
+        }
+    }
+}
+
+impl Space {
+    /// Default spaces provided on first launch (`Study`, `Work`, `Gaming`).
+    pub fn defaults() -> Vec<Space> {
+        vec![
+            Space {
+                id: "study".into(),
+                name: "Study".into(),
+                icon: SpaceIcon::Study,
+                apps: vec![
+                    SpaceApp { target: "MSEdge".into(), name: "Microsoft Edge".into(), bounds: None },
+                    SpaceApp { target: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(), name: "Notepad".into(), bounds: None },
+                ],
+                layout: SpaceLayout::Halves,
+                dnd: true,
+                all_at_once: true,
+                keep_open: true,
+            },
+            Space {
+                id: "work".into(),
+                name: "Work".into(),
+                icon: SpaceIcon::Work,
+                apps: vec![
+                    SpaceApp { target: "MSEdge".into(), name: "Microsoft Edge".into(), bounds: None },
+                    SpaceApp { target: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), name: "Terminal".into(), bounds: None },
+                ],
+                layout: SpaceLayout::Focus,
+                dnd: false,
+                all_at_once: true,
+                keep_open: true,
+            },
+            Space {
+                id: "gaming".into(),
+                name: "Gaming".into(),
+                icon: SpaceIcon::Gaming,
+                apps: vec![],
+                layout: SpaceLayout::Free,
+                dnd: true,
+                all_at_once: true,
+                keep_open: false,
+            },
+        ]
+    }
+    /// One-click starter templates shown under "Ready to use".
+    pub fn templates() -> Vec<Space> {
+        vec![
+            Space {
+                id: "tpl-code".into(),
+                name: "Code".into(),
+                icon: SpaceIcon::Code,
+                apps: vec![
+                    SpaceApp { target: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), name: "Terminal".into(), bounds: None },
+                    SpaceApp { target: "MSEdge".into(), name: "Browser".into(), bounds: None },
+                ],
+                layout: SpaceLayout::Focus,
+                dnd: true,
+                all_at_once: true,
+                keep_open: true,
+            },
+            Space {
+                id: "tpl-create".into(),
+                name: "Create".into(),
+                icon: SpaceIcon::Create,
+                apps: vec![SpaceApp { target: "Microsoft.Paint_8wekyb3d8bbwe!App".into(), name: "Paint".into(), bounds: None }],
+                layout: SpaceLayout::Halves,
+                dnd: false,
+                all_at_once: true,
+                keep_open: true,
+            },
+            Space {
+                id: "tpl-music".into(),
+                name: "Music".into(),
+                icon: SpaceIcon::Music,
+                apps: vec![],
+                layout: SpaceLayout::Free,
+                dnd: false,
+                all_at_once: true,
+                keep_open: true,
+            },
+            Space {
+                id: "tpl-evening".into(),
+                name: "Evening".into(),
+                icon: SpaceIcon::Evening,
+                apps: vec![],
+                layout: SpaceLayout::Free,
+                dnd: true,
+                all_at_once: true,
+                keep_open: true,
+            },
+        ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpacesCfg {
+    pub items: Vec<Space>,
+}
+
+impl Default for SpacesCfg {
+    fn default() -> Self {
+        Self { items: Space::defaults() }
+    }
+}
+
+/// A named folder/group of apps inside the Start menu pinned grid.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppGroup {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartIcon {
+    #[default]
+    WindowsBlue,
+    WindowsAccent,
+    #[serde(alias = "lumo")]
+    Smooth,
+}
+choice!(Indicator { Blue, Accent, White });
+choice!(PillIdle { Date, Weather, DateWeather, Greeting, Nothing });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePart {
+    #[default]
+    Everywhere,
+    Bar,
+    Start,
+    Quick,
+    Home,
+    Notifications,
+    Settings,
+}
+impl ThemePart {
+    pub const ALL: &'static [ThemePart] = &[
+        ThemePart::Everywhere,
+        ThemePart::Bar,
+        ThemePart::Start,
+        ThemePart::Quick,
+        ThemePart::Home,
+        ThemePart::Notifications,
+        ThemePart::Settings,
+    ];
+    pub const PARTS: &'static [ThemePart] = &[
+        ThemePart::Bar,
+        ThemePart::Start,
+        ThemePart::Quick,
+        ThemePart::Home,
+        ThemePart::Notifications,
+        ThemePart::Settings,
+    ];
+}
+choice!(Theme { Dark, Light, Auto });
+choice!(MotionStyle { Fluid, Springy, Calm });
+choice!(MotionSpeed { Normal, Relaxed, Snappy });
+choice!(Clock { Auto, H24, H12 });
+choice!(Units { Celsius, Fahrenheit });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Size {
+    #[default]
+    Normal,
+    Auto,
+    #[serde(alias = "compact")]
+    Small,
+    #[serde(alias = "large")]
+    Big,
+    #[serde(alias = "larger")]
+    Huge,
+}
+impl Size {
+    pub const ALL: &'static [Size] = &[Size::Auto, Size::Small, Size::Normal, Size::Big, Size::Huge];
+    pub fn factor(self) -> f32 {
+        match self {
+            Size::Auto => 1.0,
+            Size::Small => 0.86,
+            Size::Normal => 1.0,
+            Size::Big => 1.14,
+            Size::Huge => 1.28,
+        }
+    }
+    /// Adaptive scale factor based on the monitor's logical height (`physical_h / dpi_scale`).
+    pub fn factor_for(self, logical_h: f32) -> f32 {
+        match self {
+            Size::Auto => {
+                if logical_h <= 780.0 {
+                    0.88
+                } else if logical_h <= 960.0 {
+                    0.94
+                } else if logical_h >= 1350.0 {
+                    1.10
+                } else {
+                    1.0
+                }
+            }
+            other => other.factor(),
+        }
+    }
+}
+choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(
+    /// Where notification toasts and screenshot cards appear on screen.
+    NotifyAnchor { BottomRight, TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, InPill }
+);
+
+impl Engine {
+    pub fn url(self, q: &str) -> String {
+        let base = match self {
+            Engine::Google => "https://www.google.com/search?q=",
+            Engine::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Engine::Bing => "https://www.bing.com/search?q=",
+            Engine::Brave => "https://search.brave.com/search?q=",
+        };
+        format!("{base}{}", crate::search::encode(q))
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::Google => "Google",
+            Engine::DuckDuckGo => "DuckDuckGo",
+            Engine::Bing => "Bing",
+            Engine::Brave => "Brave",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Island {
+    Status,
+    Clock,
+    Pill,
+    Activity,
+    Apps,
+    Memory,
+    Cpu,
+    Disk,
+    Network,
+    Ai,
+    Github,
+    ScreenTime,
+    Wallpaper,
+    Tray,
+    ShowDesktop,
+}
+
+impl Island {
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Clock,
+        Island::Pill,
+        Island::Activity,
+        Island::Apps,
+        Island::Memory,
+        Island::Cpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+        Island::Tray,
+        Island::ShowDesktop,
+    ];
+    /// Every bar island (including Pill, Activity, Clock, Apps, Status) can be reordered or
+    /// toggled off as long as at least one visible island remains on the bar.
+    pub fn fixed(self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub general: General,
+    pub look: Look,
+    pub bar: Bar,
+    pub home: Home,
+    pub weather: WeatherCfg,
+    pub search: SearchCfg,
+    pub alerts: Alerts,
+    pub games: Games,
+    pub feeds: Feeds,
+    pub ai: Ai,
+    pub spaces: SpacesCfg,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// `auto`, or the code of one of the languages in `i18n`.
+    pub language: String,
+    pub name: String,
+    pub size: Size,
+    pub replace_taskbar: bool,
+    pub win_key: bool,
+    pub alt_tab: bool,
+    pub media_keys: bool,
+    /// Win+V opens our list of copied things.
+    pub clips_key: bool,
+    pub clock: Clock,
+    pub week_starts_monday: bool,
+    pub welcomed: bool,
+    /// Ask GitHub for new versions.
+    pub updates: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub theme: Theme,
+    /// Global visual theme applied everywhere (defaults to `ColorTheme::PureBlack`).
+    pub color_theme: ColorTheme,
+    /// Optional per-part theme overrides (e.g. Bar, Start, Quick Settings, Home, Notifications, Settings).
+    pub part_themes: BTreeMap<ThemePart, ColorTheme>,
+    pub glass: Glass,
+    pub panel_look: PanelLook,
+    /// Per-panel shape/layout overrides keyed by panel ID (`"settings"`, `"wifi"`, `"sound"`, `"day"`, `"music"`, `"start"`, etc.).
+    pub panel_styles: BTreeMap<String, PanelStyle>,
+    /// Expanded Music player layout preset (`Original`, `Pebbles`, `Poster`, `Ink`, `TintedCards`, `Vinyl`, `Mini`).
+    pub music_style: MusicStyle,
+    /// Procedural desktop wallpaper preset & accent color override.
+    pub wallpaper: WallpaperCfg,
+    /// Subtle flat panel hairline border; off by default for pure matte surfaces.
+    pub outline: bool,
+    /// Enable GPU spring animations across the app regardless of Windows VisualFX flags.
+    pub animations: bool,
+    /// Smoothly animate apps collapsing into and opening out of their taskbar icon.
+    pub window_anim: bool,
+    /// 0.3 (clear) – 0.95 (nearly solid).
+    pub tint: f32,
+    /// Optional custom hex accent (`""` = active theme's unified accent).
+    pub accent: String,
+    pub font: String,
+    pub style: MotionStyle,
+    pub speed: MotionSpeed,
+    pub marquee: bool,
+    pub album_colour: bool,
+}
+
+impl Look {
+    /// Resolve the active `ColorTheme` for `part` (falls back to global `color_theme`).
+    pub fn theme_for(&self, part: ThemePart) -> ColorTheme {
+        if part == ThemePart::Everywhere {
+            return self.color_theme;
+        }
+        self.part_themes.get(&part).copied().unwrap_or(self.color_theme)
+    }
+    /// Apply `theme` either everywhere (clearing per-part overrides & conflicting accent) or to one specific UI part.
+    pub fn set_theme(&mut self, part: ThemePart, theme: ColorTheme) {
+        if part == ThemePart::Everywhere {
+            self.color_theme = theme;
+            self.part_themes.clear();
+            self.accent.clear();
+        } else if theme == self.color_theme {
+            self.part_themes.remove(&part);
+        } else {
+            self.part_themes.insert(part, theme);
+        }
+    }
+    /// Resolve the active `PanelStyle` for one panel key (`"quick"`, `"wifi"`, `"day"`, etc.).
+    pub fn panel_style_for(&self, panel: &str) -> PanelStyle {
+        self.panel_styles
+            .get(panel)
+            .copied()
+            .unwrap_or_else(|| PanelStyle::from_panel_look(self.panel_look))
+    }
+    /// Set a per-panel style override (removing the entry when it matches the global default).
+    pub fn set_panel_style(&mut self, panel: &str, style: PanelStyle) {
+        if style == PanelStyle::from_panel_look(self.panel_look) {
+            self.panel_styles.remove(panel);
+        } else {
+            self.panel_styles.insert(panel.to_string(), style);
+        }
+    }
+    /// Clear a per-part override so it inherits the global theme again.
+    pub fn reset_part(&mut self, part: ThemePart) {
+        if part != ThemePart::Everywhere {
+            self.part_themes.remove(&part);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    pub edge: Edge,
+    pub order: Vec<Island>,
+    pub all_screens: bool,
+    /// Only with a bar on every screen.
+    pub apps_on: AppsOn,
+    /// Open panels beside the bar without moving its islands.
+    pub floating_panels: bool,
+    pub hide: Hide,
+    /// Only while the bar never hides.
+    pub reserve_space: bool,
+    /// Bar height in device-independent pixels (compact default: 36).
+    pub height: f32,
+    /// Gap between islands in device-independent pixels.
+    pub gap: f32,
+    /// App icon size in device-independent pixels.
+    pub icon_size: f32,
+    /// Which Start mark to display in the Apps island.
+    pub start_icon: StartIcon,
+    /// Color of the active running-app indicator bar.
+    pub indicator: Indicator,
+    /// Show the Search button in the Apps island.
+    pub show_search: bool,
+    /// Show the Task View / Window Switcher button in the Apps island.
+    pub show_switcher: bool,
+    /// Show the Clipboard button in the Apps island.
+    pub show_clips: bool,
+    /// What the center pill displays at rest.
+    pub idle: PillIdle,
+    pub magnify: bool,
+    pub magnify_scale: f32,
+    pub wave: bool,
+    pub venom: bool,
+    pub middle_click_closes: bool,
+    pub labels: bool,
+    pub disk: DiskShows,
+    /// App ids. `None` until the first change: then the taskbar's own pins are used.
+    pub pins: Option<Vec<String>>,
+    pub hidden_apps: Vec<String>,
+    pub icons: BTreeMap<String, String>,
+    pub start_pins: Option<Vec<String>>,
+    /// Named folders/groups of apps inside Start.
+    pub start_groups: Vec<AppGroup>,
+    /// Persistent notification icon identities, in the order they were pinned.
+    pub tray_pins: Vec<String>,
+}
+
+impl Bar {
+    pub fn toggle_tray_pin(&mut self, key: &str) {
+        if self.tray_pins.iter().any(|k| k == key) {
+            self.tray_pins.retain(|k| k != key);
+        } else {
+            self.tray_pins.push(key.to_owned());
+            if !self.order.contains(&Island::Tray) {
+                let at = self.order.iter().position(|i| *i == Island::Status).unwrap_or(0);
+                self.order.insert(at, Island::Tray);
+            }
+        }
+    }
+}
+
+impl Bar {
+    pub const HEIGHT_MIN: f32 = 34.0;
+    pub const HEIGHT_MAX: f32 = 54.0;
+    pub const GAP_MIN: f32 = 2.0;
+    pub const GAP_MAX: f32 = 16.0;
+    pub const ICON_SIZE_MIN: f32 = 16.0;
+    pub const ICON_SIZE_MAX: f32 = 32.0;
+    pub const MAGNIFY_MIN: f32 = 1.02;
+    pub const MAGNIFY_MAX: f32 = 1.35;
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Home {
+    pub media: bool,
+    pub timer: bool,
+    pub stash: bool,
+    pub todo: bool,
+    pub notifications: bool,
+    pub calendar: bool,
+    pub focus_minutes: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherCfg {
+    pub town: Option<Town>,
+    pub units: Units,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchCfg {
+    pub engine: Engine,
+    pub files: bool,
+    pub recent: bool,
+    /// Every app below the pins in Start; without it the search still finds them.
+    pub all_apps: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Alerts {
+    pub do_not_disturb: bool,
+    pub in_pill: bool,
+    /// Where notification toasts and screenshot banners appear on screen.
+    pub anchor: NotifyAnchor,
+    /// Keep the live activity / call pill floating when the bar auto-hides (`false` = hides with bar).
+    pub keep_live_visible: bool,
+    /// Show live call, party & screen recording status in the live activity pill.
+    pub live_calls: bool,
+    /// Pop a bouncy live banner when a call or party starts or ends.
+    pub call_banners: bool,
+    pub codes: bool,
+    pub seconds: u32,
+    pub agents: Agents,
+    /// Screenshots appear briefly to be copied or dragged somewhere.
+    pub shots: bool,
+    pub muted: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Games {
+    pub step_aside: bool,
+    pub exes: Vec<String>,
+}
+
+/// Non-secret IMAP account metadata stored in `config.toml`; passwords stay strictly in Windows Credential Manager.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailAccountCfg {
+    pub email: String,
+    pub host: String,
+    pub port: u16,
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Feeds {
+    pub github: String,
+    pub calendars: Vec<String>,
+    pub clipboard: bool,
+    pub mail: Vec<MailAccountCfg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ai {
+    /// Read Antigravity local status and usage limits.
+    #[serde(default = "yes")]
+    pub antigravity: bool,
+    /// Read what T3 Code knows.
+    pub t3: bool,
+    /// Read what the Claude app and Claude Code tell.
+    pub claude: bool,
+    pub codex: bool,
+    /// Files and https addresses with numbers of one's own.
+    pub sources: Vec<String>,
+    pub number: Number,
+    pub count: Count,
+    pub detail: Detail,
+    pub warn: bool,
+    /// By account. For the others see `usage::seats`.
+    pub accounts: BTreeMap<String, Seat>,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            language: crate::i18n::AUTO.into(),
+            name: String::new(),
+            size: Size::Normal,
+            replace_taskbar: true,
+            win_key: true,
+            alt_tab: true,
+            media_keys: true,
+            clips_key: true,
+            clock: Clock::Auto,
+            week_starts_monday: true,
+            welcomed: false,
+            updates: true,
+        }
+    }
+}
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            color_theme: ColorTheme::PureBlack,
+            part_themes: BTreeMap::new(),
+            glass: Glass::Solid,
+            panel_look: PanelLook::Smooth,
+            panel_styles: BTreeMap::new(),
+            music_style: MusicStyle::Original,
+            wallpaper: WallpaperCfg::default(),
+            outline: false,
+            animations: true,
+            window_anim: true,
+            tint: 0.62,
+            accent: String::new(),
+            font: String::new(),
+            style: MotionStyle::Fluid,
+            speed: MotionSpeed::Normal,
+            marquee: true,
+            album_colour: true,
+        }
+    }
+}
+impl Default for Bar {
+    fn default() -> Self {
+        use Island::*;
+        Self {
+            edge: Edge::Bottom,
+            order: vec![Apps, Pill, Activity, Clock, Status],
+            all_screens: true,
+            apps_on: AppsOn::Everywhere,
+            floating_panels: false,
+            hide: Hide::Never,
+            reserve_space: true,
+            height: 44.0,
+            gap: 8.0,
+            icon_size: 26.0,
+            start_icon: StartIcon::WindowsAccent,
+            indicator: Indicator::Accent,
+            show_search: true,
+            show_switcher: true,
+            show_clips: true,
+            idle: PillIdle::Date,
+            magnify: true,
+            magnify_scale: 1.07,
+            wave: true,
+            venom: true,
+            middle_click_closes: false,
+            labels: true,
+            disk: DiskShows::Free,
+            pins: None,
+            hidden_apps: vec![],
+            icons: BTreeMap::new(),
+            start_pins: None,
+            start_groups: vec![],
+            tray_pins: vec![],
+        }
+    }
+}
+impl Default for Home {
+    fn default() -> Self {
+        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+    }
+}
+impl Default for WeatherCfg {
+    fn default() -> Self {
+        Self { town: None, units: Units::Celsius }
+    }
+}
+impl Default for SearchCfg {
+    fn default() -> Self {
+        Self { engine: Engine::Google, files: true, recent: true, all_apps: true }
+    }
+}
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            do_not_disturb: false,
+            in_pill: true,
+            anchor: NotifyAnchor::BottomRight,
+            keep_live_visible: false,
+            live_calls: true,
+            call_banners: true,
+            codes: true,
+            seconds: 6,
+            agents: Agents::Off,
+            shots: true,
+            muted: vec![],
+        }
+    }
+}
+impl Default for Games {
+    fn default() -> Self {
+        Self { step_aside: true, exes: vec![] }
+    }
+}
+impl Default for Feeds {
+    fn default() -> Self {
+        Self { github: String::new(), calendars: vec![], clipboard: true, mail: vec![] }
+    }
+}
+
+impl Default for Ai {
+    fn default() -> Self {
+        Self { antigravity: true, t3: true, claude: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+    }
+}
+impl Ai {
+    /// What to show for a limit of which this share, 0–1, is used.
+    pub fn shown(&self, used: f32) -> f32 {
+        match self.count {
+            Count::Left => 1.0 - used,
+            Count::Used => used,
+        }
+    }
+}
+impl Config {
+    /// One bad value must not throw away the whole file, so each section is read on its own.
+    pub fn parse(text: &str) -> Config {
+        let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
+        fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
+            let Some(v) = t.get(k) else { return T::default() };
+            if let Ok(x) = v.clone().try_into() {
+                return x;
+            }
+            // Drop the keys that do not parse, keep the rest.
+            let mut good = toml::Table::new();
+            for (key, val) in v.as_table().into_iter().flatten() {
+                let mut one = toml::Table::new();
+                one.insert(key.clone(), val.clone());
+                if toml::Value::Table(one).try_into::<T>().is_ok() {
+                    good.insert(key.clone(), val.clone());
+                }
+            }
+            toml::Value::Table(good).try_into().unwrap_or_default()
+        }
+        let mut c = Config {
+            general: section(&t, "general"),
+            look: section(&t, "look"),
+            bar: section(&t, "bar"),
+            home: section(&t, "home"),
+            weather: section(&t, "weather"),
+            search: section(&t, "search"),
+            alerts: section(&t, "alerts"),
+            games: section(&t, "games"),
+            feeds: section(&t, "feeds"),
+            ai: section(&t, "ai"),
+            spaces: section(&t, "spaces"),
+        };
+        c.repair();
+        c
+    }
+    /// Does anything need the notifications of other programs? If not, nobody reads them.
+    pub fn reads_notifications(&self) -> bool {
+        self.home.notifications || self.alerts.in_pill || self.alerts.codes
+    }
+    pub fn repair(&mut self) {
+        // A language this version does not have, from a newer one or a typo, follows the system.
+        if crate::i18n::find(&self.general.language).is_none() {
+            self.general.language = crate::i18n::AUTO.into();
+        }
+        let mut seen = std::collections::HashSet::new();
+        // Keep every valid island (including Activity so dragging Live Activity persists its slot).
+        self.bar.order.retain(|i| seen.insert(*i));
+        // Users can toggle off any island (including Pill, Clock, Apps, Status); enforce only
+        // that at least one non-transient island remains so right-clicking always opens Settings.
+        if !self.bar.order.iter().any(|i| *i != Island::Activity) {
+            self.bar.order.push(Island::Pill);
+        }
+        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        self.bar.height = if self.bar.height.is_finite() { self.bar.height.clamp(Bar::HEIGHT_MIN, Bar::HEIGHT_MAX).round() } else { 44.0 };
+        self.bar.gap = if self.bar.gap.is_finite() { self.bar.gap.clamp(Bar::GAP_MIN, Bar::GAP_MAX).round() } else { 8.0 };
+        self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
+        self.bar.magnify_scale = if self.bar.magnify_scale.is_finite() { self.bar.magnify_scale.clamp(Bar::MAGNIFY_MIN, Bar::MAGNIFY_MAX) } else { 1.07 };
+        if !matches!(self.look.accent.as_str(), "" | "windows" | "wallpaper") && Color::parse(&self.look.accent).is_none() {
+            self.look.accent.clear();
+        }
+        if self.look.wallpaper.color.as_deref().is_some_and(|s| !s.is_empty() && Color::parse(s).is_none()) {
+            self.look.wallpaper.color = None;
+        }
+        self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
+        self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+    }
+    pub fn load(path: &Path) -> Config {
+        let Some(t) = crate::store::read(path) else { return Config::default() };
+        if t.parse::<toml::Table>().is_err() {
+            // A slip made by hand would otherwise be lost for good with the next change.
+            let _ = std::fs::copy(path, path.with_extension("broken.toml"));
+        }
+        Config::parse(&t)
+    }
+    pub fn to_toml_bytes(&self) -> std::io::Result<Vec<u8>> {
+        toml::to_string_pretty(self).map(|s| s.into_bytes()).map_err(std::io::Error::other)
+    }
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let bytes = self.to_toml_bytes()?;
+        crate::store::write_atomic(path, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
+        let mut c = Config::parse("[bar]\nmagnify = false");
+        assert!(!c.bar.middle_click_closes);
+        c.bar.middle_click_closes = true;
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert!(saved.bar.middle_click_closes);
+        assert!(!saved.bar.magnify);
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut c = Config::default();
+        c.bar.icons.insert("app".into(), "C:\\x.png".into());
+        c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
+        c.bar.pins = Some(vec!["a".into()]);
+        assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
+        c.bar.floating_panels = true;
+        assert!(!c.bar.order.contains(&Island::ShowDesktop));
+        c.bar.order.push(Island::ShowDesktop);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn tray_pins_keep_their_order_and_their_place_on_the_bar() {
+        let mut c = Config::parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]");
+        assert!(c.bar.tray_pins.is_empty() && !c.bar.order.contains(&Island::Tray));
+        c.bar.toggle_tray_pin("app:chat:1");
+        c.bar.toggle_tray_pin("guid:2222");
+        assert_eq!(c.bar.tray_pins, ["app:chat:1", "guid:2222"]);
+        assert!(c.bar.order.windows(2).any(|pair| pair == [Island::Tray, Island::Status]));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        c.bar.toggle_tray_pin("app:chat:1");
+        assert_eq!(c.bar.tray_pins, ["guid:2222"]);
+        c.bar.order.rotate_left(1);
+        c.bar.toggle_tray_pin("guid:2222");
+        c.bar.toggle_tray_pin("app:chat:1");
+        assert_eq!(c.bar.order.last(), Some(&Island::Tray));
+        assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
+    }
+    #[test]
+    fn languages_round_trip() {
+        for lang in ["auto", "en", "pl", "ru"] {
+            let c = Config::parse(&format!("[general]\nlanguage = \"{lang}\"\n"));
+            assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+            assert_eq!(c.general.language, lang);
+        }
+        assert_eq!(Config::parse("[general]\nlanguage = \"unknown\"\n").general.language, "auto");
+    }
+    #[test]
+    fn one_bad_value_costs_one_value() {
+        let c = Config::parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
+        assert_eq!((c.look.glass, c.look.tint, c.general.name.as_str(), c.general.size), (Glass::Solid, 0.62, "Ola", Size::Normal));
+        assert_eq!(c.bar.order, vec![Island::Cpu]);
+        // An empty bar repairs to at least one island so the user can always reach Settings.
+        let empty = Config::parse("[bar]\norder = []\n");
+        assert_eq!(empty.bar.order, vec![Island::Pill]);
+        assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn limits_count_down_unless_told_otherwise() {
+        let ai = |s: &str| Config::parse(s).ai;
+        assert_eq!((ai("").shown(0.25), ai("[ai]\ncount = \"used\"\n").shown(0.25)), (0.75, 0.25));
+    }
+    #[test]
+    fn a_broken_file_is_kept() {
+        let p = std::env::temp_dir().join(format!("smooth-{}.toml", std::process::id()));
+        std::fs::write(&p, "[look\ntint = 0.5").unwrap();
+        assert_eq!(Config::load(&p), Config::default());
+        let copy = p.with_extension("broken.toml");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
+        let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
+    }
+    #[test]
+    fn values_are_clamped() {
+        let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n[bar]\nmagnify_scale = 9.0\n");
+        assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds, c.bar.magnify_scale), (0.95, "", 2, Bar::MAGNIFY_MAX));
+        assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+        assert_eq!(Config::parse("[bar]\nmagnify_scale = 0.2\n").bar.magnify_scale, Bar::MAGNIFY_MIN);
+        assert_eq!(Config::parse("").look.style, MotionStyle::Fluid);
+        assert!(Config::parse("").general.updates);
+        assert!(!Config::parse("[general]\nupdates = false\n").general.updates);
+    }
+
+    #[test]
+    fn fluid_bar_settings_round_trip() {
+        let mut c = Config::default();
+        c.look.style = MotionStyle::Fluid;
+        c.look.panel_look = PanelLook::Glow;
+        c.bar.wave = false;
+        c.bar.venom = false;
+        c.bar.magnify_scale = 1.24;
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.look.style, MotionStyle::Fluid);
+        assert_eq!(saved.look.panel_look, PanelLook::Glow);
+        assert_eq!(Config::default().look.glass, Glass::Solid);
+        assert!(!saved.bar.wave);
+        assert!(!saved.bar.venom);
+        assert!((saved.bar.magnify_scale - 1.24).abs() < 1e-4);
+
+        // Smooth defaults + legacy alias + clamping + notification placement & mail round-trip.
+        let def = Config::default();
+        assert_eq!(def.look.panel_look, PanelLook::Smooth);
+        assert_eq!(Config::parse("[look]\npanel_look = \"refract\"\n").look.panel_look, PanelLook::Smooth);
+        assert_eq!(Config::parse("[look]\npanel_look = \"lumo\"\n").look.panel_look, PanelLook::Smooth);
+        assert_eq!(def.bar.height, 44.0);
+        assert_eq!(def.bar.gap, 8.0);
+        assert_eq!(def.bar.icon_size, 26.0);
+        assert_eq!(def.bar.order, vec![Island::Apps, Island::Pill, Island::Activity, Island::Clock, Island::Status]);
+        assert!(def.bar.show_clips);
+        assert!(def.ai.antigravity);
+        assert!(Config::parse("[ai]\nclaude = true\n").ai.antigravity);
+        assert!(!Config::parse("[ai]\nantigravity = false\n").ai.antigravity);
+        assert_eq!(def.bar.start_icon, StartIcon::WindowsAccent);
+        assert_eq!(def.bar.indicator, Indicator::Accent);
+        assert_eq!(def.look.color_theme, ColorTheme::PureBlack);
+        assert!(def.look.part_themes.is_empty());
+        assert_eq!(def.bar.idle, PillIdle::Date);
+        assert_eq!(def.alerts.anchor, NotifyAnchor::BottomRight);
+        assert!(!def.alerts.keep_live_visible);
+        assert!(def.look.animations);
+        assert!(!def.look.outline);
+        assert!(def.alerts.live_calls);
+        assert!(def.alerts.call_banners);
+        assert_eq!(Config::parse("[look]\naccent = \"wallpaper\"\n").look.accent, "wallpaper");
+        assert_eq!(Config::parse("[alerts]\nanchor = \"top-right\"\nkeep_live_visible = true\n").alerts.anchor, NotifyAnchor::TopRight);
+        assert!(Config::parse("[alerts]\nkeep_live_visible = true\n").alerts.keep_live_visible);
+        let clamped = Config::parse("[bar]\nheight = 10.0\ngap = 99.0\nstart_icon = \"smooth\"\n");
+        assert_eq!(clamped.bar.height, Bar::HEIGHT_MIN);
+        assert_eq!(clamped.bar.gap, Bar::GAP_MAX);
+        assert_eq!(clamped.bar.start_icon, StartIcon::Smooth);
+        assert_eq!(Config::parse("[bar]\nstart_icon = \"lumo\"\n").bar.start_icon, StartIcon::Smooth);
+    }
+
+    #[test]
+    fn color_theme_monochrome_and_per_part_scoping_round_trip() {
+        let mut c = Config::default();
+        assert_eq!(c.look.theme_for(ThemePart::Bar), ColorTheme::PureBlack);
+        assert_eq!(c.look.theme_for(ThemePart::Start), ColorTheme::PureBlack);
+        // Existing `color_theme = "monochrome"` deserializes to true first-class ColorTheme::Monochrome.
+        let mono = Config::parse("[look]\ncolor_theme = \"monochrome\"\n");
+        assert_eq!(mono.look.color_theme, ColorTheme::Monochrome);
+        assert_ne!(ColorTheme::Monochrome, ColorTheme::PureBlack);
+        assert_eq!(ColorTheme::ALL.len(), 9);
+        for &t in ColorTheme::ALL {
+            let mut tmp = Config::default();
+            tmp.look.color_theme = t;
+            let rt = Config::parse(&toml::to_string_pretty(&tmp).unwrap());
+            assert_eq!(rt.look.color_theme, t);
+            assert!(!t.subtitle().is_empty());
+        }
+        // Apply Aurora only to Start, Ocean only to Notifications.
+        c.look.set_theme(ThemePart::Start, ColorTheme::Aurora);
+        c.look.set_theme(ThemePart::Notifications, ColorTheme::Ocean);
+        assert_eq!(c.look.theme_for(ThemePart::Start), ColorTheme::Aurora);
+        assert_eq!(c.look.theme_for(ThemePart::Notifications), ColorTheme::Ocean);
+        assert_eq!(c.look.theme_for(ThemePart::Bar), ColorTheme::PureBlack);
+        // TOML round-trip preserves scoped themes.
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.look.color_theme, ColorTheme::PureBlack);
+        assert_eq!(saved.look.theme_for(ThemePart::Start), ColorTheme::Aurora);
+        assert_eq!(saved.look.theme_for(ThemePart::Notifications), ColorTheme::Ocean);
+        assert_eq!(saved.look.theme_for(ThemePart::Quick), ColorTheme::PureBlack);
+        // Applying Monochrome Everywhere updates the global default and clears per-part overrides.
+        c.look.set_theme(ThemePart::Everywhere, ColorTheme::Monochrome);
+        assert_eq!(c.look.color_theme, ColorTheme::Monochrome);
+        assert!(c.look.part_themes.is_empty());
+        assert_eq!(c.look.theme_for(ThemePart::Start), ColorTheme::Monochrome);
+    }
+
+    #[test]
+    fn size_presets_legacy_aliases_and_window_anim_round_trip() {
+        for (raw, expected) in [
+            ("auto", Size::Auto),
+            ("small", Size::Small),
+            ("compact", Size::Small),
+            ("normal", Size::Normal),
+            ("big", Size::Big),
+            ("large", Size::Big),
+            ("huge", Size::Huge),
+            ("larger", Size::Huge),
+        ] {
+            let c = Config::parse(&format!("[general]\nsize = \"{raw}\"\n"));
+            assert_eq!(c.general.size, expected, "size {raw}");
+        }
+        assert!(Size::Auto.factor_for(720.0) < Size::Auto.factor_for(1080.0));
+        assert!(Size::Auto.factor_for(1440.0) > Size::Auto.factor_for(1080.0));
+        assert!(Size::Small.factor() < Size::Normal.factor());
+        assert!(Size::Normal.factor() < Size::Big.factor());
+        assert!(Size::Big.factor() < Size::Huge.factor());
+        assert!(Config::default().look.window_anim);
+        assert!(!Config::parse("[look]\nwindow_anim = false\n").look.window_anim);
+    }
+
+    #[test]
+    fn spaces_groups_and_removable_islands_round_trip() {
+        let mut c = Config::default();
+        assert!(!Island::Pill.fixed() && !Island::Apps.fixed() && !Island::Status.fixed() && !Island::Clock.fixed() && !Island::Activity.fixed());
+        // Removing Pill & Status while moving Activity persists cleanly.
+        c.bar.order = vec![Island::Activity, Island::Apps, Island::Clock];
+        c.bar.idle = PillIdle::DateWeather;
+        c.bar.start_groups.push(AppGroup {
+            id: "dev".into(),
+            name: "Dev".into(),
+            apps: vec!["Terminal".into(), "Code".into()],
+        });
+        c.spaces.items.push(Space {
+            id: "focus-1".into(),
+            name: "Deep Work".into(),
+            icon: SpaceIcon::Code,
+            apps: vec![SpaceApp { target: "https://docs.rs".into(), name: "Docs".into(), bounds: Some([0.0, 0.0, 960.0, 1040.0]) }],
+            layout: SpaceLayout::Focus,
+            dnd: true,
+            all_at_once: true,
+            keep_open: false,
+        });
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.bar.order, vec![Island::Activity, Island::Apps, Island::Clock]);
+        assert_eq!(saved.bar.idle, PillIdle::DateWeather);
+        assert_eq!(saved.bar.start_groups, c.bar.start_groups);
+        assert_eq!(saved.spaces, c.spaces);
+        assert!(!saved.spaces.items.last().unwrap().keep_open);
+        // Backwards compatibility: old configs omitting `keep_open` default to `true`.
+        let legacy = Config::parse("[[spaces.items]]\nid = \"old\"\nname = \"Old\"\n");
+        assert!(legacy.spaces.items[0].keep_open);
+    }
+
+    #[test]
+    fn v4_music_panel_styles_and_wallpaper_cfg_round_trip() {
+        let mut c = Config::default();
+        assert_eq!(c.look.color_theme, ColorTheme::PureBlack);
+        assert_eq!(c.look.music_style, MusicStyle::Original);
+        assert_eq!(c.look.panel_style_for("day"), PanelStyle::Original);
+        c.look.music_style = MusicStyle::Vinyl;
+        c.look.set_panel_style("day", PanelStyle::Pebbles);
+        c.look.set_panel_style("music", PanelStyle::Ink);
+        c.look.wallpaper = WallpaperCfg { preset: Some("aurora".into()), color: Some("#34d399".into()) };
+        c.look.set_theme(ThemePart::Everywhere, ColorTheme::Ocean);
+        assert_eq!(c.look.color_theme, ColorTheme::Ocean);
+        assert!(c.look.accent.is_empty());
+
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.look.music_style, MusicStyle::Vinyl);
+        assert_eq!(saved.look.panel_style_for("day"), PanelStyle::Pebbles);
+        assert_eq!(saved.look.panel_style_for("music"), PanelStyle::Ink);
+        assert_eq!(saved.look.panel_style_for("wifi"), PanelStyle::Original);
+        assert_eq!(saved.look.wallpaper.preset.as_deref(), Some("aurora"));
+        assert_eq!(saved.look.wallpaper.color.as_deref(), Some("#34d399"));
+
+        // Invalid wallpaper color hex repairs cleanly to None.
+        let bad = Config::parse("[look.wallpaper]\npreset = \"dunes\"\ncolor = \"not-a-hex\"\n");
+        assert_eq!(bad.look.wallpaper.preset.as_deref(), Some("dunes"));
+        assert_eq!(bad.look.wallpaper.color, None);
+    }
+}

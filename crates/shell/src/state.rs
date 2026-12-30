@@ -1,0 +1,2351 @@
+//! Everything the interface can show, and everything it can ask for.
+use smooth_compose::Bitmap;
+use smooth_core::agents::{Agent, Phase};
+use smooth_core::color::{Color, ColorTheme, Palette};
+use smooth_core::config::{Agents, AppsOn, AppGroup, Config, Island, MusicStyle, NotifyAnchor, PanelStyle, Space, SpaceIcon, SpaceLayout, ThemePart};
+use smooth_core::date::{minutes, Date};
+use smooth_core::edit::TextBox;
+use smooth_core::feeds::{Town, Weather};
+use smooth_core::ics::Event;
+use smooth_core::release::{Release, Version};
+use smooth_core::stash::{Sort, Stash};
+use smooth_core::store::{Habit, OwnEvent, QuickNote, ScreenTime, Todo};
+use smooth_core::tasks::Task;
+use smooth_core::usage::Plan;
+use smooth_core::Rect;
+use smooth_platform as os;
+use smooth_platform::image::Pixels;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static NEXT_TOAST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Something that can be shown in a piece of glass.
+#[derive(Clone, Debug, PartialEq)]
+pub enum What {
+    Island(Island),
+    Home,
+    /// Full-bleed album art music player expanded from Home.
+    Music,
+    /// Quick tools, unit converter & live inline calculator expanded from Home.
+    Tools,
+    /// Dedicated built-in interactive Calculator opened from Tools.
+    Calc,
+    /// Dedicated built-in interactive Unit Converter opened from Tools.
+    Convert,
+    /// Dedicated Disk Space & safe cache Cleanup panel opened from Home Free Space card.
+    Disk,
+    /// Workspaces list: launch & tile groups of apps in one go (`Win+Alt+1..9`).
+    Spaces,
+    /// Create or edit a Space (preset icons, monitor layout preview, DND & launch toggles).
+    EditSpace,
+    /// Daily habit streak tracker opened from Tools.
+    Habits,
+    /// Quick persisted scratchpad notes expanded from Tools or Home.
+    Notes,
+    /// Expanded live voice call / gaming party / recording control card.
+    Call,
+    /// Notification center + monthly calendar panel morphed from Pill 4 (Clock + Badge).
+    Notifications,
+    /// Native IMAP mail inbox and Windows-vault mailbox setup flow.
+    Mail,
+    /// In-background tray apps & memory shortcut morphed from the `^` chevron in Pill 5.
+    Background,
+    /// Standalone screen-anchored notification / screenshot toast card (when `anchor != InPill`).
+    Toast,
+    Start,
+    Code,
+    /// What was copied, to choose from.
+    Clips,
+    /// The screenshot that was just taken.
+    Shot,
+    /// A new version, and what is new in it.
+    Update,
+    /// Post-update "What's New" changelog shown once on the center pill until dismissed.
+    Changelog,
+    /// On-demand Uninstaller & Force Uninstaller sheet (inspects remnants, locks & cleans cleanly).
+    Uninstall,
+    Switcher,
+    Quick(Quick),
+    Widget(Island),
+    Weather,
+    /// The windows of one app.
+    Windows(String),
+    /// One of them, taken from there by the pointer.
+    Carried(isize),
+    Menu(Menu),
+    Tip(String),
+    Settings(Page),
+    Welcome(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quick {
+    Main,
+    Look,
+    Tray,
+    Wifi,
+    Bluetooth,
+    Sound,
+    Power,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Menu {
+    App(String),
+    StartApp(String),
+    /// Right-click context menu for an app inside a Start menu folder/group `(app_id, group_id)`.
+    StartGroupApp(String, String),
+    /// Right-click context menu for a Start menu app group/folder (`Open`, `Rename group`, `Ungroup all`).
+    StartGroup(String),
+    /// Asks first: many uninstallers do not.
+    Uninstall(String),
+    File(String),
+    Bar,
+    Power,
+    /// The languages to choose from.
+    Language,
+    Stash(u64),
+    /// A program that may have nothing but its icon in the notification area.
+    #[allow(dead_code)]
+    Tray(Option<u32>, String),
+    /// Clean Smooth glass menu for a background tray app (`Open`, `Pin`, `Quit`, `App's own menu`).
+    TrayApp(usize),
+    /// Clean Smooth glass desktop quick-actions menu.
+    Desktop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Look,
+    Panels,
+    Bar,
+    Wallpaper,
+    Music,
+    Home,
+    Search,
+    Alerts,
+    Windows,
+    Everyday,
+    Keys,
+    Gaming,
+    Ai,
+    Feeds,
+    Privacy,
+    About,
+}
+impl Page {
+    pub const ALL: [Page; 17] = [
+        Page::General,
+        Page::Look,
+        Page::Panels,
+        Page::Bar,
+        Page::Wallpaper,
+        Page::Music,
+        Page::Home,
+        Page::Search,
+        Page::Alerts,
+        Page::Windows,
+        Page::Everyday,
+        Page::Keys,
+        Page::Gaming,
+        Page::Ai,
+        Page::Feeds,
+        Page::Privacy,
+        Page::About,
+    ];
+    /// Grouped v4 Personalize sidebar order (all real functional pages).
+    pub const PERSONALIZE_GROUPS: &'static [(&'static str, &'static [Page])] = &[
+        ("", &[Page::General]),
+        ("STYLE", &[Page::Look, Page::Panels, Page::Bar, Page::Wallpaper]),
+        ("FEATURES", &[Page::Music, Page::Alerts, Page::Windows, Page::Everyday, Page::Keys]),
+        ("THIS PC", &[Page::Gaming, Page::Privacy, Page::About]),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Stash,
+    Todo,
+    Notes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[allow(dead_code)]
+pub enum Field {
+    Search,
+    Todo,
+    Agenda,
+    Timer,
+    WifiPassword,
+    Town,
+    Github,
+    Calendar,
+    /// A file or address with limits.
+    Limits,
+    Name,
+    Font,
+    Accent,
+    Convert,
+    NoteTitle,
+    NoteBody,
+    Filter,
+    /// The search in what was copied.
+    Clips,
+    MailEmail,
+    MailPassword,
+    MailHost,
+    MailPort,
+    /// Live search filter inside the Personalize Settings window.
+    SettingsSearch,
+    /// Space name input inside `What::EditSpace`.
+    SpaceName,
+    /// App filter or URL entry inside `What::EditSpace`.
+    SpaceApp,
+    /// New habit title input inside `What::Habits` / `What::Tools`.
+    Habit,
+    /// Rename Start menu app group input inside `What::Start`.
+    GroupName,
+    /// Inline quick-reply input inside `What::Toast` or `What::Notifications`.
+    NotifyReply,
+    /// Quick SMTP reply body input inside `What::Mail` reader.
+    MailReply,
+    /// Recipient email input for Mail Forward / Resend inside `What::Mail` reader.
+    MailForwardTo,
+    /// Optional top note input for Mail Forward / Resend inside `What::Mail` reader.
+    MailForwardNote,
+}
+
+/// Which half of the Home Timer / To-do row is currently elastically expanded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HomeFocus {
+    #[default]
+    None,
+    Timer,
+    Todo,
+}
+
+/// Resolved drop target while dragging an app tile inside Start menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartDrop {
+    /// Insert/reorder the dragged app to top-level Start slot `idx`.
+    Reorder(usize),
+    /// Stack the dragged app onto top-level slot `idx` (creates a new group or adds to an existing group).
+    StackOn(usize),
+    /// Pull the dragged app out of its open group back onto the top-level Start grid.
+    PullOutOfGroup(String),
+}
+
+/// Live drag-to-reorder / drag-to-stack state inside `What::Start`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartDrag {
+    pub app_id: String,
+    /// Source group ID when dragging an app out of an open group (`None` = top-level grid).
+    pub from_group: Option<String>,
+    /// Pointer position in Start panel local DIPs.
+    pub pos: (f32, f32),
+    /// Current resolved drop target (`Reorder`, `StackOn`, or `PullOutOfGroup`).
+    pub target: Option<StartDrop>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slide {
+    Volume,
+    Brightness(isize),
+    App(String),
+    Seek,
+    Tint,
+    BarHeight,
+    BarGap,
+    IconSize,
+    Magnify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session {
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
+}
+
+/// A change to the settings.
+pub type Change = Rc<dyn Fn(&mut Config)>;
+
+/// Which programs of Claude tell its limits. Claude Code has to be connected; the app is read as well then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Claude {
+    Off,
+    App,
+    Code,
+}
+
+/// What happens when something is clicked.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub enum Act {
+    None,
+    Open(What),
+    Toggle(What),
+    Close,
+    App(String),
+    Windows(String),
+    Launch(String),
+    Admin(String),
+    /// Reveal an installed app's executable/package/Steam folder via `os::apps::open_location`.
+    OpenAppLocation(String),
+    NewWindow(String),
+    Pin(String),
+    Unpin(String),
+    StartPin(String, bool),
+    Uninstall(String),
+    /// Open Smooth's on-demand Uninstaller sheet (`force = true` pre-enables Force Uninstall mode).
+    OpenUninstall { id: String, force: bool },
+    /// Toggle Force Uninstall mode inside `What::Uninstall`.
+    UninstallToggleForce,
+    /// Toggle Recycle Bin vs permanent delete for leftovers inside `What::Uninstall`.
+    UninstallToggleRecycle,
+    /// Toggle a scanned remnant checkbox by index inside `What::Uninstall`.
+    UninstallToggleRemnant(usize),
+    /// Execute the confirmed uninstall & remnant cleanup job inside `What::Uninstall`.
+    UninstallRun,
+    /// Close `What::Uninstall` and clear its state cleanly.
+    UninstallClose,
+    HideApp(String),
+    ChooseIcon(String),
+    ResetIcon(String),
+    CloseApp(String),
+    EndTask(String),
+    EndProcess(u32),
+    Window(isize),
+    ShowDesktop,
+    CloseWindow(isize),
+    Media(os::media::Cmd),
+    /// Toggle live synced LRC lyrics inside `What::Music`.
+    ToggleLyrics,
+    /// Seek active media playback to an exact timestamp in seconds (e.g. clicking a synced lyric line).
+    SeekTo(f64),
+    /// Cycle active live activity (`-1` previous, `+1` next) across calls, recordings, and SMTC sessions.
+    ActivityCycle(i8),
+    /// Select a specific live activity directly (Call, Recording, or SMTC media source by id).
+    SelectActivity(ActivityPick),
+    /// Focus or launch the currently playing media application (Brave Nightly, Spotify, VLC, etc.).
+    OpenMediaApp,
+    Timer(i64),
+    Focus,
+    /// Adjust running or default Timer duration by signed delta minutes (`+1`, `-1`, `+5`, etc.).
+    TimerAdjust(i32),
+    TimerPause,
+    TimerStop,
+    /// Cancel/clear a running, paused, or ringing timer immediately.
+    TimerCancel,
+    /// Reset timer back to the configured default focus duration and stop it.
+    TimerReset,
+    Tab(Tab),
+    /// Toggle an inline drawer (Notifications / Stash) inside Home.
+    HomeDrawer(Option<Tab>),
+    /// Inline calculator key press ("0"-"9", ".", "+", "-", "*", "/", "%", "C", "B", "=", "COPY").
+    Calc(String),
+    /// Built-in Calculator panel key press (alias of `Calc` supporting "+/-", "()", "sqrt", etc.).
+    CalcKey(String),
+    /// Copy current Calculator result/expression to clipboard.
+    CalcCopy,
+    /// Select or flip a unit conversion preset (`0` = km↔mi, `1` = kg↔lb, `2` = °C↔°F).
+    ConvertPreset(u8),
+    /// Switch active category in `What::Convert`.
+    ConvertCat(smooth_core::convert::Category),
+    /// Select `from` (`true`) or `to` (`false`) unit in `What::Convert`.
+    ConvertUnit { from: bool, unit: smooth_core::convert::Unit },
+    /// Swap `convert_from` and `convert_to` in `What::Convert`.
+    ConvertSwap,
+    /// Set numeric input directly in `What::Convert`.
+    ConvertInput(String),
+    /// Copy the current unit conversion output to the clipboard.
+    ConvertCopy,
+    /// Refresh safe storage cleanup summary (`What::Disk`).
+    DiskRefresh,
+    /// Toggle a cleanup category checkbox (`What::Disk`).
+    DiskToggle(os::disk::CleanupKind),
+    /// Execute safe cleanup on all selected categories (`What::Disk`).
+    DiskClean,
+    /// Adjust brightness by a signed delta (`-0.05..+0.05`) and trigger the Brightness OSD.
+    BrightnessStep(f32),
+    /// Scroll the Settings tab strip by delta DIPs.
+    SettingsTabScroll(f32),
+    /// Switch Quick Settings paginated 4×3 tile grid page (`0` or `1`).
+    QuickPage(u8),
+    /// Select a Spotlight Search result by index in the 2-column Start search split.
+    SearchSelect(usize),
+    /// Switch Start menu app grid page (`0..N`, supports horizontal touchpad swipe).
+    StartPage(usize),
+    /// Commit a Start menu drag-to-reorder / drag-to-stack / pull-out-of-group drop.
+    StartDropApp {
+        app_id: String,
+        from_group: Option<String>,
+        target: StartDrop,
+    },
+    /// Open the Coverflow window switcher directly from the bar.
+    OpenSwitcher,
+    /// Create a new quick note in `What::Notes`.
+    NoteNew,
+    /// Select a saved quick note for editing.
+    NoteSelect(u64),
+    /// Delete a saved quick note.
+    NoteRemove(u64),
+    /// Copy a saved quick note to the clipboard.
+    NoteCopy(u64),
+    /// Step through the 6 visual panel looks in Quick::Look (-1 or +1).
+    LookStep(i32),
+    /// Toggle real system microphone mute during a live call/party.
+    ToggleMicMute,
+    /// Toggle mute/deafen on the active call's audio output session.
+    ToggleCallMute,
+    /// Switch default input (`Speak into`) microphone device.
+    InputDevice(String),
+    /// Bring the active call/party/recording app window to the foreground.
+    CallOpenApp,
+    /// Hang up or leave the active call/party cleanly.
+    CallHangUp,
+    /// Stop the active screen recording cleanly.
+    StopRecording,
+    /// Hide the live call/recording pill for this session (or end a preview).
+    CallDismiss,
+    /// Trigger a live sample bouncy notification banner from Settings.
+    PreviewToast,
+    /// Trigger a live Xbox-style party banner + live call pill preview from Settings.
+    PreviewCall,
+    /// Trigger a live screen recording pill preview from Settings.
+    PreviewRecording,
+    /// Advance immediately to the next queued notification on the same toast card.
+    ToastNext,
+    /// Copy a screenshot from the toast/mini-pill to the clipboard.
+    ShotCopy(u64),
+    /// Reveal a saved screenshot in Explorer.
+    ShotSave(u64),
+    /// Open a saved screenshot image directly (e.g. clicking a screenshot notification).
+    OpenShot(u64),
+    /// Toggle between clean pinned grid and full All Apps directory inside Start.
+    ToggleStartAllApps,
+    /// Toggle `"Edit apps"` organization mode in Start (create/rename groups, reorder pins).
+    ToggleStartEdit,
+    /// Open (`Some(id)`) or close (`None`) a Start menu app group/folder.
+    GroupOpen(Option<String>),
+    /// Delete a Start menu app group/folder by ID.
+    GroupDelete(String),
+    /// Ungroup all apps in a Start menu folder back onto the top-level grid and remove the folder.
+    GroupUngroup(String),
+    /// Open a Start menu group and immediately focus its rename input (`Field::GroupName`).
+    GroupRename(String),
+    /// Add or remove an app ID in a Start menu app group `(group_id, app_id)`.
+    GroupToggleApp(String, String),
+    /// Remove an app from a Start menu group (auto-dissolving groups that drop to <= 1 item).
+    GroupRemoveApp(String, String),
+    /// Move a Start pinned item left (`-1`) or right (`+1`) in Edit mode.
+    StartPinMove(usize, isize),
+    /// Set elastic focus split on Home's Timer / To-do cards.
+    HomeFocus(HomeFocus),
+    /// Toggle horizontal expansion of quick focus timer presets inside Home.
+    ToggleTimerPresets,
+    /// Choose a focus timer preset (in minutes) and collapse the preset strip.
+    TimerPreset(i64),
+    /// Toggle Windows Battery Saver (`Quick::Power`).
+    ToggleBatterySaver,
+    /// Toggle Windows Night Light (`Quick::Power`).
+    ToggleNightLight,
+    /// Open Windows Power & Battery settings (`ms-settings:powersleep`).
+    OpenPowerSettings,
+    /// Toggle a Windows Startup App (`StartupApproved` binary entry) by stable `StartupApp.id`.
+    ToggleStartup(String),
+    /// Open Windows Startup Apps settings (`ms-settings:startupapps`).
+    OpenStartupSettings,
+    /// Open Windows Task Manager.
+    OpenTaskManager,
+    /// Launch & tile a configured Space by index (`0..9`, also bound to `Win+Alt+1..9`).
+    SpaceRun(usize),
+    /// End the currently active Space (restoring Do Not Disturb if enabled by the Space).
+    SpaceEnd,
+    /// Open `What::EditSpace` for an existing Space by index in `cfg.spaces.items`.
+    SpaceEdit(usize),
+    /// Open `What::EditSpace` with a fresh empty Space draft.
+    SpaceNew,
+    /// Snapshot currently open user apps on screen into `What::EditSpace` (`"Keep what's open"`).
+    SpaceKeepOpen,
+    /// Add a built-in starter template from `Space::templates()` by index.
+    SpaceAddTemplate(usize),
+    /// Pick preset icon on `st.space_draft`.
+    SpaceDraftIcon(SpaceIcon),
+    /// Pick window tiling layout on `st.space_draft`.
+    SpaceDraftLayout(SpaceLayout),
+    /// Click an app slot in the `EditSpace` monitor preview to swap it with the next app.
+    SpaceDraftSwap(usize),
+    /// Toggle an app ID or URL into/out of `st.space_draft.apps`.
+    SpaceDraftToggleApp(String),
+    /// Remove an app by index from `st.space_draft.apps`.
+    SpaceDraftRemoveApp(usize),
+    /// Toggle `dnd` on `st.space_draft`.
+    SpaceDraftDnd,
+    /// Toggle `all_at_once` on `st.space_draft`.
+    SpaceDraftAllAtOnce,
+    /// Toggle `keep_open` on `st.space_draft` (`false` minimizes unrelated windows when launched).
+    SpaceDraftKeepOpen,
+    /// Move an app inside `st.space_draft.apps` by `delta` (`-1` or `+1`).
+    SpaceDraftMoveApp(usize, isize),
+    /// Persist `st.space_draft` into `cfg.spaces.items` and return to `What::Spaces`.
+    SpaceDraftSave,
+    /// Delete the Space currently open in `st.space_draft` and return to `What::Spaces`.
+    SpaceDraftDelete,
+    /// Select a saved Space row in `What::Spaces` (for quick inspect/run/edit/delete).
+    SpaceSelect(usize),
+    /// Delete a saved Space directly by index in `cfg.spaces.items`.
+    SpaceDeleteIdx(usize),
+    /// Delete a saved Space directly by ID.
+    SpaceDelete(String),
+    /// Toggle today's completion for a Habit by ID.
+    HabitToggle(u64),
+    /// Delete a Habit by ID.
+    HabitDelete(u64),
+    /// Add a new Habit by name.
+    HabitAdd(String),
+    /// Forward a native tray context menu click explicitly when requested from Smooth's tray menu.
+    TrayNativeMenu(usize),
+    /// Refresh the Windows desktop icons (`SHELLDLL_DefView`).
+    DesktopRefresh,
+    /// Create a new folder on the user's Desktop.
+    DesktopNewFolder,
+    /// Open Windows Terminal (or PowerShell fallback) in the Desktop folder.
+    DesktopOpenTerminal,
+    /// Toggle visibility of Windows desktop icons.
+    DesktopToggleIcons,
+    /// Gracefully quit a tray/background app by index in `st.tray`.
+    TrayQuit(usize),
+    /// Force-quit a tray/background app by index in `st.tray`.
+    TrayForceQuit(usize),
+    /// Close an executable shown in the Memory usage list (`os::stats::close_exe`).
+    CloseExe(String),
+    /// Tile open windows cleanly on the current monitor.
+    TileWindows,
+    /// Connect and verify an IMAP mailbox (password stored strictly in Windows Credential Manager).
+    MailConnect,
+    /// Refresh all connected IMAP mailboxes.
+    MailRefresh,
+    /// Switch Mail inbox filter (`true` = Unread only, `false` = All).
+    MailFilter(bool),
+    /// Open a Mail message by UID (fetches full rich body and marks read asynchronously).
+    MailOpen(u32),
+    /// Open Smooth Mail directly to `(account_email, uid)` (e.g. from a Mail notification click).
+    MailOpenAccount(String, u32),
+    /// Launch the detected provider's App Password / IMAP setup URL in the default browser.
+    MailOpenSetup,
+    /// Lazily fetch a remote email image URL for message `uid`.
+    MailLoadImage(u32, String),
+    /// Toggle read/unread status of a Mail message by UID.
+    MailMarkUnread(u32, bool),
+    /// Return from Mail message reader back to the inbox list.
+    MailBack,
+    /// Enter (`true`) or leave (`false`) the Mail account setup screen.
+    MailSetup(bool),
+    /// Select a Mail provider preset during setup.
+    MailProvider(os::mail::Provider),
+    /// Toggle custom IMAP host/port inputs during setup.
+    MailToggleCustom,
+    /// Remove a connected Mail account and delete its password from Windows Credential Manager.
+    MailRemove(String),
+    /// Switch active IMAP Mail folder (`Inbox`, `Starred`, `Sent`, `Archive`, `Trash`).
+    MailFolder(os::mail::MailFolder),
+    /// Delete a single Mail message by UID (moves to Trash, or expunges when already in Trash).
+    MailDelete(u32),
+    /// Delete all currently selected Mail messages (`st.mail.selected`).
+    MailDeleteSelected,
+    /// Toggle Star / Favorite (`\Flagged`) on a Mail message by UID.
+    MailStar(u32),
+    /// Mark all unread messages in the active Mail folder as read.
+    MailMarkAllRead,
+    /// Toggle Mail multi-select checkbox mode (`st.mail.selecting`).
+    MailToggleSelectMode,
+    /// Toggle selection of a single message UID in Mail multi-select mode.
+    MailToggleSelect(u32),
+    /// Select all visible messages in the active Mail folder (or deselect all if already selected).
+    MailSelectAll,
+    /// Mark all currently selected Mail messages as read.
+    MailMarkSelectedRead,
+    /// Toggle inline quick-reply box inside the Mail message reader.
+    MailReplyToggle,
+    /// Send the quick SMTP reply (`Field::MailReply`) for the currently open Mail message.
+    MailReplySend,
+    /// Toggle inline Forward / Resend drawer inside the Mail message reader.
+    MailForwardToggle,
+    /// Send the forwarded Mail message (`Field::MailForwardTo` + optional `Field::MailForwardNote`).
+    MailForwardSend,
+    /// One-click RFC 8058 / `mailto:` / browser Unsubscribe for Mail message `uid`.
+    MailUnsubscribe(u32),
+    /// Mute future toast popups from an app.
+    MuteNotify(String),
+    /// Copy it and put it where the user was writing.
+    Paste(u64),
+    StashCopy(u64),
+    StashPin(u64),
+    StashDelete(u64),
+    StashClear,
+    /// Toggle multi-select checkbox mode inside `What::Clips`.
+    ClipsToggleSelectMode,
+    /// Toggle selection of clipboard item `id` in `What::Clips`.
+    ClipsToggleSelect(u64),
+    /// Select all visible items in `What::Clips` (or clear selection if all are selected).
+    ClipsSelectAll,
+    /// Delete all checked items in `What::Clips` with staggered vanish animation.
+    ClipsDeleteSelected,
+    /// Delete a single clipboard item in `What::Clips` with vanish animation.
+    ClipsDelete(u64),
+    /// Persistent Clipboard History actions (synced with `os::clipboard::History`).
+    ClipPin(u64),
+    ClipCopy(u64),
+    ClipPaste(u64),
+    ClipDelete(u64),
+    ClipClear,
+    Sort(Sort),
+    /// Draw on a picture.
+    Edit(String),
+    TodoDone(usize),
+    TodoDelete(usize),
+    NoteOpen(u32),
+    /// Expand or collapse a stacked notification group by group key (`aumid` / `app` lowercase).
+    ToggleNoteGroup(String),
+    /// Open inline direct-reply input for notification `note_id` (works in both Toast and Notifications).
+    NotifyReplyOpen(u32),
+    /// Cancel/close the active inline notification reply input.
+    NotifyReplyCancel,
+    /// Send the text in `Field::NotifyReply` to the active `reply_target` messaging app.
+    NotifyReplySend,
+    /// Show a thread of T3 Code.
+    Agent(String),
+    NoteDismiss(u32),
+    NotesClear,
+    CopyCode,
+    Day(Date),
+    /// Smoothly select a day on the Home 7-day calendar strip (synced with `st.day` and `st.selected_day`).
+    SelectDay(Date),
+    Month,
+    EventDelete(usize),
+    Field(Field),
+    Submit(Field),
+    Slide(Slide),
+    Result(usize),
+    Session(Session),
+    Wifi(bool),
+    RefreshWifi,
+    Bluetooth(bool),
+    Connect(String, bool),
+    Disconnect,
+    Output(String),
+    Mixer,
+    Mute,
+    MuteApp(String, bool),
+    Mode(os::power::Mode),
+    Plan(u128),
+    Tray(usize),
+    TrayMenu(usize),
+    Wallpaper(String),
+    ScreenDay(i64),
+    Url(String),
+    Reveal(String),
+    Copy(String),
+    Town(Town),
+    /// Fetch or auto-detect current weather immediately (`os::weather::fetch_or_detect`).
+    RefreshWeather,
+    Set(Change),
+    /// Select which part of the UI the Theme Studio edits (Everywhere, Bar, Start, Quick, Home, Alerts, Settings).
+    ThemeTarget(ThemePart),
+    /// Apply a curated `ColorTheme` either everywhere or to one specific UI part.
+    SetTheme(ThemePart, ColorTheme),
+    /// Apply a flagship `ColorTheme` uniformly across the ENTIRE app (clears conflicting custom accent & per-part overrides).
+    SetThemeGlobal(ColorTheme),
+    /// Clear a per-part theme override so it inherits the global theme again.
+    ResetPartTheme(ThemePart),
+    /// Switch the expanded Music player layout (`Settings -> Music`).
+    SetMusicStyle(MusicStyle),
+    /// Select which panel is highlighted inside `Settings -> Panels` (`"settings"`, `"wifi"`, `"day"`, etc.).
+    SelectSettingsPanel(String),
+    /// Set a per-panel visual style override (`Settings -> Panels`).
+    SetPanelStyle(String, PanelStyle),
+    /// Render and apply a native procedural desktop wallpaper preset (`Settings -> Wallpaper`).
+    ApplyWallpaperPreset(os::wallpaper::Preset),
+    /// Set procedural wallpaper accent color override (`None` = Auto / follows Theme accent) and re-render if a preset is active.
+    SetWallpaperAccent(Option<String>),
+    /// Restore the user's pre-Smooth desktop wallpaper (`"Put it back"`).
+    RestoreWallpaper,
+    Autostart(bool),
+    Claude(Claude),
+    /// Ask for a new version now.
+    LookForUpdate,
+    Update,
+    /// Permanently dismiss the center-bar update prompt for the currently offered version.
+    UpdateDismiss,
+    /// Open the post-update "What's New" changelog on the center island.
+    ChangelogOpen,
+    /// Close and permanently mark the current version's "What's New" changelog as seen.
+    ChangelogDismiss,
+    ColorPicker,
+    Quit,
+    RestartExplorer,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum IconRef {
+    Glyph(char),
+    App(String),
+    File(String),
+    /// Decoded inline `cid:` or lazily fetched remote image inside an open Mail message.
+    MailImage(String),
+    /// Downscaled PNG thumbnail for a persistent Clipboard History image item.
+    ClipThumb(u64),
+    /// Lazily rendered procedural wallpaper preview thumbnail (`"horizon"`, `"dunes"`, etc.).
+    WallPreset(String),
+}
+
+#[derive(Clone)]
+pub struct Hit {
+    pub title: String,
+    pub sub: String,
+    pub icon: IconRef,
+    pub act: Act,
+    pub kind: &'static str,
+    /// Further things to do: glyph, name, action.
+    pub more: Vec<(char, &'static str, Act)>,
+    pub score: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Timer {
+    pub total: i64,
+    pub ends: Instant,
+    pub paused: Option<Duration>,
+    pub focus: bool,
+}
+impl Timer {
+    pub fn left(&self) -> Duration {
+        self.paused.unwrap_or_else(|| self.ends.saturating_duration_since(Instant::now()))
+    }
+}
+
+/// A notification or screenshot toast card shown for a few seconds.
+#[derive(Clone, Debug)]
+pub struct Toast {
+    /// Monotonic sequence number so every incoming notification triggers a fresh bounce swap and
+    /// countdown reset even when two messages share the same sender, second, or `id == 0`.
+    pub seq: u64,
+    pub note: os::notify::Note,
+    pub duration: Duration,
+    pub shown_at: Instant,
+    pub until: Instant,
+    /// Remaining duration frozen while the pointer hovers over the toast.
+    pub paused_left: Option<Duration>,
+    /// Where a click leads.
+    pub to: To,
+    /// Non-`None` when this toast carries a freshly captured screenshot (routed to `alerts.anchor`).
+    pub shot_id: Option<u64>,
+}
+impl Toast {
+    pub fn new(note: os::notify::Note, duration: Duration, to: To) -> Self {
+        let now = Instant::now();
+        Self { seq: NEXT_TOAST_SEQ.fetch_add(1, Relaxed), note, duration, shown_at: now, until: now + duration, paused_left: None, to, shot_id: None }
+    }
+    pub fn shot(id: u64, note: os::notify::Note, duration: Duration) -> Self {
+        let now = Instant::now();
+        Self { seq: NEXT_TOAST_SEQ.fetch_add(1, Relaxed), note, duration, shown_at: now, until: now + duration, paused_left: None, to: To::Sender, shot_id: Some(id) }
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused_left.is_some()
+    }
+    /// Pause expiration while the user is reading or interacting with the toast.
+    pub fn pause(&mut self, now: Instant) -> bool {
+        if self.paused_left.is_some() {
+            return false;
+        }
+        self.paused_left = Some(self.until.saturating_duration_since(now));
+        true
+    }
+    /// Resume expiration from where it was paused.
+    pub fn resume(&mut self, now: Instant) -> bool {
+        let Some(left) = self.paused_left.take() else { return false };
+        self.until = now + left;
+        true
+    }
+    pub fn active(&self, now: Instant) -> bool {
+        self.paused_left.is_some() || self.until > now
+    }
+    /// Remaining fraction in `0.0..=1.0` and remaining duration.
+    pub fn remaining(&self, now: Instant) -> (f32, Duration) {
+        let left = self.paused_left.unwrap_or_else(|| self.until.saturating_duration_since(now));
+        let total = self.duration.as_secs_f32().max(0.001);
+        ((left.as_secs_f32() / total).clamp(0.0, 1.0), left)
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum To {
+    /// Whoever sent it.
+    Sender,
+    /// A thread of T3 Code.
+    Thread(String),
+    Update,
+}
+
+/// What is known about new versions.
+#[derive(Clone, Debug, Default)]
+pub struct Update {
+    /// The newest one, which may be the one that is running.
+    pub release: Option<Release>,
+    pub stage: Stage,
+    /// When GitHub answered last, in local time.
+    pub looked: Option<i64>,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Stage {
+    #[default]
+    Rest,
+    Looking,
+    Fetching(f32),
+    /// In place; this copy is about to end.
+    Ready,
+    Failed(String),
+}
+impl Update {
+    /// A version newer than this one.
+    pub fn newer(&self) -> Option<&Release> {
+        self.release.as_ref().filter(|r| r.version > Version::own())
+    }
+    pub fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Code {
+    pub digits: String,
+    pub from: String,
+    pub copied: bool,
+    /// When Copy was pressed, for holding the green wave before collapsing into the compact pill.
+    pub copied_at: Option<Instant>,
+    /// True after the green copy wave finishes: shows compact green-check pill.
+    pub compact: bool,
+    pub until: Instant,
+}
+
+/// A screenshot the pill has on offer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shot {
+    pub id: u64,
+    pub until: Instant,
+    /// Its picture is still on the way there.
+    pub away: bool,
+}
+
+/// An active voice/video call, gaming party, or screen recording session.
+#[derive(Clone, Debug)]
+pub struct LiveCall {
+    pub info: smooth_core::live::CallInfo,
+    pub activity: os::privacy::Activity,
+    pub started: Instant,
+    /// User chose to hide the live pill until this session ends.
+    pub dismissed: bool,
+    /// Non-`None` for interactive preview sessions triggered from Settings.
+    pub demo_until: Option<Instant>,
+}
+impl LiveCall {
+    pub fn elapsed_secs(&self, now: Instant) -> i64 {
+        now.saturating_duration_since(self.started).as_secs() as i64
+    }
+    pub fn active(&self, now: Instant) -> bool {
+        !self.dismissed && self.demo_until.is_none_or(|t| t > now)
+    }
+    pub fn is_recording(&self) -> bool {
+        self.activity.is_recording() || self.info.kind == smooth_core::live::CallKind::Recording
+    }
+}
+
+/// What the dedicated Live Activity pill (`Island::Activity`, right of the Date pill) shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityPill {
+    Call,
+    Recording,
+    Media,
+}
+
+/// User-selected primary live activity focus when multiple live activities exist simultaneously.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityFocus {
+    #[default]
+    Auto,
+    Call,
+    Recording,
+    Media,
+}
+
+/// Target selector for `Act::SelectActivity` (unifies active Call, Recording, and every SMTC source).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityPick {
+    Call,
+    Recording,
+    Media(String),
+}
+
+/// One live item in the unified multi-activity stack (`State::live_activities()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveActivityEntry {
+    pub pick: ActivityPick,
+    pub label: String,
+    pub sub: String,
+    pub icon_key: String,
+    pub active: bool,
+}
+
+/// Inline per-app scroll-to-volume HUD state shown in the pill for `1.4s`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppVolOsd {
+    pub seq: u64,
+    pub app: String,
+    pub exe: String,
+    pub level: u8,
+    pub muted: bool,
+    pub matched_app: bool,
+    pub until: Instant,
+}
+
+/// Live inspection, confirmation & progress state for `What::Uninstall`.
+#[derive(Clone, Debug)]
+pub struct UninstallState {
+    pub app_id: String,
+    pub app_name: String,
+    pub force: bool,
+    pub recycle_bin: bool,
+    pub plan: Option<os::uninstall::UninstallPlan>,
+    pub stage: os::uninstall::UninstallStage,
+    pub detail: String,
+    pub report: Option<os::uninstall::UninstallReport>,
+    pub inspecting: bool,
+    pub running: bool,
+}
+
+/// One message in a compact 3-message notification reply thread (`1 before -> sent reply -> 1 after`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadMsg {
+    pub sender: String,
+    pub text: String,
+    pub is_self: bool,
+    pub at: i64,
+}
+
+/// Active inline direct-reply target inside `What::Toast` or `What::Notifications`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTarget {
+    pub note_id: u32,
+    pub thread_key: String,
+    pub app: String,
+    pub title: String,
+}
+
+/// State of the native IMAP Mail inbox & Windows Credential Manager setup flow.
+#[derive(Clone, Default)]
+pub struct MailState {
+    pub setup: bool,
+    pub provider: Option<os::mail::Provider>,
+    pub detected: Option<os::mail::ProviderPreset>,
+    pub custom_imap: bool,
+    /// Active IMAP folder tab (`Inbox`, `Starred`, `Sent`, `Archive`, `Trash`).
+    pub folder: os::mail::MailFolder,
+    /// True while fetching messages for a newly selected folder.
+    pub folder_loading: bool,
+    /// Multi-select checkbox mode for batch delete / batch mark-read.
+    pub selecting: bool,
+    /// Currently checked message UIDs in multi-select mode.
+    pub selected: HashSet<u32>,
+    /// Active folder's messages (kept synced with `messages_by_folder[&self.folder]`).
+    pub messages: Vec<os::mail::Message>,
+    /// Strictly isolated per-folder IMAP message cache so switching tabs NEVER leaks Inbox emails.
+    pub messages_by_folder: HashMap<os::mail::MailFolder, Vec<os::mail::Message>>,
+    /// Folders that have completed at least one real IMAP sync (distinguishes synced-empty from uncached).
+    pub folder_synced: HashSet<os::mail::MailFolder>,
+    pub total_inbox: u32,
+    pub unread_only: bool,
+    pub open_uid: Option<u32>,
+    pub open_body: Option<(u32, String)>,
+    pub open_rich: Option<(u32, os::mail::RichBody)>,
+    /// Quick inline SMTP reply box state inside the Mail message reader.
+    pub reply_open: bool,
+    pub reply_sending: bool,
+    pub reply_status: Option<String>,
+    /// Inline SMTP Forward / Resend drawer state inside the Mail message reader.
+    pub forward_open: bool,
+    pub forward_sending: bool,
+    pub forward_status: Option<String>,
+    /// One-click Unsubscribe status inside the Mail message reader.
+    pub unsubscribing: bool,
+    pub unsub_status: Option<String>,
+    /// Bounded decoded image bitmaps for the currently open email (keyed by `"cid:<id>"` or URL);
+    /// cleared immediately when closing the email or Mail panel (`< 20 MB` RAM).
+    pub images: HashMap<String, Rc<Bitmap>>,
+    /// Remote image URLs currently in flight so each URL is fetched at most once.
+    pub loading_images: HashSet<String>,
+    pub syncing: bool,
+    pub error: Option<String>,
+    pub last_sync: Option<i64>,
+}
+impl MailState {
+    pub fn unread_count(&self) -> usize {
+        if let Some(inbox) = self.messages_by_folder.get(&os::mail::MailFolder::Inbox) {
+            inbox.iter().filter(|m| m.unread).count()
+        } else {
+            self.messages.iter().filter(|m| m.folder == os::mail::MailFolder::Inbox && m.unread).count()
+        }
+    }
+    /// Store freshly synced messages for `folder` and update the active list if `self.folder == folder`.
+    pub fn set_folder_messages(&mut self, folder: os::mail::MailFolder, msgs: Vec<os::mail::Message>) {
+        self.folder_synced.insert(folder);
+        if self.folder == folder {
+            self.messages = msgs.clone();
+        }
+        self.messages_by_folder.insert(folder, msgs);
+    }
+    /// Seed `folder` immediately from the local disk cache without marking it server-synced.
+    pub fn seed_cached_folder(&mut self, folder: os::mail::MailFolder, msgs: Vec<os::mail::Message>) {
+        if msgs.is_empty() || self.messages_by_folder.get(&folder).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        if self.folder == folder {
+            self.messages = msgs.clone();
+        }
+        self.messages_by_folder.insert(folder, msgs);
+    }
+    /// Strictly return messages belonging to the active `self.folder`.
+    /// `unread_only` applies ONLY to `MailFolder::Inbox` so Sent/Starred/Archive/Trash never hide read mail.
+    pub fn visible_messages(&self) -> Vec<&os::mail::Message> {
+        let apply_unread = self.unread_only && self.folder == os::mail::MailFolder::Inbox;
+        let keep = |m: &&os::mail::Message| !apply_unread || m.unread;
+        if let Some(list) = self.messages_by_folder.get(&self.folder) {
+            list.iter().filter(keep).collect()
+        } else if self.folder_synced.contains(&self.folder) || !self.messages_by_folder.is_empty() || self.folder_loading {
+            Vec::new()
+        } else {
+            self.messages.iter().filter(|m| m.folder == self.folder && keep(m)).collect()
+        }
+    }
+    pub fn clear_selection(&mut self) {
+        self.selecting = false;
+        self.selected.clear();
+    }
+    pub fn clear_reader(&mut self) {
+        self.open_uid = None;
+        self.open_body = None;
+        self.open_rich = None;
+        self.reply_open = false;
+        self.reply_sending = false;
+        self.reply_status = None;
+        self.forward_open = false;
+        self.forward_sending = false;
+        self.forward_status = None;
+        self.unsubscribing = false;
+        self.unsub_status = None;
+        self.images.clear();
+        self.images.shrink_to_fit();
+        self.loading_images.clear();
+        self.loading_images.shrink_to_fit();
+    }
+}
+
+/// What the pill is showing while closed; the first that applies.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub enum Pill {
+    /// Active per-app scroll-to-volume OSD (`[App Icon] [Smooth Capsule Bar] [Volume %]`, 1.4s).
+    AppVolume,
+    /// Agents that wait or work, when there is nothing else to tell.
+    Agents,
+    Volume,
+    Brightness,
+    Toast,
+    Shot,
+    Code,
+    /// Live call or gaming party indicator with elapsed timer and voice waveform.
+    Call,
+    Timer,
+    /// A newer Lumo release is available and has not been dismissed for this version.
+    Update,
+    Media,
+    /// When it starts, and its title.
+    Next(i64, String),
+    Idle,
+}
+
+pub struct State {
+    pub cfg: Config,
+    pub look: os::util::SystemLook,
+    pub pal: Palette,
+    /// Taken from the wallpaper.
+    pub accent: Color,
+    /// Local time in seconds.
+    pub now: i64,
+    pub user: String,
+
+    pub apps: Vec<os::apps::App>,
+    pub wins: Vec<os::wins::Win>,
+    /// Window → app id.
+    pub owner: HashMap<isize, String>,
+    pub names: HashMap<String, String>,
+    pub active: isize,
+    pub attention: HashSet<isize>,
+    pub tasks: Vec<Task>,
+    pub order: Vec<String>,
+    pub taskbar_pins: Vec<String>,
+    /// The same pins as Windows keeps them.
+    pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
+    pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
+    /// Access sequence counter per cached icon key for true LRU eviction (never wiping active Start/Spaces grids).
+    pub icon_lru: RefCell<HashMap<String, u64>>,
+    /// Monotonic LRU tick incremented whenever an icon is drawn or inserted.
+    pub icon_tick: std::cell::Cell<u64>,
+    /// Cached dominant chromatic hue per icon key (zero-cost ambient left-to-right Notification card tinting).
+    pub icon_colors: RefCell<HashMap<String, Option<Color>>>,
+    /// Active Start/Spaces/Memory keys queued for background decoding.
+    pub wanted: RefCell<HashSet<String>>,
+
+    pub track: Option<os::media::Track>,
+    pub players: Vec<os::media::Player>,
+    pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
+    pub levels: [f32; os::audio::BANDS],
+    pub sound: os::audio::Sound,
+    pub mixer: bool,
+    pub net: os::net::Net,
+    pub battery: Option<os::power::Battery>,
+    pub screens: Vec<os::power::Screen>,
+    pub mode: Option<os::power::Mode>,
+    pub plans: Vec<os::power::Plan>,
+    pub in_use: os::privacy::InUse,
+    pub live_call: Option<LiveCall>,
+    pub live_recording: Option<LiveCall>,
+    /// Real-time `You` (mic) and `Others` (call render session) peaks; polled ONLY while Call panel is open.
+    pub call_levels: os::audio::CallLevels,
+
+    pub stats: os::stats::Stats,
+    pub cpu: VecDeque<f32>,
+    pub traffic: VecDeque<(f32, f32)>,
+    pub top: Vec<os::stats::Process>,
+    /// Full scrollable per-app memory breakdown (up to 40 apps, loaded on demand in Memory panel).
+    pub memory_apps: Vec<os::stats::MemoryApp>,
+    /// Native Windows Startup Apps with live `StartupApproved` toggle state (loaded on demand & cached).
+    pub startup_apps: Vec<os::startup::StartupApp>,
+    /// When `startup_apps` was last refreshed so 1-second stats ticks never trigger redundant disk scans.
+    pub startup_loaded_at: Option<Instant>,
+    /// Safe storage breakdown & cleanup state (`What::Disk`).
+    pub disk_summary: Option<os::disk::DiskSummary>,
+    pub disk_loading: bool,
+    pub disk_selected: HashSet<os::disk::CleanupKind>,
+    pub disk_cleaning: bool,
+    pub disk_report: Option<os::disk::CleanupReport>,
+    /// Live Windows Night Light toggle state (refreshed when Quick/Power opens).
+    pub night_light: bool,
+
+    pub notes: Vec<os::notify::Note>,
+    pub notes_denied: bool,
+    pub toast: Option<Toast>,
+    /// Queued notifications waiting to morph smoothly onto the same toast card.
+    pub toast_queue: VecDeque<Toast>,
+    /// Expanded stacked notification group keys inside `What::Notifications`.
+    pub expanded_note_groups: HashSet<String>,
+    /// Active inline direct-reply target inside `What::Toast` or `What::Notifications`.
+    pub reply_target: Option<ReplyTarget>,
+    pub reply_sending: bool,
+    pub reply_status: Option<String>,
+    /// Compact 3-message reply threads keyed by notification `group_key`: `[1 before, your reply, 1 after]`.
+    pub note_threads: HashMap<String, VecDeque<ThreadMsg>>,
+    /// Active on-demand Uninstaller & Force Uninstaller state (`What::Uninstall`).
+    pub uninstall: Option<UninstallState>,
+    /// The threads of T3 Code, once they are known.
+    pub agents: Option<Vec<Agent>>,
+    pub code: Option<Code>,
+    pub shot: Option<Shot>,
+    pub volume_until: Option<Instant>,
+    /// Active per-app scroll-to-volume OSD (`[App Icon] [Smooth Capsule Bar] [Volume %]`, 1.4s).
+    pub app_vol_osd: Option<AppVolOsd>,
+    /// Last `Sound.app_osd.seq` applied so scrolling at 0% or 100% still refreshes the 1.4s OSD.
+    pub last_app_osd_seq: u64,
+    /// Active brightness OSD popup: `(level 0.0..=1.0, expires_at)`.
+    pub brightness_osd: Option<(f32, Instant)>,
+    /// User-pinned live activity focus (reset automatically when that activity ends).
+    pub activity_focus: ActivityFocus,
+    /// Set by `layout::islands` when horizontal bar room is tight or Start/panel is open so
+    /// `Island::Activity` renders in sleek compact `~76 DIP` art+wave mode without hiding `Apps`.
+    pub compact_activity: std::cell::Cell<bool>,
+    /// Synced line-by-line lyrics state inside `What::Music`.
+    pub lyrics_open: bool,
+    pub lyrics_gen: u64,
+    pub lyrics_key: String,
+    pub lyrics_loading: bool,
+    pub lyrics: Option<os::lyrics::Lyrics>,
+    pub lyrics_line: Option<usize>,
+    /// True once the user dismissed the center-bar update prompt for `update.newer()`.
+    pub update_dismissed: bool,
+    /// Version + cached release notes displayed inside `What::Changelog` (shown once after updating).
+    pub changelog_version: Version,
+    pub changelog_notes: Vec<smooth_core::release::Note>,
+    pub tray: Vec<os::tray::Icon>,
+    /// Background tray metadata (app name, PID, memory) populated for the `^` In background panel.
+    pub background: Vec<os::tray::BackgroundItem>,
+    pub mail: MailState,
+    /// Which island owns the currently open Mail view (`Clock` from Notifications, or `Pill` from Home).
+    pub mail_owner: Island,
+
+    pub weather: Option<Weather>,
+    /// Rich current weather summary (`temp_c`, `condition`, `sky`, `day`) for Home header & Bar idle pill.
+    pub current_weather: Option<os::weather::CurrentWeather>,
+    pub towns: Vec<Town>,
+    pub events: Vec<Event>,
+    pub own: Vec<OwnEvent>,
+    pub todos: Vec<Todo>,
+    pub quick_notes: Vec<QuickNote>,
+    pub habits: Vec<Habit>,
+    pub active_note: Option<u64>,
+    pub stash: Stash,
+    /// Persistent Clipboard History (`%LOCALAPPDATA%\Smooth\clipboard.json` + `clips\` thumbnails).
+    pub clip_history: os::clipboard::History,
+    pub screen: ScreenTime,
+    pub accounts: Vec<Plan>,
+    /// Aggregated live local AI agent status & usage limits (Antigravity, Claude, Codex, T3 Code).
+    pub ai_status: os::agents::AiStatus,
+    pub found: crate::jobs::Found,
+    pub github: Vec<(Date, u8, u32)>,
+    pub update: Update,
+    pub wallpaper: Option<Rc<Bitmap>>,
+    pub wallpapers: Vec<String>,
+    pub recent: Vec<(String, String)>,
+    pub timer: Option<Timer>,
+
+    // The interface itself.
+    pub tab: Tab,
+    pub home_drawer: Option<Tab>,
+    /// Whether the Focus Timer card in Home has expanded quick preset buttons (`5m`, `15m`, `25m`, `50m`) to its right.
+    pub timer_expanded: bool,
+    /// Explicit click-toggled / stabilized preset state (synced with `timer_expanded` to prevent flicker).
+    pub timer_presets_open: bool,
+    /// Which half of Home's Timer / To-do row is currently elastically focused.
+    pub home_focus: HomeFocus,
+    /// Smoothly animated width share (`0.39..=0.61`, neutral `0.50`) for Home's Timer vs To-do split.
+    pub home_split: smooth_motion::Animated,
+    /// Whether Start menu is temporarily expanded to show the All Apps directory.
+    pub start_all_apps: bool,
+    /// Whether Start menu `"Edit apps"` organization mode is active.
+    pub start_editing: bool,
+    /// ID of the currently expanded Start menu app group/folder (`None` = top-level grid).
+    pub open_group: Option<String>,
+    /// Active drag-to-reorder / drag-to-stack state inside `What::Start`.
+    pub start_drag: Option<StartDrag>,
+    /// Active Start group/tile merge/open pop confirmation (`(group_or_app_id, expires_at)`).
+    pub group_pop: Option<(String, Instant)>,
+    /// Monotonic sequence bumped whenever `group_pop` fires so `Drawn::GroupTile` triggers `play::group_merge_pop`.
+    pub group_pop_seq: u32,
+    /// Active Quick Settings paginated tile grid page (`0` or `1`).
+    pub quick_page: u8,
+    /// Active Start menu paginated app grid page (`0..N`).
+    pub start_page: usize,
+    /// Active selected result index inside the Spotlight 2-column Start search split (kept synced with `selected`).
+    pub search_selected: usize,
+    /// Direction of the last horizontal page swipe (`-1` prev from left, `+1` next from right, `0` idle).
+    pub page_swipe_dir: i8,
+    /// Recorded local DIP tile rects from the latest `views::start` paint: `(item_id, is_group, rect)`.
+    pub start_tile_rects: RefCell<Vec<(String, bool, Rect)>>,
+    /// Recorded local DIP container rect of the open Start group card (for pull-out-of-group detection).
+    pub start_group_rect: RefCell<Option<Rect>>,
+    /// Recorded local DIP rects of the Home Timer & To-do cards so hovering ANYWHERE inside the card expands it.
+    pub home_timer_rect: RefCell<Option<Rect>>,
+    pub home_todo_rect: RefCell<Option<Rect>>,
+    /// Draft Space being created or edited inside `What::EditSpace`.
+    pub space_draft: Option<Space>,
+    /// `true` when `space_draft` has not yet been saved into `cfg.spaces.items`.
+    pub space_draft_is_new: bool,
+    /// Currently selected Space index inside `What::Spaces` (for quick run/edit/delete actions).
+    pub selected_space: Option<usize>,
+    /// ID of the currently active Space (tracks Space-activated DND).
+    pub active_space: Option<String>,
+    /// Number of visible user apps currently open on screen (shown in Spaces `"Keep what's open"`).
+    pub open_apps_count: usize,
+    /// Which part of the UI the Theme Studio is currently targeting.
+    pub theme_target: ThemePart,
+    /// Which panel key (`"settings"`, `"wifi"`, `"sound"`, `"day"`, `"music"`, etc.) is selected in `Settings -> Panels`.
+    pub settings_panel_pick: String,
+    /// Whether a backup of the user's pre-Smooth desktop wallpaper is available (`"Put it back"`).
+    pub has_wallpaper_backup: bool,
+    /// Horizontal/vertical scroll offset for Settings tab rail.
+    pub settings_tab_scroll: f32,
+    /// Cached last-known non-minimized desktop bounds of live windows (for native `MinimizeStart`).
+    pub win_rects: HashMap<isize, Rect>,
+    /// Brief cooldown after leaving a call/party so its dying process does not flash the live pill back.
+    pub call_cooldown: Option<(String, u32, Instant)>,
+    pub calc_expr: String,
+    pub calc_result: String,
+    pub convert_preset: smooth_core::convert::Preset,
+    pub convert_cat: smooth_core::convert::Category,
+    pub convert_from: smooth_core::convert::Unit,
+    pub convert_to: smooth_core::convert::Unit,
+    pub day: Date,
+    /// Active selected day on the Home 7-day calendar strip (kept synced with `day`).
+    pub selected_day: Date,
+    pub month: bool,
+    pub drafts: BTreeMap<Field, TextBox>,
+    pub field: Option<Field>,
+    pub results: Vec<Hit>,
+    /// What the list of copied things shows, and which part of them.
+    pub clips: Vec<u64>,
+    pub sort: Sort,
+    /// Multi-select checkbox mode & selected stash IDs inside `What::Clips`.
+    pub clips_selecting: bool,
+    pub clips_selected: HashSet<u64>,
+    /// Which of them, in search, in that list and in the switcher.
+    pub selected: usize,
+    pub screen_day: i64,
+    pub wifi_ask: Option<String>,
+    /// Direction of the last Look carousel step (-1 left, +1 right) for directional spring slides.
+    pub look_dir: i8,
+    /// Direction of the last Alt+Tab CoverFlow step (-1 left, +1 right).
+    pub switch_dir: i8,
+    pub switch: Vec<isize>,
+    pub monitor: isize,
+    /// The main one of the screens with a bar.
+    pub main: isize,
+    pub claude_ready: bool,
+    pub autostart: bool,
+}
+
+impl State {
+    pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
+        let pack = cfg.look.panel_look.pack();
+        let dark = match cfg.look.theme {
+            smooth_core::config::Theme::Dark => true,
+            smooth_core::config::Theme::Light => false,
+            smooth_core::config::Theme::Auto => look.dark,
+        };
+        let custom_accent = match cfg.look.accent.as_str() {
+            "" => None,
+            "windows" => look.accent.map(smooth_core::color::rgb),
+            "wallpaper" => None,
+            hex => Color::parse(hex),
+        };
+        let pal = Palette::for_theme_with_accent(dark, cfg.look.color_theme, custom_accent, cfg.look.tint, pack, cfg.look.outline);
+        let accent = pal.accent;
+        let now = os::util::local_now();
+        State {
+            pal,
+            cfg,
+            look,
+            accent,
+            now,
+            user: String::new(),
+            apps: vec![],
+            wins: vec![],
+            owner: Default::default(),
+            names: Default::default(),
+            active: 0,
+            attention: Default::default(),
+            agents: None,
+            tasks: vec![],
+            order: vec![],
+            taskbar_pins: vec![],
+            shortcuts: vec![],
+            icons: Default::default(),
+            icon_lru: Default::default(),
+            icon_tick: std::cell::Cell::new(0),
+            icon_colors: Default::default(),
+            wanted: Default::default(),
+            track: None,
+            players: vec![],
+            cover: None,
+            levels: Default::default(),
+            sound: Default::default(),
+            mixer: false,
+            net: Default::default(),
+            battery: None,
+            screens: vec![],
+            mode: None,
+            plans: vec![],
+            in_use: Default::default(),
+            live_call: None,
+            live_recording: None,
+            call_levels: Default::default(),
+            stats: Default::default(),
+            cpu: Default::default(),
+            traffic: Default::default(),
+            top: vec![],
+            memory_apps: vec![],
+            startup_apps: vec![],
+            startup_loaded_at: None,
+            disk_summary: None,
+            disk_loading: false,
+            disk_selected: os::disk::CleanupKind::ALL.into_iter().collect(),
+            disk_cleaning: false,
+            disk_report: None,
+            night_light: false,
+            notes: vec![],
+            notes_denied: false,
+            toast: None,
+            toast_queue: VecDeque::new(),
+            expanded_note_groups: HashSet::new(),
+            reply_target: None,
+            reply_sending: false,
+            reply_status: None,
+            note_threads: HashMap::new(),
+            uninstall: None,
+            code: None,
+            shot: None,
+            volume_until: None,
+            app_vol_osd: None,
+            last_app_osd_seq: 0,
+            brightness_osd: None,
+            activity_focus: ActivityFocus::Auto,
+            compact_activity: std::cell::Cell::new(false),
+            lyrics_open: false,
+            lyrics_gen: 0,
+            lyrics_key: String::new(),
+            lyrics_loading: false,
+            lyrics: None,
+            lyrics_line: None,
+            update_dismissed: false,
+            changelog_version: Version::own(),
+            changelog_notes: Vec::new(),
+            tray: vec![],
+            background: vec![],
+            mail: MailState::default(),
+            mail_owner: Island::Clock,
+            weather: None,
+            current_weather: None,
+            towns: vec![],
+            events: vec![],
+            own: vec![],
+            todos: vec![],
+            quick_notes: vec![],
+            habits: vec![],
+            active_note: None,
+            stash: Default::default(),
+            clip_history: Default::default(),
+            screen: Default::default(),
+            accounts: vec![],
+            ai_status: os::agents::AiStatus::default(),
+            found: Default::default(),
+            github: vec![],
+            update: Update::default(),
+            wallpaper: None,
+            wallpapers: vec![],
+            recent: vec![],
+            timer: None,
+            tab: Tab::Stash,
+            home_drawer: None,
+            timer_expanded: false,
+            timer_presets_open: false,
+            home_focus: HomeFocus::None,
+            home_split: smooth_motion::Animated::new(0.50),
+            start_all_apps: false,
+            start_editing: false,
+            open_group: None,
+            start_drag: None,
+            group_pop: None,
+            group_pop_seq: 0,
+            quick_page: 0,
+            start_page: 0,
+            search_selected: 0,
+            page_swipe_dir: 0,
+            start_tile_rects: RefCell::new(Vec::new()),
+            start_group_rect: RefCell::new(None),
+            home_timer_rect: RefCell::new(None),
+            home_todo_rect: RefCell::new(None),
+            space_draft: None,
+            space_draft_is_new: false,
+            selected_space: None,
+            active_space: None,
+            open_apps_count: 0,
+            theme_target: ThemePart::Everywhere,
+            settings_panel_pick: "settings".into(),
+            has_wallpaper_backup: os::wallpaper::has_original_wallpaper(),
+            settings_tab_scroll: 0.0,
+            win_rects: HashMap::new(),
+            call_cooldown: None,
+            calc_expr: String::new(),
+            calc_result: String::new(),
+            convert_preset: smooth_core::convert::Preset::default(),
+            convert_cat: smooth_core::convert::Category::Length,
+            convert_from: smooth_core::convert::Unit::Km,
+            convert_to: smooth_core::convert::Unit::Mi,
+            day: Date::of(now),
+            selected_day: Date::of(now),
+            month: false,
+            drafts: Default::default(),
+            field: None,
+            results: vec![],
+            clips: vec![],
+            sort: Sort::All,
+            clips_selecting: false,
+            clips_selected: HashSet::new(),
+            selected: 0,
+            screen_day: 0,
+            wifi_ask: None,
+            look_dir: 0,
+            switch_dir: 0,
+            switch: vec![],
+            monitor: 0,
+            main: 0,
+            claude_ready: false,
+            autostart: false,
+        }
+    }
+    pub fn today(&self) -> Date {
+        Date::of(self.now)
+    }
+    /// Current animated horizontal share (`0.32..=0.68`, neutral `0.50`) of Home's Timer card.
+    #[allow(dead_code)]
+    pub fn home_timer_share(&self) -> f32 {
+        self.home_split.value(Instant::now()).clamp(0.32, 0.68)
+    }
+    pub fn h24(&self) -> bool {
+        use smooth_core::config::Clock;
+        match self.cfg.general.clock {
+            Clock::Auto => self.look.h24,
+            Clock::H24 => true,
+            Clock::H12 => false,
+        }
+    }
+    pub fn clock(&self, minutes: i64) -> String {
+        smooth_core::date::clock(minutes, self.h24())
+    }
+    pub fn draft(&self, f: Field) -> &str {
+        self.drafts.get(&f).map_or("", |t| t.text.as_str())
+    }
+    /// Which of the listed clips to begin with: the one copied last. Those kept for good stand above
+    /// it. In a search the best is always the first.
+    pub fn newest(&self) -> usize {
+        let kept = |id: &u64| self.stash.get(*id).is_some_and(|i| i.pinned);
+        self.clips.iter().position(|id| !kept(id)).filter(|_| self.draft(Field::Clips).trim().is_empty()).unwrap_or(0)
+    }
+    /// The picture for an app or file, or nothing yet; a missing one is asked for.
+    /// Marks LRU access time so active Start/Spaces grids are NEVER evicted mid-scroll.
+    pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
+        let icons = self.icons.borrow();
+        match icons.get(key) {
+            Some(i) => {
+                let t = self.icon_tick.get().wrapping_add(1);
+                self.icon_tick.set(t);
+                self.icon_lru.borrow_mut().insert(key.to_string(), t);
+                i.clone()
+            }
+            None => {
+                self.wanted.borrow_mut().insert(key.to_string());
+                None
+            }
+        }
+    }
+    /// Dominant chromatic hue of a cached icon (for ambient left-to-right Notification card tints).
+    pub fn icon_color(&self, key: &str) -> Option<Color> {
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(c) = self.icon_colors.borrow().get(key) {
+            return *c;
+        }
+        let bmp = self.icons.borrow().get(key).and_then(|o| o.clone())?;
+        let col = bmp.dominant_color();
+        self.icon_colors.borrow_mut().insert(key.to_string(), col);
+        col
+    }
+    /// Dominant chromatic hue of an installed/pinned app's icon (respecting custom icon overrides).
+    pub fn icon_color_for_app(&self, id: &str) -> Option<Color> {
+        let key = self.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
+        self.icon_color(key)
+    }
+    /// Returns the active merge/open pop sequence for a Start group/tile if a pop just fired, else `0`.
+    pub fn group_pop_seq_for(&self, key: &str) -> u32 {
+        match &self.group_pop {
+            Some((k, until)) if k == key && *until > Instant::now() => self.group_pop_seq.max(1),
+            _ => 0,
+        }
+    }
+    /// Resolve a Space app target (especially placeholder `"MSEdge"` or UWP defaults) against the
+    /// user's real installed apps & default browser so Space cards always display 100% crisp icons.
+    pub fn resolve_space_app(&self, app: &smooth_core::config::SpaceApp) -> smooth_core::config::SpaceApp {
+        if app.target.starts_with("http://") || app.target.starts_with("https://") || self.apps.is_empty() {
+            return app.clone();
+        }
+        let is_browser_placeholder = app.target.eq_ignore_ascii_case("MSEdge") || app.name.eq_ignore_ascii_case("Browser");
+        if is_browser_placeholder {
+            if let Some(bid) = os::apps::default_browser_id(&self.apps) {
+                return smooth_core::config::SpaceApp {
+                    name: self.app_name(&bid),
+                    target: bid,
+                    bounds: app.bounds,
+                };
+            }
+        }
+        if self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(&app.target)) {
+            return app.clone();
+        }
+        let fam = app.target.split('!').next().unwrap_or("");
+        if let Some(found) = self.apps.iter().find(|a| {
+            (!fam.is_empty() && fam.contains('_') && a.id.split('!').next().is_some_and(|af| af.eq_ignore_ascii_case(fam)))
+                || (!app.name.is_empty() && a.name.eq_ignore_ascii_case(&app.name))
+        }) {
+            return smooth_core::config::SpaceApp {
+                target: found.id.clone(),
+                name: found.name.clone(),
+                bounds: app.bounds,
+            };
+        }
+        app.clone()
+    }
+    /// Starter Space templates not already present in `cfg.spaces.items`, resolved to real installed
+    /// apps (default browser, VS Code / Terminal, Paint, etc.) so names & icons are 100% authentic.
+    pub fn resolved_space_templates(&self) -> Vec<(usize, Space)> {
+        Space::templates()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, tpl)| !self.cfg.spaces.items.iter().any(|s| s.name.eq_ignore_ascii_case(&tpl.name)))
+            .map(|(idx, mut tpl)| {
+                if !self.apps.is_empty() {
+                    if tpl.id == "tpl-code" {
+                        if let Some(code) = self.apps.iter().find(|a| {
+                            let n = a.name.to_ascii_lowercase();
+                            n.contains("visual studio code") || n == "cursor" || n == "windsurf"
+                        }) {
+                            if !tpl.apps.iter().any(|a| a.target.eq_ignore_ascii_case(&code.id)) {
+                                tpl.apps.insert(0, smooth_core::config::SpaceApp { target: code.id.clone(), name: code.name.clone(), bounds: None });
+                            }
+                        }
+                    }
+                    tpl.apps = tpl.apps.iter().map(|a| self.resolve_space_app(a)).collect();
+                }
+                (idx, tpl)
+            })
+            .collect()
+    }
+    /// Dominant chromatic hue for a notification's sender app icon (or avatar face if present).
+    pub fn sender_color(&self, n: &os::notify::Note) -> Option<Color> {
+        let sender_key = self.sender(n);
+        if !sender_key.is_empty() {
+            if let Some(col) = self.icon_color(&sender_key) {
+                return Some(col);
+            }
+        }
+        if let Some(face) = &n.face {
+            let fk = format!("{}{}", crate::icons::FACE, face.path);
+            if let Some(col) = self.icon_color(&fk) {
+                return Some(col);
+            }
+        }
+        None
+    }
+    /// Lazily rendered procedural wallpaper preview thumbnail (`"horizon"`, `"dunes"`, etc.)
+    /// parameterized by the current wallpaper accent color (or active theme accent when Auto).
+    pub fn wall_preset_thumb(&self, preset_id: &str) -> Option<Rc<Bitmap>> {
+        let accent_hex = self
+            .cfg
+            .look
+            .wallpaper
+            .color
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.pal.accent.hex());
+        let key = format!("{}{preset_id}:{accent_hex}", crate::icons::WALL_PRESET);
+        self.icon(&key)
+    }
+    /// Look up a decoded inline (`"cid:<id>"`) or lazy remote image bitmap for the currently open email.
+    pub fn mail_image(&self, key: &str) -> Option<Rc<Bitmap>> {
+        self.mail.images.get(key).cloned()
+    }
+    /// Look up (or request lazy loading of) the downscaled PNG thumbnail for clipboard history item `id`.
+    pub fn clip_thumb(&self, id: u64) -> Option<Rc<Bitmap>> {
+        let item = self.clip_history.items.iter().find(|i| i.id == id)?;
+        if let os::clipboard::HistoryKind::Image { path, .. } = &item.kind {
+            return self.icon(&format!("{}{path}", crate::icons::CLIP_THUMB));
+        }
+        None
+    }
+    /// Active brightness OSD level (`0.0..=1.0`) if currently showing.
+    pub fn brightness_level(&self) -> Option<f32> {
+        let now = Instant::now();
+        self.brightness_osd.filter(|(_, until)| *until > now).map(|(lvl, _)| lvl)
+    }
+    /// Map any surface `What` to the configurable `ThemePart` that styles it.
+    pub fn part_of(w: &What) -> ThemePart {
+        match w {
+            What::Island(_) => ThemePart::Bar,
+            What::Start => ThemePart::Start,
+            What::Quick(_) | What::Background => ThemePart::Quick,
+            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shot | What::Code => ThemePart::Home,
+            What::Toast | What::Notifications => ThemePart::Notifications,
+            What::Settings(_) | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
+        }
+    }
+    /// Map a surface `What` to its optional per-panel style key (`Settings -> Panels`).
+    pub fn panel_key_of(w: &What) -> Option<&'static str> {
+        match w {
+            What::Quick(Quick::Main) => Some("settings"),
+            What::Quick(Quick::Wifi) => Some("wifi"),
+            What::Quick(Quick::Sound) => Some("sound"),
+            What::Quick(Quick::Power) => Some("energy"),
+            What::Home => Some("day"),
+            What::Code => Some("code"),
+            What::Music => Some("music"),
+            What::Start => Some("start"),
+            What::Notifications => Some("clock"),
+            What::Notes => Some("notes"),
+            What::Call => Some("call"),
+            What::Spaces | What::EditSpace => Some("spaces"),
+            _ => None,
+        }
+    }
+    /// Resolve the effective `Palette` for one specific UI part (respecting custom accent & per-part overrides).
+    pub fn palette_for_part(&self, part: ThemePart) -> Palette {
+        let theme = self.cfg.look.theme_for(part);
+        if theme == self.pal.color_theme {
+            return self.pal;
+        }
+        let custom_accent = match self.cfg.look.accent.as_str() {
+            "" => None,
+            "windows" => self.look.accent.map(smooth_core::color::rgb),
+            "wallpaper" => Some(self.accent),
+            hex => Color::parse(hex),
+        };
+        Palette::for_theme_with_accent(self.pal.dark, theme, custom_accent, self.cfg.look.tint, self.cfg.look.panel_look.pack(), self.cfg.look.outline)
+    }
+    /// Resolve the effective `Palette` for surface `what` (including per-panel style pack overrides).
+    pub fn palette_for(&self, what: &What) -> Palette {
+        let base = self.palette_for_part(Self::part_of(what));
+        if let Some(pk) = Self::panel_key_of(what) {
+            if let Some(&ps) = self.cfg.look.panel_styles.get(pk) {
+                let pack = ps.pack();
+                if pack != base.pack {
+                    let custom_accent = match self.cfg.look.accent.as_str() {
+                        "" => None,
+                        "windows" => self.look.accent.map(smooth_core::color::rgb),
+                        "wallpaper" => Some(self.accent),
+                        hex => Color::parse(hex),
+                    };
+                    return Palette::for_theme_with_accent(base.dark, base.color_theme, custom_accent, self.cfg.look.tint, pack, self.cfg.look.outline);
+                }
+            }
+        }
+        base
+    }
+    /// The app behind a notification. Matches exact AUMID, prefix, MSIX package family, display
+    /// name, executable stem, or live window so notifications always render the app's TRUE icon.
+    pub fn sender(&self, n: &os::notify::Note) -> String {
+        let (id, name) = (n.aumid.trim(), n.app.trim());
+        let id_low = id.to_ascii_lowercase();
+        let fam = id_low.split('!').next().unwrap_or("");
+        let name_low = name.to_ascii_lowercase();
+        let under = |a: &str| {
+            let al = a.to_ascii_lowercase();
+            id_low.strip_prefix(&al).is_some_and(|r| r.starts_with('.'))
+        };
+        let app = self
+            .apps
+            .iter()
+            .find(|a| !id_low.is_empty() && a.id.eq_ignore_ascii_case(id))
+            .or_else(|| self.apps.iter().filter(|a| !a.id.is_empty() && under(&a.id)).max_by_key(|a| a.id.len()))
+            .or_else(|| {
+                (!fam.is_empty() && fam.contains('_'))
+                    .then(|| self.apps.iter().find(|a| a.id.split('!').next().is_some_and(|af| af.eq_ignore_ascii_case(fam))))
+                    .flatten()
+            })
+            .or_else(|| (!name_low.is_empty()).then(|| self.apps.iter().find(|a| a.name.eq_ignore_ascii_case(name))).flatten())
+            .or_else(|| {
+                (!id_low.is_empty() || !name_low.is_empty())
+                    .then(|| {
+                        let needle = if !name_low.is_empty() { name_low.as_str() } else { id_low.rsplit(['.', '\\', '!']).next().unwrap_or(&id_low) };
+                        (needle.len() >= 3)
+                            .then(|| {
+                                self.apps.iter().find(|a| {
+                                    let stem = os::util::file_stem(&a.target).to_ascii_lowercase();
+                                    stem == needle || a.name.to_ascii_lowercase().starts_with(needle)
+                                })
+                            })
+                            .flatten()
+                    })
+                    .flatten()
+            });
+        if let Some(a) = app {
+            return a.id.clone();
+        }
+        // Check running windows (catches portable / Squirrel / Electron apps like Discord/Telegram).
+        if let Some(w) = self.wins.iter().find(|w| {
+            (!id_low.is_empty() && w.aumid.eq_ignore_ascii_case(id))
+                || (!fam.is_empty() && fam.contains('_') && w.aumid.split('!').next().is_some_and(|wf| wf.eq_ignore_ascii_case(fam)))
+                || (!name_low.is_empty() && os::util::file_stem(&w.exe).eq_ignore_ascii_case(name))
+        }) {
+            if let Some(owner_id) = self.owner.get(&w.hwnd) {
+                return owner_id.clone();
+            }
+            if !w.exe.is_empty() {
+                return w.exe.clone();
+            }
+        }
+        id.to_string()
+    }
+    pub fn app_name(&self, id: &str) -> String {
+        if let Some(a) = self.app(id) {
+            return a.name.clone();
+        }
+        self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
+    }
+    pub fn app(&self, id: &str) -> Option<&os::apps::App> {
+        self.apps.iter().find(|a| a.id == id)
+    }
+    /// Installed apps visible in Start browse grids (excludes driver/TAP/DCO/uninstaller clutter).
+    pub fn visible_apps(&self) -> Vec<&os::apps::App> {
+        self.apps.iter().filter(|a| !a.hidden_by_default).collect()
+    }
+    pub fn active_space_ref(&self) -> Option<&Space> {
+        let id = self.active_space.as_deref()?;
+        self.cfg.spaces.items.iter().find(|s| s.id == id)
+    }
+    pub fn group_by_id(&self, id: &str) -> Option<&AppGroup> {
+        self.cfg.bar.start_groups.iter().find(|g| g.id == id)
+    }
+    pub fn pins(&self) -> &[String] {
+        self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
+    }
+    /// Whether the bar of a screen leaves out what is on the others.
+    fn own_only(&self, monitor: isize) -> bool {
+        let b = &self.cfg.bar;
+        b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
+    }
+    /// The app buttons of one screen.
+    pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
+        if !self.own_only(monitor) {
+            return self.tasks.clone();
+        }
+        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+    }
+    /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
+    pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
+        let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
+        let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
+        if own.is_empty() || !self.own_only(monitor) {
+            all
+        } else {
+            own
+        }
+    }
+    pub fn active_call(&self) -> Option<&LiveCall> {
+        if !self.cfg.alerts.live_calls {
+            return None;
+        }
+        let now = Instant::now();
+        self.live_call.as_ref().filter(|c| c.active(now))
+    }
+    pub fn active_recording(&self) -> Option<&LiveCall> {
+        if !self.cfg.alerts.live_calls {
+            return None;
+        }
+        let now = Instant::now();
+        self.live_recording.as_ref().filter(|c| c.active(now))
+    }
+    /// Highest-priority active live session (Call/Party first, then Screen Recording).
+    pub fn active_live(&self) -> Option<&LiveCall> {
+        self.active_call().or_else(|| self.active_recording())
+    }
+    /// Active non-expired toast, regardless of placement anchor.
+    pub fn active_toast(&self) -> Option<&Toast> {
+        let now = Instant::now();
+        self.toast.as_ref().filter(|t| t.active(now))
+    }
+    /// Active toast rendered on its own screen-edge surface.
+    /// Screenshots (`shot_id.is_some()`) ALWAYS render as a normal toast card and never hijack Pill 2.
+    pub fn standalone_toast(&self) -> Option<&Toast> {
+        self.active_toast().filter(|t| t.shot_id.is_some() || self.cfg.alerts.anchor != NotifyAnchor::InPill)
+    }
+    /// How many additional notifications are queued to morph onto the same toast card.
+    pub fn toast_more(&self) -> usize {
+        self.toast_queue.len()
+    }
+    /// Active per-app scroll-to-volume OSD if not expired (`1.4s`).
+    #[allow(dead_code)]
+    pub fn active_app_vol_osd(&self) -> Option<&AppVolOsd> {
+        let now = Instant::now();
+        self.app_vol_osd.as_ref().filter(|o| o.until > now)
+    }
+    /// Unified ordered list of all active live activities (Call, Recording, and every SMTC media
+    /// session) so horizontal scroll / `Shift+Wheel` / indicator dots cycle cleanly across them.
+    pub fn live_activities(&self) -> Vec<LiveActivityEntry> {
+        let mut out = Vec::new();
+        let pill = self.activity_pill();
+        if let Some(call) = self.active_call() {
+            out.push(LiveActivityEntry {
+                pick: ActivityPick::Call,
+                label: call.info.app.clone(),
+                sub: call.info.detail.clone(),
+                icon_key: call.activity.icon_key.clone(),
+                active: pill == Some(ActivityPill::Call),
+            });
+        }
+        if let Some(rec) = self.active_recording() {
+            out.push(LiveActivityEntry {
+                pick: ActivityPick::Recording,
+                label: rec.info.app.clone(),
+                sub: rec.info.detail.clone(),
+                icon_key: rec.activity.icon_key.clone(),
+                active: pill == Some(ActivityPill::Recording),
+            });
+        }
+        if let Some(t) = &self.track {
+            if t.source_list.is_empty() {
+                out.push(LiveActivityEntry {
+                    pick: ActivityPick::Media(t.app.clone()),
+                    label: os::media::source_label(&t.app),
+                    sub: t.title.clone(),
+                    icon_key: t.app.clone(),
+                    active: pill == Some(ActivityPill::Media),
+                });
+            } else {
+                for src in &t.source_list {
+                    let is_cur = pill == Some(ActivityPill::Media) && src.id.eq_ignore_ascii_case(&t.app);
+                    out.push(LiveActivityEntry {
+                        pick: ActivityPick::Media(src.id.clone()),
+                        label: src.label.clone(),
+                        sub: if src.title.is_empty() { src.artist.clone() } else { src.title.clone() },
+                        icon_key: src.id.clone(),
+                        active: is_cur,
+                    });
+                }
+            }
+        }
+        if !out.is_empty() && !out.iter().any(|e| e.active) {
+            out[0].active = true;
+        }
+        out
+    }
+    /// Zero-based index of the currently focused entry inside `live_activities()`.
+    #[allow(dead_code)]
+    pub fn active_activity_index(&self) -> usize {
+        self.live_activities().iter().position(|e| e.active).unwrap_or(0)
+    }
+    /// Active app identifier for the currently displayed `Island::Activity` (for vertical scroll volume).
+    pub fn activity_audio_app(&self) -> Option<String> {
+        match self.activity_pill()? {
+            ActivityPill::Call => self.active_call().map(|c| {
+                if !c.activity.exe.is_empty() {
+                    c.activity.exe.clone()
+                } else if !c.activity.aumid.is_empty() {
+                    c.activity.aumid.clone()
+                } else {
+                    c.activity.key.clone()
+                }
+            }),
+            ActivityPill::Recording => self.active_recording().map(|r| {
+                if !r.activity.exe.is_empty() {
+                    r.activity.exe.clone()
+                } else {
+                    r.activity.key.clone()
+                }
+            }),
+            ActivityPill::Media => self.track.as_ref().map(|t| t.app.clone()),
+        }
+    }
+    /// What the dedicated Live Activity pill (`Island::Activity`, right of Pill 2) displays.
+    pub fn activity_pill(&self) -> Option<ActivityPill> {
+        let has_call = self.active_call().is_some();
+        let has_rec = self.active_recording().is_some();
+        let has_media = self.track.is_some();
+        match self.activity_focus {
+            ActivityFocus::Call if has_call => return Some(ActivityPill::Call),
+            ActivityFocus::Recording if has_rec => return Some(ActivityPill::Recording),
+            ActivityFocus::Media if has_media => return Some(ActivityPill::Media),
+            _ => {}
+        }
+        if has_call {
+            Some(ActivityPill::Call)
+        } else if has_rec {
+            Some(ActivityPill::Recording)
+        } else if has_media {
+            Some(ActivityPill::Media)
+        } else {
+            None
+        }
+    }
+    pub fn has_activity_pill(&self) -> bool {
+        self.activity_pill().is_some()
+    }
+    /// Convert persisted non-secret mail account config into platform `os::mail::Account` structs.
+    pub fn mail_accounts(&self) -> Vec<os::mail::Account> {
+        self.cfg
+            .feeds
+            .mail
+            .iter()
+            .filter(|a| !a.email.trim().is_empty())
+            .map(|a| {
+                let provider = match a.provider.as_str() {
+                    "gmail" => Some(os::mail::Provider::Gmail),
+                    "outlook" => Some(os::mail::Provider::Outlook),
+                    "icloud" => Some(os::mail::Provider::ICloud),
+                    "yahoo" => Some(os::mail::Provider::Yahoo),
+                    "fastmail" => Some(os::mail::Provider::Fastmail),
+                    "custom" => Some(os::mail::Provider::Custom),
+                    _ => None,
+                };
+                os::mail::Account { email: a.email.clone(), host: a.host.clone(), port: a.port, provider }
+            })
+            .collect()
+    }
+    /// What Pill 2 (the center Date pill) shows at rest.
+    /// Live calls, screen recordings, and music live in the dedicated adjacent `Island::Activity` pill,
+    /// and screenshots + non-`InPill` notifications ALWAYS live in their own screen-anchored `What::Toast` card.
+    pub fn pill(&self) -> Pill {
+        let now = Instant::now();
+        let in_pill = self.cfg.alerts.anchor == NotifyAnchor::InPill;
+        let toast = if in_pill {
+            self.toast.as_ref().filter(|t| t.shot_id.is_none() && t.active(now)).map(|t| t.until)
+        } else {
+            None
+        };
+        if self.app_vol_osd.as_ref().is_some_and(|o| o.until > now) {
+            Pill::AppVolume
+        } else if self.volume_until.is_some_and(|t| t > now) {
+            Pill::Volume
+        } else if self.brightness_osd.is_some_and(|(_, t)| t > now) {
+            Pill::Brightness
+        } else if toast.is_some() {
+            Pill::Toast
+        } else if self.code.as_ref().is_some_and(|c| c.until > now) {
+            Pill::Code
+        } else if self.timer.is_some() {
+            Pill::Timer
+        } else if self.update.newer().is_some() && !self.update_dismissed {
+            Pill::Update
+        } else if let Some((start, title)) = self.next_event() {
+            Pill::Next(start, title.into())
+        } else if !self.busy_agents().is_empty() {
+            Pill::Agents
+        } else {
+            Pill::Idle
+        }
+    }
+    /// T3 Code, if it is installed.
+    pub fn t3(&self) -> Option<&os::apps::App> {
+        self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
+    }
+    /// The agents that wait for the user, or else those at work, if that is of interest.
+    pub fn busy_agents(&self) -> Vec<&Agent> {
+        let all = || self.agents.iter().flatten();
+        let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
+        if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
+            all().filter(|a| a.phase == Phase::Working).collect()
+        } else {
+            waiting
+        }
+    }
+    /// Does a program want the user?
+    pub fn alert(&self, t: &Task) -> bool {
+        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
+    }
+    /// The first event starting within the hour, own ones included.
+    fn next_event(&self) -> Option<(i64, &str)> {
+        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
+        // Without a time they are kept at midnight.
+        let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
+        events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
+    }
+    /// Events of one day, own ones included, in order: start, end, title, place, index of an own event.
+    pub fn agenda(&self, day: Date) -> Vec<(i64, i64, String, String, Option<usize>)> {
+        let (a, b) = (day.at(0), day.add(1).at(0));
+        let mut v: Vec<_> = self
+            .events
+            .iter()
+            .filter(|e| e.start < b && e.end.max(e.start + 1) > a)
+            .map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None))
+            .collect();
+        v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i))));
+        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        v
+    }
+    pub fn unread(&self) -> usize {
+        self.notes.len()
+    }
+    /// Canonical grouping key for Notification Center app stacks (`aumid` / `app` lowercase).
+    pub fn note_group_key(n: &os::notify::Note) -> String {
+        if !n.aumid.trim().is_empty() {
+            n.aumid.trim().to_ascii_lowercase()
+        } else {
+            n.app.trim().to_ascii_lowercase()
+        }
+    }
+    /// Strict per-conversation thread key (`<app_key>::<sender_or_group_title>`) so replies and
+    /// follow-up messages from one person/group NEVER bleed into another chat in the same app.
+    pub fn note_thread_key(n: &os::notify::Note) -> String {
+        let app_key = Self::note_group_key(n);
+        let sender = n.title.trim().to_ascii_lowercase();
+        if sender.is_empty() {
+            app_key
+        } else {
+            format!("{app_key}::{sender}")
+        }
+    }
+    /// Record an incoming notification into `note_threads[note_thread_key(n)]` ONLY when a reply
+    /// thread is already active for that exact conversation (never duplicating an un-replied single
+    /// message!). Keeps `[1 incoming before, your sent reply, 1 incoming after]` (`<= 3` messages).
+    pub fn record_thread_incoming(&mut self, n: &os::notify::Note) {
+        let key = Self::note_thread_key(n);
+        if key.is_empty() {
+            return;
+        }
+        let Some(entry) = self.note_threads.get_mut(&key) else {
+            return;
+        };
+        let sender = if !n.title.trim().is_empty() { n.title.trim().to_string() } else { n.app.trim().to_string() };
+        let text = if !n.body.trim().is_empty() { n.body.trim().to_string() } else { n.title.trim().to_string() };
+        if text.is_empty() {
+            return;
+        }
+        if entry.back().is_some_and(|last| !last.is_self && last.sender == sender && last.text == text) {
+            return;
+        }
+        let msg = ThreadMsg { sender, text, is_self: false, at: n.at };
+        if let Some(self_idx) = entry.iter().rposition(|m| m.is_self) {
+            // Preserve `[1 before (if present), your reply, latest incoming after]` (<= 3 items).
+            let before = (self_idx > 0).then(|| entry[self_idx - 1].clone());
+            let mine = entry[self_idx].clone();
+            entry.clear();
+            if let Some(b) = before {
+                entry.push_back(b);
+            }
+            entry.push_back(mine);
+            entry.push_back(msg);
+        }
+    }
+    /// Optimistically record the user's sent reply into `note_threads[note_thread_key(n)]` at `0 ms`
+    /// right after the original incoming notification message (`[incoming before, your sent reply]`).
+    pub fn record_thread_reply_optimistic(&mut self, n: &os::notify::Note, text: String, at: i64) {
+        let key = Self::note_thread_key(n);
+        let trimmed = text.trim();
+        if key.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let sender = if !n.title.trim().is_empty() { n.title.trim().to_string() } else { n.app.trim().to_string() };
+        let orig_body = if !n.body.trim().is_empty() { n.body.trim().to_string() } else { n.title.trim().to_string() };
+        let entry = self.note_threads.entry(key).or_default();
+        let before = entry.iter().rfind(|m| !m.is_self).cloned().or_else(|| {
+            (!orig_body.is_empty()).then_some(ThreadMsg { sender, text: orig_body, is_self: false, at: n.at })
+        });
+        entry.clear();
+        if let Some(b) = before {
+            entry.push_back(b);
+        }
+        entry.push_back(ThreadMsg { sender: smooth_core::i18n::tr("You").into(), text: trimmed.to_string(), is_self: true, at });
+    }
+    /// Roll back the optimistic self-reply entry if `Msg::ReplyResult` reports failure so failed
+    /// replies never appear as delivered.
+    pub fn rollback_thread_reply(&mut self, thread_key: &str, text: &str) {
+        if let Some(entry) = self.note_threads.get_mut(thread_key) {
+            if entry.back().is_some_and(|m| m.is_self && m.text == text.trim()) {
+                entry.pop_back();
+            }
+            if !entry.iter().any(|m| m.is_self) {
+                self.note_threads.remove(thread_key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_second_screen_shows_what_is_on_it() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.main = 1;
+        for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
+            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.owner.insert(hwnd, id.into());
+        }
+        let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };
+        st.tasks = vec![task("pin", &[], true), task("a", &[10, 11], false), task("b", &[12], false)];
+        let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
+        let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
+        st.cfg.bar.apps_on = AppsOn::MainAndOwn;
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
+        assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
+        assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");
+        st.cfg.bar.apps_on = AppsOn::Own;
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
+        // With a single bar nothing may go missing.
+        st.cfg.bar.all_screens = false;
+        assert_eq!(shown(&st, 1), "pin0 a2 b1");
+    }
+    #[test]
+    fn a_holiday_lasts_all_day() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let d = Date::new(2026, 12, 24);
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
+        for day in [d, d.add(1)] {
+            let v = st.agenda(day);
+            assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
+        }
+        assert!(st.agenda(d.add(2)).is_empty());
+    }
+    #[test]
+    fn the_pill_shows_events_of_your_own() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let d = Date::new(2026, 12, 24);
+        let own = |title: &str, start| OwnEvent { title: title.into(), start };
+        st.now = d.at(14 * 60 + 30);
+        st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
+        assert_eq!(st.pill(), Pill::Next(d.at(15 * 60), "Dentist".into()));
+        st.events = vec![Event { title: "Call".into(), place: String::new(), start: d.at(14 * 60 + 45), end: d.at(15 * 60), all_day: false }];
+        assert_eq!(st.pill(), Pill::Next(d.at(14 * 60 + 45), "Call".into()));
+        // Live calls & parties now occupy the dedicated adjacent Activity pill; Pill 2 stays Date/Events/InPill toast.
+        let demo_activity = os::privacy::Activity {
+            key: "xbox".into(),
+            icon_key: "xbox".into(),
+            pid: 0,
+            exe: String::new(),
+            aumid: String::new(),
+            name: "Xbox Party".into(),
+            kind: os::privacy::ActivityKind::Party,
+            camera: false,
+            screen: false,
+        };
+        st.live_call = Some(LiveCall {
+            info: smooth_core::live::CallInfo {
+                key: "xbox".into(),
+                app: "Xbox Party".into(),
+                detail: "In party".into(),
+                kind: smooth_core::live::CallKind::Party,
+                color: smooth_core::color::rgb(0x2ed573),
+                camera: false,
+            },
+            activity: demo_activity,
+            started: Instant::now(),
+            dismissed: false,
+            demo_until: None,
+        });
+        assert_eq!(st.activity_pill(), Some(ActivityPill::Call));
+        st.cfg.alerts.live_calls = false;
+        assert_eq!(st.activity_pill(), None);
+        st.cfg.alerts.live_calls = true;
+        st.live_call.as_mut().unwrap().dismissed = true;
+        assert_eq!(st.activity_pill(), None);
+        st.live_call.as_mut().unwrap().dismissed = false;
+        let note = os::notify::Note { id: 1, app: "Xbox".into(), aumid: "Xbox".into(), title: "Party".into(), body: "Joined".into(), at: 1, face: None, link: None, can_reply: false };
+        st.toast = Some(Toast::new(note, Duration::from_secs(5), To::Sender));
+        // Default anchor is BottomRight -> standalone toast, Pill 2 keeps upcoming event.
+        assert!(st.standalone_toast().is_some());
+        st.cfg.alerts.anchor = NotifyAnchor::InPill;
+        assert!(st.standalone_toast().is_none());
+        assert_eq!(st.pill(), Pill::Toast);
+        st.toast = None;
+        st.live_call = None;
+        // One without a time is kept at midnight, and does not start then.
+        st.now = d.at(23 * 60 + 30);
+        st.own = vec![own("Birthday", d.add(1).at(0))];
+        assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn toast_remaining_clamps_cleanly() {
+        let note = os::notify::Note { id: 1, app: "Mail".into(), aumid: "Mail".into(), title: "Hi".into(), body: "Body".into(), at: 1, face: None, link: None, can_reply: false };
+        let t = Toast::new(note.clone(), Duration::from_secs(10), To::Sender);
+        let (frac_now, left_now) = t.remaining(t.until - Duration::from_secs(5));
+        assert!((frac_now - 0.5).abs() < 0.01 && left_now == Duration::from_secs(5));
+        let (frac_end, left_end) = t.remaining(t.until + Duration::from_secs(2));
+        assert_eq!(frac_end, 0.0);
+        assert_eq!(left_end, Duration::ZERO);
+        let zero = Toast::new(note.clone(), Duration::ZERO, To::Sender);
+        assert_eq!(zero.remaining(Instant::now()).0, 0.0);
+
+        // Hover-pause freezes remaining time and keeps the toast active until resumed.
+        let mut h = Toast::new(note, Duration::from_secs(10), To::Sender);
+        let mid = h.until - Duration::from_secs(4);
+        assert!(h.pause(mid));
+        assert!(!h.pause(mid));
+        assert!(h.is_paused());
+        let later = mid + Duration::from_secs(30);
+        assert!(h.active(later));
+        assert_eq!(h.remaining(later).1, Duration::from_secs(4));
+        assert!(h.resume(later));
+        assert!(!h.is_paused());
+        assert_eq!(h.until, later + Duration::from_secs(4));
+        assert!(!h.active(later + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn screenshot_always_routes_to_standalone_toast_never_pill() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let n = os::notify::Note { id: 0, app: "Screenshot".into(), aumid: String::new(), title: "Screenshot".into(), body: "Copied".into(), at: 1, face: None, link: None, can_reply: false };
+        st.toast = Some(Toast::shot(42, n, Duration::from_secs(6)));
+        // Even if the user selected `InPill`, screenshots stay in standalone `Slot::Toast` and never hijack Pill 2!
+        for anchor in [NotifyAnchor::BottomRight, NotifyAnchor::InPill] {
+            st.cfg.alerts.anchor = anchor;
+            assert!(st.standalone_toast().is_some());
+            assert_eq!(st.pill(), Pill::Idle);
+        }
+    }
+
+    #[test]
+    fn notification_reply_thread_isolates_conversations_and_avoids_single_duplication() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let mk = |id, title: &str, body: &str, at| os::notify::Note {
+            id,
+            app: "WhatsApp".into(),
+            aumid: "WhatsApp".into(),
+            title: title.into(),
+            body: body.into(),
+            at,
+            face: None,
+            link: None,
+            can_reply: true,
+        };
+        let maya1 = mk(1, "Maya", "Still on for lunch?", 100);
+        let alex1 = mk(2, "Alex", "Check the PR when you can", 105);
+        // Un-replied notifications do NOT populate note_threads (no duplicate single message).
+        st.record_thread_incoming(&maya1);
+        st.record_thread_incoming(&alex1);
+        assert!(st.note_threads.is_empty());
+
+        // Sending an optimistic reply creates a thread strictly scoped to Maya's conversation key.
+        st.record_thread_reply_optimistic(&maya1, "Yep, see you at 12:30!".into(), 110);
+        let maya_key = State::note_thread_key(&maya1);
+        let alex_key = State::note_thread_key(&alex1);
+        assert_ne!(maya_key, alex_key);
+        assert!(!st.note_threads.contains_key(&alex_key));
+
+        // Incoming message from Alex MUST NOT bleed into Maya's thread!
+        st.record_thread_incoming(&mk(3, "Alex", "Still waiting", 115));
+        assert_eq!(st.note_threads[&maya_key].len(), 2);
+
+        // Follow-up from Maya appends cleanly into Maya's 3-message thread.
+        st.record_thread_incoming(&mk(4, "Maya", "Awesome, heading out now", 120));
+        let thread = &st.note_threads[&maya_key];
+        assert_eq!(thread.len(), 3);
+        assert_eq!((thread[0].text.as_str(), thread[0].is_self), ("Still on for lunch?", false));
+        assert_eq!((thread[1].text.as_str(), thread[1].is_self), ("Yep, see you at 12:30!", true));
+        assert_eq!((thread[2].text.as_str(), thread[2].is_self), ("Awesome, heading out now", false));
+    }
+
+    #[test]
+    fn monochrome_default_and_per_part_palette_resolution() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        assert_eq!(st.pal.color_theme, ColorTheme::PureBlack);
+        assert_eq!(st.palette_for(&What::Island(Island::Apps)).color_theme, ColorTheme::PureBlack);
+        assert_eq!(st.palette_for(&What::Start).color_theme, ColorTheme::PureBlack);
+        assert_eq!(st.palette_for(&What::Toast).color_theme, ColorTheme::PureBlack);
+
+        // Apply Monochrome ONLY to Start, Ocean ONLY to Notifications.
+        st.cfg.look.set_theme(ThemePart::Start, ColorTheme::Monochrome);
+        st.cfg.look.set_theme(ThemePart::Notifications, ColorTheme::Ocean);
+        assert_eq!(st.palette_for(&What::Start).color_theme, ColorTheme::Monochrome);
+        assert_eq!(st.palette_for(&What::Start).accent, Color::WHITE);
+        assert_eq!(st.palette_for(&What::Toast).color_theme, ColorTheme::Ocean);
+        assert_eq!(st.palette_for(&What::Notifications).color_theme, ColorTheme::Ocean);
+        assert_eq!(st.palette_for(&What::Island(Island::Apps)).color_theme, ColorTheme::PureBlack);
+        assert_eq!(st.palette_for(&What::Quick(Quick::Main)).color_theme, ColorTheme::PureBlack);
+    }
+}

@@ -1,0 +1,436 @@
+//! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
+pub mod background;
+pub mod bar;
+pub mod call;
+pub mod clips;
+pub mod home;
+pub mod mail;
+pub mod menu;
+pub mod notifications;
+pub mod quick;
+pub mod settings;
+pub mod spaces;
+pub mod start;
+pub mod switcher;
+pub mod tools;
+pub mod uninstall;
+pub mod update;
+pub mod welcome;
+pub mod widgets;
+
+use crate::state::*;
+use crate::ui::{Ctx, Ui};
+use smooth_compose::painter::Shared;
+
+/// Parts of the state. A view is painted again only when one of its parts changed.
+pub mod topic {
+    pub const CLOCK: u32 = 1;
+    pub const MEDIA: u32 = 1 << 1;
+    pub const SOUND: u32 = 1 << 2;
+    pub const NET: u32 = 1 << 3;
+    pub const POWER: u32 = 1 << 4;
+    pub const STATS: u32 = 1 << 5;
+    pub const APPS: u32 = 1 << 6;
+    pub const ICONS: u32 = 1 << 7;
+    pub const NOTES: u32 = 1 << 8;
+    pub const TRAY: u32 = 1 << 9;
+    pub const WEATHER: u32 = 1 << 10;
+    pub const AGENDA: u32 = 1 << 11;
+    pub const LISTS: u32 = 1 << 12;
+    pub const TIMER: u32 = 1 << 13;
+    pub const SEARCH: u32 = 1 << 14;
+    pub const LIMITS: u32 = 1 << 15;
+    pub const GITHUB: u32 = 1 << 16;
+    pub const SCREEN: u32 = 1 << 17;
+    pub const WALL: u32 = 1 << 18;
+    pub const EDIT: u32 = 1 << 19;
+    pub const PRIVACY: u32 = 1 << 20;
+    pub const PILL: u32 = 1 << 21;
+    pub const VIEW: u32 = 1 << 22;
+    pub const UPDATE: u32 = 1 << 23;
+    pub const PLAYERS: u32 = 1 << 24;
+    pub const MAIL: u32 = 1 << 25;
+    pub const ALL: u32 = u32::MAX;
+}
+
+/// What a surface is called, for those who cannot see it.
+pub fn title(st: &State, w: &What) -> String {
+    use smooth_core::i18n::tr;
+    match w {
+        What::Home => tr("Home").into(),
+        What::Music => tr("Music").into(),
+        What::Tools => tr("Tools").into(),
+        What::Calc => tr("Calculator").into(),
+        What::Convert => tr("Convert").into(),
+        What::Disk => tr("Disk cleanup").into(),
+        What::Spaces => tr("Spaces").into(),
+        What::EditSpace => tr("Edit space").into(),
+        What::Habits => tr("Habits").into(),
+        What::Notes => tr("Notes").into(),
+        What::Call => st.active_live().map_or_else(|| tr("Call").into(), |c| c.info.app.clone()),
+        What::Notifications => tr("Notifications").into(),
+        What::Mail => tr("Mail").into(),
+        What::Background => tr("In background").into(),
+        What::Toast => st.active_toast().map_or_else(|| tr("Notifications").into(), |t| format!("{}: {}", t.note.app, t.note.title)),
+        What::Start => tr("Start").into(),
+        What::Code => tr("Login code").into(),
+        What::Clips => tr("Clipboard").into(),
+        What::Shot => tr("Screenshot").into(),
+        What::Uninstall => tr("Uninstall").into(),
+        What::Update => tr("New version").into(),
+        What::Changelog => tr("What's New").into(),
+        What::Quick(_) => tr("Quick settings").into(),
+        What::Weather => tr("Weather").into(),
+        What::Windows(id) => st.app_name(id),
+        What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
+        What::Settings(_) => tr("Settings").into(),
+        What::Welcome(_) => smooth_core::APP.into(),
+        What::Switcher => tr("Switch windows").into(),
+        What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
+        What::Menu(_) => tr("Menu").into(),
+        What::Tip(t) => t.clone(),
+        What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
+    }
+}
+
+pub fn topics(w: &What) -> u32 {
+    use smooth_core::config::Island as I;
+    use topic::*;
+    match w {
+        What::Island(I::Pill) => PILL | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | WEATHER | POWER,
+        What::Island(I::Activity) => PILL | PRIVACY | SOUND | MEDIA | TIMER | ICONS | LISTS,
+        What::Island(I::Clock) => CLOCK | NOTES | MAIL,
+        What::Island(I::Status) => NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
+        What::Island(I::Tray) => TRAY | ICONS,
+        What::Island(I::ShowDesktop) => 0,
+        What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
+        What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
+        What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS | VIEW,
+        What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK | VIEW | ICONS,
+        What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
+        What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
+        What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
+        What::Widget(_) => VIEW,
+        What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE | STATS | NET | PRIVACY | MAIL | WEATHER,
+        What::Music => MEDIA | SOUND | ICONS | VIEW,
+        What::Tools => TIMER | VIEW | EDIT | LISTS | NOTES | CLOCK | AGENDA,
+        What::Calc | What::Convert => VIEW | EDIT,
+        What::Disk => STATS | VIEW,
+        What::Spaces | What::EditSpace => VIEW | EDIT | ICONS | APPS | LISTS,
+        What::Habits => VIEW | EDIT | LISTS | CLOCK,
+        What::Notes => VIEW | EDIT | LISTS,
+        What::Call => PRIVACY | SOUND | TIMER | ICONS | PILL | VIEW,
+        What::Notifications => NOTES | AGENDA | CLOCK | ICONS | VIEW | MAIL | EDIT,
+        What::Mail => MAIL | EDIT | VIEW | CLOCK,
+        What::Background => TRAY | ICONS | STATS | VIEW,
+        What::Toast => PILL | NOTES | ICONS | LISTS | EDIT,
+        What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
+        What::Code => PILL | VIEW,
+        What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
+        What::Shot => PILL | LISTS | ICONS | VIEW,
+        What::Uninstall => VIEW | APPS | ICONS,
+        What::Update | What::Changelog => UPDATE | VIEW,
+        What::Switcher => VIEW | ICONS | EDIT,
+        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
+        What::Weather => WEATHER,
+        What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
+        What::Carried(_) => APPS | ICONS,
+        What::Menu(_) => VIEW,
+        What::Tip(_) => 0,
+        What::Settings(Page::Look | Page::Bar | Page::Panels | Page::Music) => {
+            VIEW | EDIT | ICONS | UPDATE | WALL | CLOCK | MEDIA | SOUND | NET | POWER | APPS | WEATHER | NOTES | PILL
+        }
+        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | WALL,
+    }
+}
+
+/// What a surface is, in two parts: the panel around the list, and the list in it. The month
+/// in Home is in neither: opening it only makes the panel taller, painted in place.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Key {
+    shell: String,
+    content: String,
+}
+
+/// How much of a surface a change replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The same list: paint in place.
+    InPlace,
+    /// The same panel, another list in it: the chrome stays, only the list cross-fades.
+    Content,
+    /// Another panel: the whole page cross-fades.
+    Page,
+}
+
+pub fn change(old: &Key, new: &Key) -> Change {
+    if old.shell != new.shell {
+        Change::Page
+    } else if old.content != new.content {
+        Change::Content
+    } else {
+        Change::InPlace
+    }
+}
+
+pub fn key(st: &State, w: &What) -> Key {
+    use smooth_core::config::Island as I;
+    let (shell, content) = match w {
+        What::Island(I::Pill) => (
+            match st.pill() {
+                Pill::AppVolume => st.active_app_vol_osd().map_or_else(|| "appvol".into(), |o| format!("appvol:{}", o.app)),
+                Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
+                Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
+                Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}", t.seq)),
+                Pill::Code => st.code.as_ref().map_or(String::new(), |c| format!("c{}{}", c.digits, c.compact as u8)),
+                Pill::Call => st.active_call().map_or(String::new(), |c| format!("call:{}", c.info.key)),
+                p => format!("{p:?}"),
+            },
+            String::new(),
+        ),
+        What::Island(I::Activity) => (
+            match st.activity_pill() {
+                Some(ActivityPill::Call) => format!("act:call:{}", st.active_call().map_or("", |c| c.info.key.as_str())),
+                Some(ActivityPill::Recording) => format!("act:rec:{}", st.active_recording().map_or("", |c| c.info.key.as_str())),
+                Some(ActivityPill::Media) => format!("act:media:{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
+                None => "act:none".into(),
+            },
+            String::new(),
+        ),
+        What::Island(i) => (format!("{i:?}"), String::new()),
+        What::Toast => (
+            st.active_toast().map_or_else(|| "toast:none".into(), |t| format!("toast:{}", t.seq)),
+            String::new(),
+        ),
+        What::Home => ("home".into(), format!("{:?}:{:?}", st.tab, st.home_drawer)),
+        What::Music => (
+            format!("music:{}:{}", st.lyrics_open as u8, st.live_activities().len()),
+            if st.lyrics_open { st.lyrics_key.clone() } else { String::new() },
+        ),
+        What::Tools => ("tools".into(), String::new()),
+        What::Calc => ("calc".into(), String::new()),
+        What::Convert => ("convert".into(), String::new()),
+        What::Disk => ("disk".into(), String::new()),
+        What::Spaces => ("spaces".into(), String::new()),
+        What::EditSpace => ("edit-space".into(), String::new()),
+        What::Habits => ("habits".into(), String::new()),
+        What::Notes => ("notes".into(), String::new()),
+        What::Call => (
+            format!(
+                "call:{}:{}",
+                st.active_live().is_some_and(|l| l.is_recording() && st.active_call().is_none()) as u8,
+                st.live_activities().len()
+            ),
+            String::new(),
+        ),
+        What::Notifications => ("notifications".into(), String::new()),
+        What::Mail => (
+            format!("mail:{}:{:?}", st.mail.setup as u8, st.mail.open_uid),
+            format!(
+                "{:?}:{}",
+                st.mail.folder,
+                (st.mail.folder == smooth_platform::mail::MailFolder::Inbox && st.mail.unread_only) as u8
+            ),
+        ),
+        What::Background => ("background".into(), String::new()),
+        What::Clips => ("clips".into(), format!("{:?}", st.sort)),
+        What::Quick(Quick::Main) => (
+            "quick-main".into(),
+            if st.mixer { "mixer".into() } else { format!("tiles:{}", st.quick_page) },
+        ),
+        What::Quick(Quick::Look) => (
+            format!("quick-look:{:?}:{:?}:{:?}", st.cfg.look.panel_look, st.theme_target, st.cfg.look.theme_for(st.theme_target)),
+            String::new(),
+        ),
+        // Keep `shell` constant while searching so the Start glass springs smoothly in place via `Motion::resize()`.
+        What::Start => (
+            "start".into(),
+            if !st.draft(Field::Search).trim().is_empty() {
+                "search".into()
+            } else {
+                format!(
+                    "browse:{}:{}:{}:{}",
+                    st.start_all_apps as u8,
+                    st.start_editing as u8,
+                    st.open_group.as_deref().unwrap_or(""),
+                    st.start_page
+                )
+            },
+        ),
+        // Keep `shell` constant so Inspecting -> Plan -> Running -> Done morphs smoothly in place!
+        What::Uninstall => ("uninstall".into(), String::new()),
+        What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
+        What::Changelog => ("changelog".into(), String::new()),
+        What::Settings(p) => ("settings".into(), format!("{p:?}:{}", st.draft(Field::SettingsSearch).trim().to_lowercase())),
+        w => (format!("{w:?}"), String::new()),
+    };
+    Key { shell, content }
+}
+
+/// Size in units of the interface, before scaling.
+pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
+    match w {
+        What::Island(i) => bar::size(st, sh, ctx, *i),
+        What::Home => home::size(st, ctx),
+        What::Music => home::music_size(st, ctx),
+        What::Tools => home::tools_size(st, ctx),
+        What::Calc => tools::calc_size(ctx),
+        What::Convert => tools::convert_size(ctx),
+        What::Disk => tools::disk_size(st, ctx),
+        What::Spaces => spaces::spaces_size(st, ctx),
+        What::EditSpace => spaces::edit_space_size(st, ctx),
+        What::Habits => spaces::habits_size(st, ctx),
+        What::Notes => home::notes_size(ctx),
+        What::Call => call::size(st, ctx),
+        What::Notifications => notifications::size(st, ctx),
+        What::Mail => mail::size(st, ctx),
+        What::Background => background::size(st, ctx),
+        What::Toast => bar::toast_size(st),
+        What::Start => start::size(st, ctx),
+        What::Code => bar::CODE_SIZE,
+        What::Clips => clips::size(ctx),
+        What::Shot => clips::shot_size(st),
+        What::Uninstall => uninstall::size(st, ctx),
+        What::Update => update::size(st, sh, ctx),
+        What::Changelog => update::changelog_size(st, sh, ctx),
+        What::Switcher => switcher::size(st, ctx),
+        What::Quick(q) => quick::size(st, ctx, *q),
+        What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
+        What::Carried(_) => widgets::PREVIEW,
+        What::Menu(m) => menu::size(st, sh, ctx, m),
+        What::Tip(t) => (sh.measure(t, 12.5, 600, None).0.min(420.0).ceil() + 24.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
+        What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
+        What::Welcome(_) => welcome::SIZE,
+    }
+}
+
+/// Whether one simply takes the place of the other, as colours under a moving pointer do.
+pub fn flows(a: &What, b: &What) -> bool {
+    matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
+}
+/// A tip that names a colour shows it too.
+fn swatch(t: &str) -> Option<smooth_core::color::Color> {
+    t.starts_with('#').then(|| smooth_core::color::Color::parse(t)).flatten()
+}
+
+/// Corner radius of the glass, driven by the active app-wide Design Pack.
+pub fn radius(st: &State, w: &What, h: f32) -> f32 {
+    let p = st.pal.panel_radius;
+    let c = st.pal.card_radius;
+    match w {
+        What::Island(_) => (h / 2.0).min(p.min(26.0)),
+        What::Toast => {
+            if h <= 90.0 {
+                (h / 2.0).min(30.0)
+            } else {
+                p.min(26.0)
+            }
+        }
+        What::Menu(_) => (c + 2.0).clamp(14.0, 20.0),
+        What::Carried(_) => c,
+        What::Tip(_) => (st.pal.control_radius - 1.0).clamp(8.0, 14.0),
+        What::Windows(_) => 16.0,
+        What::Widget(_) | What::Weather => (p - 2.0).max(16.0),
+        _ => p,
+    }
+}
+
+pub fn draw(ui: &mut Ui, w: &What) {
+    match w {
+        What::Island(i) => bar::draw(ui, *i),
+        What::Home => home::draw(ui),
+        What::Music => home::draw_music(ui),
+        What::Tools => home::draw_tools(ui),
+        What::Calc => tools::draw_calc(ui),
+        What::Convert => tools::draw_convert(ui),
+        What::Disk => tools::draw_disk(ui),
+        What::Spaces => spaces::draw_spaces(ui),
+        What::EditSpace => spaces::draw_edit_space(ui),
+        What::Habits => spaces::draw_habits(ui),
+        What::Notes => home::draw_notes(ui),
+        What::Call => call::draw(ui),
+        What::Notifications => notifications::draw(ui),
+        What::Mail => mail::draw(ui),
+        What::Background => background::draw(ui),
+        What::Toast => bar::draw_toast(ui),
+        What::Start => start::draw(ui),
+        What::Code => bar::code(ui),
+        What::Clips => clips::draw(ui),
+        What::Shot => clips::shot(ui),
+        What::Uninstall => uninstall::draw(ui),
+        What::Update => update::draw(ui),
+        What::Changelog => update::draw_changelog(ui),
+        What::Switcher => switcher::draw(ui),
+        What::Quick(q) => quick::draw(ui, *q),
+        What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
+        What::Menu(m) => menu::draw(ui, m),
+        What::Tip(t) => {
+            let mut a = ui.p.area();
+            if let Some(c) = swatch(t) {
+                a.cut_left(9.0);
+                ui.p.fill(a.cut_left(16.0).center(16.0, 16.0), 5.0, c);
+            }
+            ui.center(t, a.inset(6.0, 0.0), 12.5, 600, ui.c.text)
+        }
+        What::Settings(p) => settings::draw(ui, *p),
+        What::Welcome(n) => welcome::draw(ui, *n),
+    }
+}
+
+/// The scrolled part, if `draw` declared one. The area is as wide as the window onto it.
+pub fn body(ui: &mut Ui, w: &What) {
+    match w {
+        What::Home => home::body(ui),
+        What::Music => home::music_body(ui),
+        What::Disk => tools::disk_body(ui),
+        What::Spaces => spaces::spaces_body(ui),
+        What::EditSpace => spaces::edit_space_body(ui),
+        What::Habits => spaces::habits_body(ui),
+        What::Notes => home::notes_body(ui),
+        What::Call => call::body(ui),
+        What::Notifications => notifications::body(ui),
+        What::Mail => mail::body(ui),
+        What::Background => background::body(ui),
+        What::Start => start::body(ui),
+        What::Clips => clips::body(ui),
+        What::Quick(q) => quick::body(ui, *q),
+        What::Settings(p) => settings::body(ui, *p),
+        What::Uninstall => uninstall::body(ui),
+        What::Update => update::body(ui),
+        What::Changelog => update::changelog_body(ui),
+        What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_list_changes_under_the_same_chrome() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let home = key(&st, &What::Home);
+        st.tab = Tab::Todo;
+        let todo = key(&st, &What::Home);
+        assert_eq!(change(&home, &todo), Change::Content);
+        st.month = true;
+        assert_eq!(change(&todo, &key(&st, &What::Home)), Change::InPlace);
+        assert_eq!(change(&key(&st, &What::Settings(Page::General)), &key(&st, &What::Settings(Page::Look))), Change::Content);
+        let clips = key(&st, &What::Clips);
+        st.sort = smooth_core::stash::Sort::Pictures;
+        assert_eq!(change(&clips, &key(&st, &What::Clips)), Change::Content);
+        assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
+        let q0 = key(&st, &What::Quick(Quick::Main));
+        st.quick_page = 1;
+        assert_eq!(change(&q0, &key(&st, &What::Quick(Quick::Main))), Change::Content);
+        let m0 = key(&st, &What::Mail);
+        st.mail.folder = smooth_platform::mail::MailFolder::Starred;
+        assert_eq!(change(&m0, &key(&st, &What::Mail)), Change::Content);
+        let s0 = key(&st, &What::Start);
+        st.start_page = 1;
+        assert_eq!(change(&s0, &key(&st, &What::Start)), Change::Content);
+        assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
+        assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
+    }
+}
