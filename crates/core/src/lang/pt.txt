@@ -1286,3 +1286,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Requer Proton Mail Bridg
 Route to = Enviar para
 Show all = Mostrar tudo
 Soft pulse = Pulso suave
+Preset deleted = Predefinição excluída

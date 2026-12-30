@@ -1283,3 +1283,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Futó Proton Mail Bridge
 Route to = Küldés ide
 Show all = Összes
 Soft pulse = Lágy pulzus
+Preset deleted = Előbeállítás törölve

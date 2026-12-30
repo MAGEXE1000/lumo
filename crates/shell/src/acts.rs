@@ -2822,7 +2822,8 @@ impl App {
                 self.dirty |= topic::EDIT | topic::VIEW;
             }
             Act::VoiceDeletePreset(id) => {
-                if self.st.cfg.voice.delete_preset(&id) {
+                if let Some(removed) = self.st.cfg.voice.delete_preset(&id) {
+                    self.arm_undo(UndoKind::VoicePreset(removed), tr("Preset deleted"));
                     self.push_voice_live();
                     self.save_voice_debounced();
                 }

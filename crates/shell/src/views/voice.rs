@@ -180,55 +180,53 @@ fn draw_preset_strip(ui: &mut Ui, a: &mut Rect) {
     let mut row = a.cut_top(26.0);
     a.cut_top(10.0);
 
-    let plus_r = row.cut_right(26.0).center(26.0, 26.0);
-    ui.p.circle(plus_r.cx(), plus_r.cy(), 13.0, if st.voice.creating_preset { c.accent } else { c.card });
-    ui.p.icon(g::PLUS, plus_r, 13.0, if st.voice.creating_preset { c.on_accent } else { c.text });
-    let act = if st.voice.creating_preset { Act::VoiceSavePresetCancel } else { Act::VoiceSavePresetStart };
-    ui.spot(plus_r, tr("Save preset"), 13.0, act).tip = Some(tr("Save preset").into());
-    row.cut_right(5.0);
-
-    if st.cfg.voice.presets.len() < 4 {
-        let rst_r = row.cut_right(26.0).center(26.0, 26.0);
-        ui.p.circle(rst_r.cx(), rst_r.cy(), 13.0, c.card);
-        ui.p.icon(g::UNDO, rst_r, 12.5, c.dim);
-        ui.spot(rst_r, tr("Restore presets"), 13.0, Act::VoiceRestoreDefaultPresets)
-            .tip = Some(tr("Restore presets").into());
+    if st.cfg.voice.presets.is_empty() {
+        let lbl = tr("Save preset");
+        let bw = (ui.p.measure(lbl, 11.4, 700).ceil() + 34.0).min(row.w);
+        let btn = rect(row.x, row.y, bw, 26.0);
+        ui.p.fill(btn, 13.0, if st.voice.creating_preset { c.accent } else { c.card });
+        ui.p.stroke(btn, 13.0, 1.0, if st.voice.creating_preset { c.accent } else { c.line });
+        let fg = if st.voice.creating_preset { c.on_accent } else { c.text };
+        let mut bi = btn.inset(10.0, 0.0);
+        ui.p.icon(g::PLUS, bi.cut_left(14.0), 12.0, fg);
+        bi.cut_left(5.0);
+        ui.text(lbl, bi, 11.4, 700, fg);
+        let act = if st.voice.creating_preset { Act::VoiceSavePresetCancel } else { Act::VoiceSavePresetStart };
+        ui.spot(btn, lbl, 13.0, act);
+    } else {
+        let plus_r = row.cut_right(26.0).center(26.0, 26.0);
+        ui.p.circle(plus_r.cx(), plus_r.cy(), 13.0, if st.voice.creating_preset { c.accent } else { c.card });
+        ui.p.icon(g::PLUS, plus_r, 13.0, if st.voice.creating_preset { c.on_accent } else { c.text });
+        let act = if st.voice.creating_preset { Act::VoiceSavePresetCancel } else { Act::VoiceSavePresetStart };
+        ui.spot(plus_r, tr("Save preset"), 13.0, act).tip = Some(tr("Save preset").into());
         row.cut_right(5.0);
-    }
 
-    let can_delete = st.cfg.voice.presets.len() > 1;
-    let mut x = row.x;
-    for preset in &st.cfg.voice.presets {
-        let rem = row.right() - x;
-        if rem < 48.0 {
-            break;
-        }
-        let on = st.cfg.voice.active_preset == preset.id;
-        let del_extra = if can_delete { 16.0 } else { 0.0 };
-        let short_name = if st.cfg.voice.presets.len() >= 4 && !preset.custom {
-            preset.name.split_whitespace().next().unwrap_or(&preset.name)
-        } else {
-            preset.name.as_str()
-        };
-        let w = (ui.p.measure(short_name, 11.2, 600).ceil() + 20.0 + del_extra).min(rem).min(112.0);
-        let pill = rect(x, row.y, w, 26.0);
-        ui.p.fill(pill, 13.0, if on { c.raised } else { c.card });
-        ui.p.stroke(pill, 13.0, 1.0, if on { c.accent.alpha(0.55) } else { c.line });
-        ui.spot(pill, &preset.name, 13.0, Act::VoiceSelectPreset(preset.id.clone())).role = Role::Radio(on);
+        let mut x = row.x;
+        for preset in &st.cfg.voice.presets {
+            let rem = row.right() - x;
+            if rem < 48.0 {
+                break;
+            }
+            let on = st.cfg.voice.active_preset == preset.id;
+            let short_name = if st.cfg.voice.presets.len() >= 4 && !preset.custom {
+                preset.name.split_whitespace().next().unwrap_or(&preset.name)
+            } else {
+                preset.name.as_str()
+            };
+            let w = (ui.p.measure(short_name, 11.2, 600).ceil() + 36.0).min(rem).min(112.0);
+            let pill = rect(x, row.y, w, 26.0);
+            ui.p.fill(pill, 13.0, if on { c.raised } else { c.card });
+            ui.p.stroke(pill, 13.0, 1.0, if on { c.accent.alpha(0.55) } else { c.line });
+            ui.spot(pill, &preset.name, 13.0, Act::VoiceSelectPreset(preset.id.clone())).role = Role::Radio(on);
 
-        if can_delete {
             let text_r = rect(pill.x + 9.0, pill.y, (pill.w - 25.0).max(16.0), pill.h);
             let fitted = fit_line(ui, short_name, text_r.w, 11.2, if on { 700 } else { 500 });
             ui.text(&fitted, text_r, 11.2, if on { 700 } else { 500 }, if on { c.text } else { c.dim });
             let xr = rect(pill.right() - 19.0, pill.cy() - 7.5, 15.0, 15.0);
             ui.p.icon(g::CLOSE, xr, 9.5, c.faint);
             ui.spot(xr, tr("Delete"), 7.5, Act::VoiceDeletePreset(preset.id.clone())).tip = Some(tr("Delete").into());
-        } else {
-            let text_r = pill.inset(8.0, 0.0);
-            let fitted = fit_line(ui, short_name, text_r.w, 11.2, if on { 700 } else { 500 });
-            ui.center(&fitted, text_r, 11.2, if on { 700 } else { 500 }, if on { c.text } else { c.dim });
+            x += w + 5.0;
         }
-        x += w + 5.0;
     }
 
     if st.voice.creating_preset {

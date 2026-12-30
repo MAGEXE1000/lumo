@@ -1284,3 +1284,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = 127.0.0.1:1143에서 Pro
 Route to = 출력 대상
 Show all = 모두 보기
 Soft pulse = 부드러운 펄스
+Preset deleted = 프리셋 삭제됨

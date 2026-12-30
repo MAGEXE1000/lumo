@@ -1285,3 +1285,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = 127.0.0.1:1143 üzerinde
 Route to = Yönlendir
 Show all = Tümünü göster
 Soft pulse = Yumuşak nabız
+Preset deleted = Ön ayar silindi

@@ -1283,3 +1283,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Benötigt laufende Proto
 Route to = Leiten an
 Show all = Alle zeigen
 Soft pulse = Sanfter Puls
+Preset deleted = Preset gelöscht

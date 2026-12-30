@@ -1283,3 +1283,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Nécessite Proton Mail B
 Route to = Router vers
 Show all = Tout afficher
 Soft pulse = Pulsation douce
+Preset deleted = Préréglage supprimé

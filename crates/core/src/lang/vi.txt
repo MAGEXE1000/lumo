@@ -1286,3 +1286,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Cần chạy Proton Mail
 Route to = Định tuyến tới
 Show all = Hiện tất cả
 Soft pulse = Nhịp sáng nhẹ
+Preset deleted = Đã xóa mẫu

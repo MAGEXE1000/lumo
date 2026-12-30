@@ -1635,6 +1635,7 @@ pub enum UndoKind {
     Todos(Vec<Todo>),
     Note(QuickNote),
     Shelf(Vec<ShelfItem>),
+    VoicePreset(lumo_core::config::VoicePreset),
 }
 
 /// Active 4.5-second delete Undo state shown on `Pill::Undo` and triggered via `Ctrl+Z`.

@@ -1282,3 +1282,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Требуется за�
 Route to = Направить в
 Show all = Показать все
 Soft pulse = Мягкий пульс
+Preset deleted = Пресет удалён

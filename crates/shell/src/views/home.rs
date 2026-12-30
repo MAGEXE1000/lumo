@@ -1883,17 +1883,23 @@ pub fn draw_tools(ui: &mut Ui) {
     };
     let voice_on = st.cfg.voice.enabled;
     let voice_hint = if voice_on {
-        let preset_name = st
-            .cfg
+        st.cfg
             .voice
             .presets
             .iter()
             .find(|p| p.id == st.cfg.voice.active_preset)
-            .map_or(tr("Live"), |p| p.name.as_str());
-        format!("{} · {preset_name}", tr("Live"))
+            .map(|p| {
+                if !p.custom {
+                    p.name.split_whitespace().next().unwrap_or(&p.name).to_string()
+                } else {
+                    p.name.clone()
+                }
+            })
+            .unwrap_or_default()
     } else {
         tr("Off").to_string()
     };
+    let voice_green = rgb(0x2ed573);
     let vault_hint = if st.vault.unlocked {
         tr("Unlocked").to_string()
     } else if !st.cfg.vault.accounts.is_empty() {
@@ -1915,7 +1921,7 @@ pub fn draw_tools(ui: &mut Ui) {
 
     let rows: [(char, Color, &str, String, Color, Act); 5] = [
         (g::CALC, c.dim, tr("Calculator & Convert"), calc_hint, c.dim, Act::Open(What::Calc)),
-        (g::VOICE_MIXER, if voice_on { c.good } else { c.dim }, tr("Voice Mixer"), voice_hint, if voice_on { c.good } else { c.dim }, Act::OpenVoice),
+        (g::VOICE_MIXER, if voice_on { voice_green } else { c.dim }, tr("Voice Mixer"), voice_hint, c.dim, Act::OpenVoice),
         (g::KEY_ICON, c.dim, tr("Passwords"), vault_hint, c.dim, Act::OpenVault),
         (g::USER_PLUS, c.dim, tr("Accounts"), accts_hint, c.dim, Act::OpenAccounts(AccountsTab::Ai)),
         (g::SPACES, c.dim, tr("Spaces"), spaces_hint, c.dim, Act::Open(What::Spaces)),

@@ -2813,10 +2813,21 @@ impl App {
             util::cursor()
         }
     }
-    /// How far the pointer is from the edge the bar is at, if it is on that screen.
+    /// How far the pointer is from the active bar edge(s) on this screen (checks BOTH Top and Bottom when split!).
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+        if util::monitor_at(x, y) != s.m.id {
+            return None;
+        }
+        let d_bot = s.m.y + s.m.h - y;
+        let d_top = y - s.m.y;
+        if self.st.cfg.bar.has_split_edges() {
+            Some(d_bot.min(d_top))
+        } else if self.st.cfg.bar.edge == Edge::Bottom {
+            Some(d_bot)
+        } else {
+            Some(d_top)
+        }
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
@@ -5189,6 +5200,20 @@ impl App {
                     self.st.shelf.truncate(SHELF_CAP);
                 }
                 self.dirty |= topic::LISTS | topic::PILL | topic::VIEW;
+            }
+            UndoKind::VoicePreset(preset) => {
+                let id = preset.id.clone();
+                let dsp = preset.dsp;
+                if !self.st.cfg.voice.presets.iter().any(|p| p.id == id) {
+                    self.st.cfg.voice.presets.push(preset);
+                }
+                self.st.cfg.voice.presets_initialized = true;
+                self.st.cfg.voice.active_preset = id;
+                self.st.cfg.voice.dsp = dsp;
+                self.st.cfg.voice.custom_overrides = false;
+                self.push_voice_live();
+                self.save_voice_debounced();
+                self.dirty |= topic::SOUND | topic::PILL | topic::VIEW;
             }
         }
         // Crisp spring pop on the center pill confirming restoration.

@@ -1285,3 +1285,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = 需要在 127.0.0.1:1143
 Route to = 输出到
 Show all = 全部显示
 Soft pulse = 柔和脉冲
+Preset deleted = 已删除预设

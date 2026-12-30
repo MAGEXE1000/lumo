@@ -570,10 +570,12 @@ impl Overlay {
                         let panel_resize = !matches!(what, What::Island(_)) && !opens && ((r.h - s.rect.h).abs() > 4.0 || (r.w - s.rect.w).abs() > 4.0);
                         let start_or_mixer_resize = panel_resize && matches!(what, What::Start | What::Quick(Quick::Main));
                         let growing = opens || r.h > s.rect.h + 4.0 || r.w > s.rect.w + 4.0;
+                        let edge_throw = matches!(what, What::Island(_)) && (r.y - s.rect.y).abs() > 40.0;
                         let otp_elevating = *i == Island::Pill && matches!(what, What::Island(Island::Pill)) && (r.y - s.rect.y).abs() > 2.0;
-                        // Growing, alerts, Start search, and Volume mixer resizes bounce smoothly; closing tucks back cleanly.
+                        // Growing, alerts, split-edge throws, Start search, and Volume mixer resizes bounce smoothly; closing tucks back cleanly.
                         let spring = match panel {
                             _ if held || unseen => None,
+                            _ if edge_throw => motion.panel(),
                             None if closes && !island_visible => None,
                             None if otp_elevating => motion.notify(),
                             None if pill_alert && growing => motion.notify(),
@@ -583,7 +585,7 @@ impl Overlay {
                             _ if panel_resize && !growing => motion.retreat(),
                             _ => motion.panel(),
                         };
-                        let secondary = if st.cfg.bar.venom && !held && !unseen && (opens || closes || pill_morph || panel_resize) {
+                        let secondary = if st.cfg.bar.venom && !held && !unseen && (opens || closes || pill_morph || panel_resize || edge_throw) {
                             motion.morph_lag()
                         } else {
                             None
@@ -683,7 +685,7 @@ impl Overlay {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             let base = match &p.what {
                 w if in_the_middle(st, w) => layout::middle(cx.ctx, s),
-                What::Start if st.cfg.bar.center_start => layout::center_start(cx.ctx, s, layout::strip(st) + 14.0),
+                What::Start if st.cfg.bar.center_start => layout::center_start(st, cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 14.0 } else { 8.0 }),
@@ -729,7 +731,7 @@ impl Overlay {
                     let centered_start = matches!(p.what, What::Start) && st.cfg.bar.center_start;
                     let menu_from_bar = is_menu && (if bottom { p.from.y > self.ctx.h - layout::strip(st) - 8.0 } else { p.from.y < layout::strip(st) + 8.0 });
                     let use_anchor = if centered_start {
-                        (0.5, 0.5)
+                        (0.5, if bottom { 1.0 } else { 0.0 })
                     } else if is_menu && !menu_from_bar {
                         (0.0, 0.0)
                     } else {

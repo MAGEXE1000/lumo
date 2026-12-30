@@ -1283,3 +1283,4 @@ Requires Proton Mail Bridge running on 127.0.0.1:1143 = Vyžaduje běžící Pro
 Route to = Směrovat do
 Show all = Zobrazit vše
 Soft pulse = Jemný pulz
+Preset deleted = Předvolba smazána

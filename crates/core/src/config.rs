@@ -941,8 +941,11 @@ pub struct VoiceMixerConfig {
     pub enabled: bool,
     /// Active preset ID remembered across restarts.
     pub active_preset: String,
-    /// Curated starter presets plus user-created custom presets (any preset can be deleted while `len > 1`).
+    /// Curated starter presets plus user-created custom presets (all presets can be deleted cleanly).
     pub presets: Vec<VoicePreset>,
+    /// Set to `true` once starter presets have been initialized so deleting every preset stays empty across restarts.
+    #[serde(default)]
+    pub presets_initialized: bool,
     /// Selected WASAPI capture (microphone) endpoint ID (empty = system default capture).
     pub input_device: String,
     /// Hardware Output Bus A1 (Speakers / Headphones monitor; migrates legacy `monitor_device`).
@@ -997,6 +1000,7 @@ impl Default for VoiceMixerConfig {
             enabled: false,
             active_preset: "clean-studio".into(),
             presets: VoicePreset::defaults(),
+            presets_initialized: true,
             input_device: String::new(),
             out_a1_device: String::new(),
             out_a2_device: String::new(),
@@ -1067,38 +1071,38 @@ impl VoiceMixerConfig {
             custom: true,
             dsp: self.dsp,
         });
+        self.presets_initialized = true;
         self.active_preset = id.clone();
         self.custom_overrides = false;
         id
     }
 
-    /// Delete ANY preset (starter or custom) as long as at least 1 preset remains.
-    pub fn delete_preset(&mut self, id: &str) -> bool {
-        if self.presets.len() <= 1 {
-            return false;
-        }
-        let before = self.presets.len();
-        self.presets.retain(|p| p.id != id);
-        if self.presets.len() == before {
-            return false;
-        }
+    /// Delete ANY preset (starter or custom), including the final remaining preset.
+    /// Returns the removed `VoicePreset` so the shell can offer 4.5s `Pill::Undo` (`Ctrl+Z`).
+    pub fn delete_preset(&mut self, id: &str) -> Option<VoicePreset> {
+        let pos = self.presets.iter().position(|p| p.id == id)?;
+        let removed = self.presets.remove(pos);
+        self.presets_initialized = true;
         if self.active_preset == id {
             if let Some(first) = self.presets.first() {
                 self.active_preset = first.id.clone();
                 self.dsp = first.dsp;
                 self.custom_overrides = false;
+            } else {
+                self.active_preset.clear();
             }
         }
-        true
+        Some(removed)
     }
 
     /// Backwards-compatible alias for `delete_preset`.
     pub fn delete_custom_preset(&mut self, id: &str) -> bool {
-        self.delete_preset(id)
+        self.delete_preset(id).is_some()
     }
 
     /// Restore any missing curated starter presets without deleting custom presets.
     pub fn restore_default_presets(&mut self) {
+        self.presets_initialized = true;
         for def in VoicePreset::defaults() {
             if !self.presets.iter().any(|p| p.id == def.id) {
                 self.presets.push(def);
@@ -1116,7 +1120,12 @@ impl VoiceMixerConfig {
 
     pub fn repair(&mut self) {
         if self.presets.is_empty() {
-            self.presets = VoicePreset::defaults();
+            if !self.presets_initialized {
+                self.presets = VoicePreset::defaults();
+                self.presets_initialized = true;
+            }
+        } else {
+            self.presets_initialized = true;
         }
         let mut seen = std::collections::HashSet::new();
         for (idx, p) in self.presets.iter_mut().enumerate() {
@@ -1129,8 +1138,10 @@ impl VoiceMixerConfig {
             p.dsp.repair();
         }
         self.presets.retain(|p| seen.insert(p.id.clone()));
-        if !self.presets.iter().any(|p| p.id == self.active_preset) {
-            self.active_preset = self.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "clean-studio".into());
+        if self.presets.is_empty() {
+            self.active_preset.clear();
+        } else if !self.presets.iter().any(|p| p.id == self.active_preset) {
+            self.active_preset = self.presets.first().map(|p| p.id.clone()).unwrap_or_default();
         }
         // Seamless v0.7.0 linear `input_gain` -> v0.7.1 `input_gain_db` migration.
         if let Some(lin) = self.input_gain.take() {
@@ -2711,19 +2722,24 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(rt.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: -3 });
         assert_eq!(rt.voice, c.voice);
 
-        // ANY preset (including starter presets!) can be deleted as long as at least 1 remains; restore brings starters back.
+        // ANY preset (including ALL starter presets!) can be deleted cleanly, and empty stays empty across restarts!
         let mut d = rt.clone();
-        assert!(d.voice.delete_preset("clean-studio"));
+        assert!(d.voice.delete_preset("clean-studio").is_some());
         assert_eq!(d.voice.presets.len(), 4);
-        assert!(d.voice.delete_preset(&custom_id));
+        assert!(d.voice.delete_preset(&custom_id).is_some());
         assert_eq!(d.voice.presets.len(), 3);
         assert_eq!(d.voice.active_preset, "broadcast-warm");
-        // Cannot delete the final remaining preset.
+        // Deleting every remaining preset leaves `presets` empty and `presets_initialized == true`.
         let ids: Vec<String> = d.voice.presets.iter().map(|p| p.id.clone()).collect();
-        assert!(d.voice.delete_preset(&ids[0]));
-        assert!(d.voice.delete_preset(&ids[1]));
-        assert!(!d.voice.delete_preset(&ids[2]));
-        assert_eq!(d.voice.presets.len(), 1);
+        for id in ids {
+            assert!(d.voice.delete_preset(&id).is_some());
+        }
+        assert!(d.voice.presets.is_empty());
+        assert!(d.voice.presets_initialized);
+        assert!(d.voice.active_preset.is_empty());
+        let rt_empty = Config::parse(&toml::to_string_pretty(&d).unwrap());
+        assert!(rt_empty.voice.presets.is_empty(), "deleted presets must never resurrect after restart");
+        assert!(rt_empty.voice.presets_initialized);
         d.voice.restore_default_presets();
         assert_eq!(d.voice.presets.len(), 4);
 

@@ -263,14 +263,19 @@ pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
 pub fn middle(ctx: Ctx, s: (f32, f32)) -> Rect {
     rect(((ctx.w - s.0) / 2.0).round(), ((ctx.h - s.1) / 2.0 - 12.0).max(MARGIN).round(), s.0, s.1)
 }
-/// Position centered Start & Search floating at horizontal + vertical-upper center so the bar below stays 100% uncovered.
-pub fn center_start(ctx: Ctx, s: (f32, f32), bottom_clearance: f32) -> Rect {
+/// Position centered Start & Search horizontally centered right above the bottom floating bar
+/// (or right below the top bar when `cfg.bar.edge == Edge::Top`), never covering the bar or blocking the screen center.
+pub fn center_start(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    let gap = 12.0;
+    let bh = bar::height(st);
+    let clearance = MARGIN + bh + gap;
     let w = s.0.min((ctx.w - 2.0 * MARGIN).max(1.0));
-    let usable_h = (ctx.h - bottom_clearance - MARGIN).max(120.0);
-    let h = s.1.min(usable_h);
+    let h = s.1.min((ctx.h - clearance - MARGIN).max(120.0));
     let x = ((ctx.w - w) * 0.5).clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN)).round();
-    let max_y = (ctx.h - bottom_clearance - h).max(MARGIN);
-    let y = ((ctx.h - bottom_clearance - h) * 0.44).clamp(MARGIN, max_y).round();
+    let y = match st.cfg.bar.edge {
+        Edge::Bottom => (ctx.h - clearance - h).clamp(MARGIN, (ctx.h - h - MARGIN).max(MARGIN)).round(),
+        Edge::Top => clearance.clamp(MARGIN, (ctx.h - h - MARGIN).max(MARGIN)).round(),
+    };
     rect(x, y, w, h)
 }
 
@@ -503,10 +508,14 @@ mod tests {
         let bot_pop = above(&st, ctx, apps, (360.0, 300.0), 10.0);
         assert!(top_pop.y >= status.bottom() + 9.0);
         assert!(bot_pop.bottom() <= apps.y - 9.0);
-        // Center Start sits horizontally centered and clears the bottom bar cleanly.
-        let start = center_start(ctx, (640.0, 560.0), strip(&st) + 14.0);
+        // Center Start sits horizontally centered directly above the bottom bar (12 DIP gap, never middle of screen!).
+        let start = center_start(&st, ctx, (640.0, 560.0));
         assert!((start.cx() - ctx.w * 0.5).abs() <= 1.0);
-        assert!(start.bottom() <= apps.y - 4.0);
+        assert!((apps.y - start.bottom() - 12.0).abs() <= 1.0);
+        st.cfg.bar.edge = Edge::Top;
+        let start_top = center_start(&st, ctx, (640.0, 560.0));
+        assert!((start_top.cx() - ctx.w * 0.5).abs() <= 1.0);
+        assert!((start_top.y - (MARGIN + bar::height(&st) + 12.0)).abs() <= 1.0);
     }
     #[test]
     fn the_button_for_the_desktop_goes_to_the_corner() {
