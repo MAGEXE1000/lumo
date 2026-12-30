@@ -120,6 +120,12 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             None,
             bad(g::DELETE, tr("Ungroup all"), Act::GroupUngroup(gid.clone())),
         ],
+        Menu::BarGroup(gid) => vec![
+            i(g::FOLDER, tr("Open"), Act::BarGroupOpen(gid.clone())),
+            i(g::PENCIL, tr("Pick what goes in"), Act::BarGroupEdit(Some(gid.clone()))),
+            None,
+            bad(g::UNGROUP, tr("Ungroup"), Act::BarGroupUngroup(gid.clone())),
+        ],
         Menu::Uninstall(id) => {
             // The question comes first, right under the pointer, so a second click hits nothing.
             let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false };
@@ -180,6 +186,15 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::TrayApp(idx) => {
             let mut rows = vec![i(g::WINDOW, tr("Open"), Act::Tray(*idx))];
+            let hide_key = st.tray_key_for(*idx);
+            if !hide_key.is_empty() {
+                let hidden = st.cfg.bar.is_tray_hidden(&hide_key);
+                rows.push(i(
+                    if hidden { g::EYE } else { g::HIDE },
+                    if hidden { tr("Show again") } else { tr("Hide from list") },
+                    Act::TrayToggleHide(hide_key),
+                ));
+            }
             if let Some(icon) = st.tray.get(*idx) {
                 let key = icon.pin_key.clone();
                 if !key.is_empty() {
@@ -191,9 +206,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     rows.push(i(glyph, label, super::quick::toggle_pin(key)));
                 }
             }
-            rows.push(i(g::MORE, tr("App menu"), Act::TrayNativeMenu(*idx)));
+            rows.push(i(g::MORE, tr("More actions"), Act::TrayNativeMenu(*idx)));
+            rows.push(i(g::FOLDER, tr("File location"), Act::TrayOpenLocation(*idx)));
             rows.push(None);
-            rows.push(i(g::CLOSE, tr("Quit"), Act::TrayQuit(*idx)));
+            rows.push(i(g::CLOSE, tr("Exit"), Act::TrayQuit(*idx)));
             if st.tray.get(*idx).is_some_and(|t| t.hwnd != 0) {
                 rows.push(bad(g::STOP, tr("End task"), Act::TrayForceQuit(*idx)));
             }

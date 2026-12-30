@@ -508,6 +508,7 @@ fn brand_for_mail_provider(p: MailProvider) -> Brand {
         MailProvider::ICloud => Brand::ICloud,
         MailProvider::Yahoo => Brand::Yahoo,
         MailProvider::Fastmail => Brand::Fastmail,
+        MailProvider::Proton => Brand::ProtonMail,
         MailProvider::Custom => Brand::Custom,
     }
 }
@@ -558,22 +559,29 @@ fn draw_mail_tab(ui: &mut Ui) {
         (MailProvider::Gmail, "Gmail", Brand::Gmail),
         (MailProvider::Outlook, "Outlook", Brand::Outlook),
         (MailProvider::ICloud, "iCloud", Brand::ICloud),
+        (MailProvider::Proton, "Proton Mail", Brand::ProtonMail),
         (MailProvider::Yahoo, "Yahoo", Brand::Yahoo),
         (MailProvider::Fastmail, "Fastmail", Brand::Fastmail),
         (MailProvider::Custom, "IMAP", Brand::Custom),
     ];
-    for chunk in providers.chunks(3) {
+    for chunk in providers.chunks(4) {
         let row = a.cut_top(66.0);
         a.cut_top(8.0);
-        for (&(_, lbl, brand), cell) in chunk.iter().zip(row.columns(3, 8.0)) {
+        for (&(prov, lbl, brand), cell) in chunk.iter().zip(row.columns(4, 8.0)) {
             let b_col = brand_color(brand);
             ui.p.fill(cell, 14.0, c.card);
             ui.p.stroke(cell, 14.0, 1.0, c.line.alpha(0.5));
             let badge = rect(cell.cx() - 15.0, cell.y + 8.0, 30.0, 30.0);
             ui.p.fill(badge, 9.0, b_col.alpha(if c.dark { 0.16 } else { 0.11 }));
             draw_brand(ui.p, badge.center(20.0, 20.0), brand);
-            ui.center(lbl, rect(cell.x + 4.0, cell.bottom() - 22.0, cell.w - 8.0, 18.0), 12.0, 700, c.text);
-            ui.spot(cell, lbl, 14.0, Act::MailAddAccount);
+            ui.center(lbl, rect(cell.x + 4.0, cell.bottom() - 22.0, cell.w - 8.0, 18.0), 11.8, 700, c.text);
+            ui.spot(cell, lbl, 14.0, if prov == MailProvider::Proton { Act::MailProvider(MailProvider::Proton) } else { Act::MailAddAccount });
         }
     }
+    let bridge_txt = if st.proton_bridge_detected {
+        tr("Proton Mail Bridge detected (127.0.0.1:1143)")
+    } else {
+        tr("Proton Mail uses local Bridge (127.0.0.1:1143)")
+    };
+    ui.text(&fit_line(ui, bridge_txt, a.w, 11.2, 500), a.cut_top(18.0), 11.2, 500, if st.proton_bridge_detected { c.good } else { c.dim });
 }

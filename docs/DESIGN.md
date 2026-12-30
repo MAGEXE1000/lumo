@@ -1,6 +1,28 @@
-# How Smooth works
+# How Lumo works
 
 This is the map: what the parts are, which rules hold them together, and the reasons that cannot be read from the code.
+
+## Lumo Design Law — Zero Slop Standard
+
+Every surface, panel, popup, card, and microinteraction in Lumo MUST uphold the exact calm, refined craftsmanship of **Home (`Your Day`)** and **Notifications**. Visual discipline is a first-class engineering invariant, not an afterthought.
+
+### Core Surfaces & Typography
+- **Calm obsidian / porcelain glass**: Root surfaces derive strictly from the active `Palette` (`c.solid`, `c.card`, `c.well`, `c.raised`) with whisper-thin `1px` hairlines (`c.line`) and generous negative space.
+- **Crisp editorial hierarchy**: Bold headings (`600–700`), quiet dim subtitles (`c.dim` / `c.faint`), tabular numerals for clocks, gauges, and dB readouts, and `>= 4.5:1` contrast on every accent pill (`c.accent` / `c.on_accent`).
+- **One coherent visual language**: Every panel looks like it was crafted by the same designer for the same operating system.
+
+### Forbidden ("Slop") Anti-Patterns — NEVER Ship These
+1. **No noisy rainbow icon-box grids**: Never dump 2×5 multi-colored square tile launchers (like old v0.7.1 Tools). Group utilities into clean, compact editorial rows or curated sections with purposeful visual hierarchy.
+2. **No neon colored outlines around every card**: Use subtle neutral hairlines (`c.line`); reserve `c.accent` borders strictly for active selection, drop targets, or live working focus.
+3. **No cramped or mismatched pills**: Never ship oversized pills with squeezed text, uneven vertical padding, or unequal gaps between adjacent controls. Every view must pass `--render ... scale=1.5` with **0 `does not fit` warnings** across all 16 locales.
+4. **No redundant duplicate icons**: Never repeat the same app/action icon in two adjacent places when one clean emblem says it clearly.
+5. **No broken double-pill tab switches**: Never draw a static active tab background on top of a separate gliding hover frame.
+
+### Required Craft Patterns
+- **Compact editorial cards**: Clean grouped rows with clear primary labels, quiet 1-line metadata, and right-aligned tactile controls.
+- **Vertical studio faders for audio**: Real audio mixers and volume channels use tactile vertical faders or sleek capsule sliders with crisp live meters, never cluttered numeric-only tables.
+- **GPU-gliding `TabPill` for all segmented tabs**: Mount `lumo_compose::TabPill` strictly **underneath** the Direct2D text layer so one single pill glides smoothly across tabs (`Motion::tab_slide()`) while tab labels stay razor-sharp on top.
+- **Unified calm-bouncy springs (`Motion`)**: Every entrance, hover glide, toggle thumb, ring sweep, and soft pulse runs on Windows DirectComposition with **0% idle GPU/CPU** when settled.
 
 ## Rules
 

@@ -30,6 +30,7 @@ fn page(p: Page) -> (char, &'static str, &'static str) {
         Page::Panels => (g::TILE, tr("Panels"), tr("Give each panel its own shape, and its own size.")),
         Page::Bar => (g::APPS, tr("Bar"), tr("Position, auto-hide, islands, and taskbar layout.")),
         Page::Wallpaper => (g::PICTURE, tr("Wallpaper"), tr("Painted by your PC, at the size of your screen.")),
+        Page::Cursors => (g::CURSOR_PTR, tr("Cursors"), tr("Animated cursor packs and visibility recovery.")),
         Page::Music => (g::SPACE_MUSIC, tr("Music"), tr("In the bar, and in its own player.")),
         Page::Home => (g::HOME, tr("Home panel"), tr("Choose which widgets appear in Your Day.")),
         Page::Search => (g::SEARCH, tr("Start and search"), tr("Search engine, local files, and Start behavior.")),
@@ -446,6 +447,17 @@ fn rows(l: &mut List, p: Page) {
                 );
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
+            l.toggle(
+                tr("Center Start & Search"),
+                tr("Float Start and Search in the center without covering the bar"),
+                cfg.bar.center_start,
+                |c| c.bar.center_start ^= true,
+            );
+            l.pick(
+                tr("Group click"),
+                tr("How taskbar app groups open when clicked"),
+                picks!(cfg.bar.group_open, bar.group_open; tr("Popup") => GroupOpen::Popup, tr("Inline") => GroupOpen::Inline),
+            );
             l.pick(
                 tr("Hide by itself"),
                 tr("Touch the screen edge to bring it back"),
@@ -457,17 +469,24 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.section(tr("Islands"));
-            l.note(tr("Drag any island along the bar to arrange them — including the center pill. Switch off any island you do not need."));
+            l.note(tr("Drag any island along the bar — or up/down to place pills on both Top and Bottom edges independently."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
                 let on = cfg.bar.order.contains(&i);
                 let only_one = on && cfg.bar.order.len() <= 1;
                 let sub = if only_one { tr("Keep at least one island on the bar") } else { "" };
-                l.switch(
-                    island_name(i),
-                    sub,
-                    on,
-                    Act::Set(Rc::new(move |c| {
+                let is_top = cfg.bar.edge_for(i) == Edge::Top;
+                let ctl_w = if on { 168.0 } else { 52.0 };
+                if let Some(r) = l.card(island_name(i), sub, ctl_w) {
+                    if on {
+                        let seg_r = rect(r.right() - ROW_PAD - 46.0 - 12.0 - 108.0, r.cy() - 14.0, 108.0, 28.0);
+                        let items = [
+                            (tr("Top").to_string(), is_top, Act::SetIslandEdge(i, FloatEdge::Top)),
+                            (tr("Bottom").to_string(), !is_top, Act::SetIslandEdge(i, FloatEdge::Bottom)),
+                        ];
+                        l.ui.segments(seg_r, &items);
+                    }
+                    let act = Act::Set(Rc::new(move |c| {
                         if on {
                             if c.bar.order.len() > 1 {
                                 c.bar.order.retain(|x| *x != i);
@@ -475,8 +494,14 @@ fn rows(l: &mut List, p: Page) {
                         } else if !c.bar.order.contains(&i) {
                             c.bar.order.push(i);
                         }
-                    })),
-                );
+                    }));
+                    let sw_r = rect(r.right() - ROW_PAD - 46.0, r.cy() - 13.0, 46.0, 26.0);
+                    let (track, thumb) = l.ui.c.toggle_colors(on);
+                    l.ui.p.fill(sw_r, 13.0, track);
+                    let tx = if on { sw_r.right() - 13.0 } else { sw_r.x + 13.0 };
+                    l.ui.p.circle(tx, sw_r.cy(), 9.5, thumb);
+                    l.ui.spot(sw_r, island_name(i), 13.0, act).role = Role::Toggle(on);
+                }
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
@@ -567,6 +592,9 @@ fn rows(l: &mut List, p: Page) {
         Page::Wallpaper => {
             wallpaper_studio(l);
         }
+        Page::Cursors => {
+            cursors_studio(l);
+        }
         Page::Music => {
             l.section(tr("In the bar"));
             live_music_bar_preview(l);
@@ -579,6 +607,7 @@ fn rows(l: &mut List, p: Page) {
         Page::Alerts => {
             l.section(tr("Notifications"));
             notification_placement_picker(l);
+            l.toggle(tr("Soft pulse"), tr("Gentle expanding glass halo when a new notification arrives"), cfg.alerts.pulse, |c| c.alerts.pulse ^= true);
             l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
             l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
@@ -2499,6 +2528,66 @@ fn notification_placement_picker(l: &mut List) {
         l.ui.p.fill(rect(r.x + 18.0, r.cy() + 2.0, (r.w - 30.0).max(6.0), 2.5), 1.2, ink.alpha(0.55));
         l.ui.spot(r, anchor_label(anchor), 8.0, Act::Set(Rc::new(move |cfg| cfg.alerts.anchor = anchor))).role = Role::Radio(on);
     }
+}
+
+fn draw_cursor_preview(ui: &Ui, r: Rect, style: CursorStyle) {
+    let c = ui.c;
+    let cx = r.cx();
+    let cy = r.cy();
+    match style {
+        CursorStyle::MinimalDot => {
+            ui.p.circle(cx, cy, 10.0, c.accent.alpha(0.18));
+            ui.p.circle(cx, cy, 5.5, c.text);
+            ui.p.ring(cx, cy, 10.0, 1.4, 1.0, c.accent, c.accent.alpha(0.2));
+        }
+        CursorStyle::AccentGlow => {
+            ui.p.circle(cx, cy, 14.0, c.accent.alpha(0.20));
+            ui.p.icon(g::CURSOR_PTR, r, 22.0, c.accent);
+        }
+        CursorStyle::LumoDark => {
+            ui.p.circle(cx, cy, 15.0, if c.dark { Color::WHITE.alpha(0.88) } else { rgb(0xe4e4e7) });
+            ui.p.icon(g::CURSOR_PTR, r, 21.0, rgb(0x141418));
+        }
+        CursorStyle::LumoLight => {
+            ui.p.circle(cx, cy, 15.0, rgb(0x27272a));
+            ui.p.icon(g::CURSOR_PTR, r, 21.0, Color::WHITE);
+        }
+        CursorStyle::System => {
+            ui.p.icon(g::CURSOR_PTR, r, 22.0, c.text);
+        }
+    }
+}
+
+fn cursors_studio(l: &mut List) {
+    l.section(tr("Cursor packs"));
+    if l.matches(tr("Cursors"), "Cursors Lumo Dark Light Minimal Dot Accent Glow System pointer") {
+        let grid = l.a.cut_top(112.0).inset(0.0, 4.0);
+        if !l.dry {
+            let c = l.ui.c;
+            let active = l.ui.st.cfg.cursors.style;
+            let cells = grid.columns(CursorStyle::ALL.len(), 8.0);
+            for (&style, cell) in CursorStyle::ALL.iter().zip(cells) {
+                let on = active == style;
+                let rad = c.card_radius.min(14.0);
+                l.ui.p.fill(cell, rad, if on { c.raised } else { c.card });
+                l.ui.p.stroke(cell, rad, if on { 1.4 } else { 1.0 }, if on { c.accent } else { c.line });
+                let prev = rect(cell.x + 8.0, cell.y + 8.0, cell.w - 16.0, 52.0);
+                l.ui.p.fill(prev, 10.0, c.well);
+                draw_cursor_preview(l.ui, prev, style);
+                let name = tr(style.display_name());
+                let fitted = super::ai::fit_line(l.ui, name, cell.w - 10.0, 11.6, if on { 700 } else { 600 });
+                l.ui.center(&fitted, rect(cell.x + 5.0, cell.bottom() - 28.0, cell.w - 10.0, 20.0), 11.6, if on { 700 } else { 600 }, if on { c.text } else { c.dim });
+                l.ui.spot(cell, name, rad, Act::SetCursorStyle(style)).role = Role::Radio(on);
+            }
+        }
+    }
+    l.section(tr("Compatibility"));
+    l.switch(
+        tr("Cursor problem"),
+        tr("Clear stuck cursor bounds and DWM shadow glitches"),
+        l.ui.st.cfg.cursors.cursor_problem,
+        Act::ToggleCursorProblem,
+    );
 }
 
 fn short_url(u: &str) -> String {

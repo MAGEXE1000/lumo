@@ -500,6 +500,66 @@ pub fn place_window_visible(h: isize, visible: Rect) -> bool {
     }
 }
 
+/// Compute the clamped frame for an already-maximized window on a monitor whose work area changed
+/// (e.g. after Lumo reserved its edge strip). Returns `Some(work_rect)` when `win_rect` extends
+/// past `work_rect` by more than 2 px, or `None` when it already sits cleanly inside `work_rect`.
+pub fn clamped_maximized_rect(win_rect: Rect, work_rect: Rect) -> Option<Rect> {
+    if work_rect.w <= 100.0 || work_rect.h <= 100.0 {
+        return None;
+    }
+    let overflows = win_rect.x < work_rect.x - 2.0
+        || win_rect.y < work_rect.y - 2.0
+        || win_rect.right() > work_rect.right() + 2.0
+        || win_rect.bottom() > work_rect.bottom() + 2.0;
+    overflows.then_some(work_rect)
+}
+
+/// Gently nudge any already-maximized non-fullscreen user window on `monitor_id` so it never sits
+/// hidden underneath Lumo's reserved bar strip (`SWP_NOACTIVATE | SWP_NOZORDER`). Skips whenever
+/// a fullscreen game is active so game swapchains are never disturbed.
+pub fn clamp_maximized_windows(monitor_id: isize, work_rect: Rect) -> usize {
+    if monitor_id == 0 || work_rect.w <= 100.0 || work_rect.h <= 100.0 || game_running() {
+        return 0;
+    }
+    let lister = Lister::default();
+    let mut nudged = 0usize;
+    for w in lister.list() {
+        if w.monitor != monitor_id || w.minimized || fullscreen(w.hwnd).is_some() {
+            continue;
+        }
+        unsafe {
+            let h = hwnd(w.hwnd);
+            if !IsWindow(Some(h)).as_bool() || !IsZoomed(h).as_bool() {
+                continue;
+            }
+            let Some(cur) = rect_of(w.hwnd) else { continue };
+            let Some(target) = clamped_maximized_rect(cur, work_rect) else { continue };
+            let mut wr = RECT::default();
+            let mut ext = RECT::default();
+            let edges = if GetWindowRect(h, &mut wr).is_ok()
+                && DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ext as *mut _ as _, size_of::<RECT>() as u32).is_ok()
+            {
+                [
+                    (ext.left - wr.left).max(0) as f32,
+                    (ext.top - wr.top).max(0) as f32,
+                    (wr.right - ext.right).max(0) as f32,
+                    (wr.bottom - ext.bottom).max(0) as f32,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            let x = (target.x - edges[0]).round() as i32;
+            let y = (target.y - edges[1]).round() as i32;
+            let width = (target.w + edges[0] + edges[2]).round().max(120.0) as i32;
+            let height = (target.h + edges[1] + edges[3]).round().max(100.0) as i32;
+            if SetWindowPos(h, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok() {
+                nudged += 1;
+            }
+        }
+    }
+    nudged
+}
+
 fn target_is_url(target: &str) -> bool {
     let low = target.trim().to_ascii_lowercase();
     low.starts_with("http://") || low.starts_with("https://")
@@ -1637,6 +1697,18 @@ mod tests {
         // Verify Thirds splits 3 windows into 3 equal columns.
         let thirds = space_tile_rects(3, SpaceLayout::Thirds, work, 10.0);
         assert!((thirds[0].w - thirds[1].w).abs() < 1.0 && (thirds[1].w - thirds[2].w).abs() < 1.0);
+    }
+
+    #[test]
+    fn clamped_maximized_rect_catches_windows_under_reserved_bar() {
+        let work_bottom = rect(0.0, 0.0, 1920.0, 1020.0);
+        let full = rect(0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(clamped_maximized_rect(full, work_bottom), Some(work_bottom));
+        assert_eq!(clamped_maximized_rect(work_bottom, work_bottom), None);
+
+        let work_top = rect(0.0, 56.0, 1920.0, 1024.0);
+        assert_eq!(clamped_maximized_rect(full, work_top), Some(work_top));
+        assert_eq!(clamped_maximized_rect(rect(0.0, 56.0, 1920.0, 1024.0), work_top), None);
     }
     #[test]
     fn notification_window_scoring_prefers_matching_conversation_window() {

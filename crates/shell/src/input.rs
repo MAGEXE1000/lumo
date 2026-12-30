@@ -45,6 +45,11 @@ pub enum Grab {
         app_id: String,
         from_group: Option<String>,
     },
+    /// A background tray app tile being dragged inside `What::Background` toward the Hidden drop zone.
+    TrayApp {
+        slot: Slot,
+        key: String,
+    },
     Island(Island),
     /// Solo floating Live Activity pill (`Side::Live`) being dragged to a top/bottom magnetic grid slot.
     LiveFloat,
@@ -174,6 +179,13 @@ impl App {
                         self.grab = Grab::StartApp { slot, app_id: key.clone(), from_group: from_group.clone() };
                         self.drag_start_app(n, slot, key, from_group, x, y);
                     }
+                    (s, Some(key)) if far > 6.0 && self.panel() == Some(&What::Background) && !self.is_island(n, *s) => {
+                        let (slot, place) = (*s, *place);
+                        self.hide_tip();
+                        self.feel(n, slot, place, None);
+                        self.grab = Grab::TrayApp { slot, key: key.clone() };
+                        self.drag_tray_app(n, slot, key, x, y);
+                    }
                     (Slot::Bar(Island::Activity), None) if far > ISLAND_DRAG && self.shown.panel.is_none() && self.screens[n].side == Side::Live => {
                         let place = *place;
                         self.hide_tip();
@@ -211,7 +223,7 @@ impl App {
             }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
-                self.slide(&s, r, thick, x);
+                self.slide(&s, r, thick, x, y);
             }
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
@@ -221,6 +233,10 @@ impl App {
             Grab::StartApp { slot, app_id, from_group, .. } => {
                 let (slot, app_id, from_group) = (*slot, app_id.clone(), from_group.clone());
                 self.drag_start_app(n, slot, app_id, from_group, x, y);
+            }
+            Grab::TrayApp { slot, key } => {
+                let (slot, key) = (*slot, key.clone());
+                self.drag_tray_app(n, slot, key, x, y);
             }
             Grab::Island(i) => {
                 let i = *i;
@@ -562,7 +578,7 @@ impl App {
         self.grab = match (&spot.act, button) {
             (Act::Slide(s), Button::Left) => {
                 let thick = spot.r.h > 26.0 && spot.r.w > spot.r.h * 2.2;
-                self.slide(s, r, thick, x);
+                self.slide(s, r, thick, x, y);
                 Grab::Slide(s.clone(), r, thick)
             }
             (Act::Field(f), Button::Left) => {
@@ -660,9 +676,30 @@ impl App {
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::StartApp { .. } => self.drop_start_app(monitor),
-            Grab::Island(..) => {
+            Grab::TrayApp { key, .. } => {
+                let over = self.st.tray_drag_over_hidden;
+                self.st.tray_drag_key = None;
+                self.st.tray_drag_over_hidden = false;
+                if over {
+                    let at = At { monitor, slot: Slot::Pop, from: Rect::default(), x, y };
+                    self.act(Act::TrayToggleHide(key), at);
+                } else {
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Grab::Island(i) => {
                 self.shown.held = None;
-                self.dirty |= topic::VIEW;
+                let h = self.screens[n].ctx.h;
+                let cur_edge = self.st.cfg.bar.edge_for(i);
+                if cur_edge == lumo_core::config::Edge::Bottom && y < h * 0.30 {
+                    let at = At { monitor, slot: Slot::Bar(i), from: Rect::default(), x, y };
+                    self.act(Act::SetIslandEdge(i, lumo_core::config::FloatEdge::Top), at);
+                } else if cur_edge == lumo_core::config::Edge::Top && y > h * 0.70 {
+                    let at = At { monitor, slot: Slot::Bar(i), from: Rect::default(), x, y };
+                    self.act(Act::SetIslandEdge(i, lumo_core::config::FloatEdge::Bottom), at);
+                } else {
+                    self.dirty |= topic::VIEW;
+                }
             }
             Grab::LiveFloat => {
                 self.shown.live_drag = None;
@@ -705,6 +742,11 @@ impl App {
                 self.st.start_drag = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::TrayApp { .. } => {
+                self.st.tray_drag_key = None;
+                self.st.tray_drag_over_hidden = false;
+                self.dirty |= topic::VIEW;
+            }
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -726,8 +768,18 @@ impl App {
         }
     }
 
-    fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
-        let v = if thick { (x - r.x - r.h / 2.0) / (r.w - r.h) } else { (x - r.x) / r.w };
+    fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32, y: f32) {
+        // Support both vertical fader sliders (e.g. Voice Mixer mic fader: UP = 1.0, DOWN = 0.0)
+        // and horizontal sliders seamlessly based on the spot's own rect aspect ratio!
+        let v = if r.h > r.w * 1.35 {
+            let pad = (r.w * 0.5).min(r.h * 0.25);
+            let span = (r.h - 2.0 * pad).max(1.0);
+            1.0 - ((y - r.y - pad) / span)
+        } else if thick {
+            (x - r.x - r.h / 2.0) / (r.w - r.h).max(1.0)
+        } else {
+            (x - r.x) / r.w.max(1.0)
+        };
         self.slide_to(s, v.clamp(0.0, 1.0));
     }
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
@@ -830,9 +882,28 @@ impl App {
             s.page.held = Some(id.clone());
             s.page.carry(&id, x - s.rect.x, scale)
         });
-        // The others make room.
         let Some(s) = self.screens[n].surface(Slot::Bar(Island::Apps)) else { return };
-        let centres: Vec<(String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.cx() + s.rect.x))).collect();
+        let slots: Vec<(String, Rect)> = s
+            .page
+            .out
+            .spots
+            .iter()
+            .filter_map(|p| Some((p.drag.clone()?, p.r.offset(s.rect.x, s.rect.y))))
+            .collect();
+        // Hold directly over the inner 60% center of another app/group to highlight a group drop target!
+        let hovered_group_target = slots
+            .iter()
+            .find(|(other, r)| other != &id && (x - r.cx()).abs() < r.w * 0.30)
+            .map(|(other, _)| other.clone());
+        if self.st.group_drop_target != hovered_group_target {
+            self.st.group_drop_target = hovered_group_target.clone();
+            self.dirty |= topic::APPS;
+        }
+        if hovered_group_target.is_some() {
+            return;
+        }
+        // Outside a tile's merge center: smoothly reorder along the bar.
+        let centres: Vec<(String, f32)> = slots.iter().map(|(k, r)| (k.clone(), r.cx())).collect();
         let Some(from) = centres.iter().position(|c| c.0 == id) else { return };
         let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
         if to != from {
@@ -843,13 +914,27 @@ impl App {
             }
         }
     }
-    fn drop_app(&mut self, n: usize, _id: &str) {
+    fn drop_app(&mut self, n: usize, id: &str) {
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
+        if let Some(target) = self.st.group_drop_target.take() {
+            let at = At { monitor: self.screens[n].m.id, slot: Slot::Bar(Island::Apps), from: Rect::default(), x: 0.0, y: 0.0 };
+            self.act(Act::BarGroupCreate(id.to_string(), target), at);
+            return;
+        }
         self.dirty |= topic::APPS;
         let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
         }
+    }
+    fn drag_tray_app(&mut self, n: usize, slot: Slot, key: String, x: f32, y: f32) {
+        let local = self.screens[n].surface(slot).map(|s| (x - s.rect.x, y - s.rect.y)).unwrap_or((x, y));
+        let over = self.st.tray_hidden_rect.borrow().is_some_and(|r| r.contains(local.0, local.1));
+        self.st.tray_drag_key = Some(key);
+        if self.st.tray_drag_over_hidden != over {
+            self.st.tray_drag_over_hidden = over;
+        }
+        self.dirty |= topic::VIEW;
     }
     /// Update live Start menu drag state (reorder on outer edges, stack into group on inner ~55% center,
     /// or pull out of an open group when dragged outside the group container).
@@ -1087,6 +1172,12 @@ impl App {
                 let next = all[next_idx];
                 if next != self.st.sort {
                     self.act(Act::Sort(next), at);
+                }
+            }
+            Some(What::Voice) if self.st.voice.page == VoicePage::Mixer => {
+                let next = if dir > 0 { VoiceMixerSlide::Outputs } else { VoiceMixerSlide::Input };
+                if next != self.st.voice.mixer_slide {
+                    self.act(Act::VoiceSetMixerSlide(next), at);
                 }
             }
             Some(What::Settings(cur_page)) => {

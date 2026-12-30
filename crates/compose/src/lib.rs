@@ -16,8 +16,8 @@ pub use glass::{Backdrop, Glass, GlassStyle, Shape};
 pub use icons::{draw_mail_hero_stack, draw_provider_badge, MailBrand};
 pub use painter::{Align, Bitmap, Painter, TextStyle};
 pub use parts::{
-    draw_storage_dot_matrix, enter_visual, AiOrbitRing, AiThinkingDots, Entrance, MatrixSegment, MoonFill, RingGauge,
-    SliderBar, TabPill, WavyBar,
+    draw_soft_pulse_ring, draw_storage_dot_matrix, enter_visual, AiOrbitRing, AiThinkingDots, Entrance, MatrixSegment,
+    MoonFill, RingGauge, SliderBar, SoftPulse, TabPill, WavyBar,
 };
 pub use play::{ClipDrop, ClipDropKind, DustVanish, WindowMorph};
 pub use lumo_shapes::color::dominant_color_bgra;

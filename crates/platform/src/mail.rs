@@ -56,7 +56,7 @@ extern "system" {
     fn FreeCredentialsHandle(cred: *const SecHandle) -> HRESULT;
 }
 
-/// Supported mail provider presets (plus Custom IMAP).
+/// Supported mail provider presets (plus Proton Mail Bridge and Custom IMAP).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Gmail,
@@ -64,16 +64,18 @@ pub enum Provider {
     ICloud,
     Yahoo,
     Fastmail,
+    Proton,
     Custom,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 6] = [
+    pub const ALL: [Provider; 7] = [
         Provider::Gmail,
         Provider::Outlook,
         Provider::ICloud,
         Provider::Yahoo,
         Provider::Fastmail,
+        Provider::Proton,
         Provider::Custom,
     ];
 
@@ -84,6 +86,7 @@ impl Provider {
             Provider::ICloud => "iCloud",
             Provider::Yahoo => "Yahoo",
             Provider::Fastmail => "Fastmail",
+            Provider::Proton => "Proton Mail",
             Provider::Custom => "Custom IMAP",
         }
     }
@@ -95,12 +98,16 @@ impl Provider {
             Provider::ICloud => "imap.mail.me.com",
             Provider::Yahoo => "imap.mail.yahoo.com",
             Provider::Fastmail => "imap.fastmail.com",
+            Provider::Proton => "127.0.0.1",
             Provider::Custom => "",
         }
     }
 
     pub const fn default_port(self) -> u16 {
-        993
+        match self {
+            Provider::Proton => 1143,
+            _ => 993,
+        }
     }
 
     pub const fn smtp_host(self) -> &'static str {
@@ -110,6 +117,7 @@ impl Provider {
             Provider::ICloud => "smtp.mail.me.com",
             Provider::Yahoo => "smtp.mail.yahoo.com",
             Provider::Fastmail => "smtp.fastmail.com",
+            Provider::Proton => "127.0.0.1",
             Provider::Custom => "",
         }
     }
@@ -117,6 +125,7 @@ impl Provider {
     pub const fn smtp_port(self) -> u16 {
         match self {
             Provider::Gmail | Provider::Yahoo | Provider::Fastmail => 465,
+            Provider::Proton => 1025,
             Provider::Outlook | Provider::ICloud | Provider::Custom => 587,
         }
     }
@@ -128,6 +137,7 @@ impl Provider {
             Provider::ICloud => "Use an Apple App-Specific Password (appleid.apple.com)",
             Provider::Yahoo => "Generate a Yahoo App Password in Account Security",
             Provider::Fastmail => "Create an IMAP App Password in Fastmail Settings",
+            Provider::Proton => "Use your Proton Mail Bridge mailbox password (127.0.0.1:1143)",
             Provider::Custom => "Enter your IMAP server host (TLS port 993) and password",
         }
     }
@@ -139,6 +149,7 @@ impl Provider {
             Provider::ICloud => "https://account.apple.com/account/manage",
             Provider::Yahoo => "https://login.yahoo.com/account/security",
             Provider::Fastmail => "https://app.fastmail.com/settings/security/tokens",
+            Provider::Proton => "https://proton.me/mail/bridge",
             Provider::Custom => "",
         }
     }
@@ -150,7 +161,21 @@ impl Provider {
             Provider::ICloud => "Open Apple Account",
             Provider::Yahoo => "Open Yahoo Security",
             Provider::Fastmail => "Open Fastmail App Passwords",
+            Provider::Proton => "Open Proton Mail Bridge",
             Provider::Custom => "IMAP settings",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Provider> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "gmail" | "google" => Some(Provider::Gmail),
+            "outlook" | "hotmail" | "live" | "microsoft" => Some(Provider::Outlook),
+            "icloud" | "apple" => Some(Provider::ICloud),
+            "yahoo" => Some(Provider::Yahoo),
+            "fastmail" => Some(Provider::Fastmail),
+            "proton" | "proton mail" | "protonmail" | "proton bridge" => Some(Provider::Proton),
+            "custom" | "custom imap" | "imap" => Some(Provider::Custom),
+            _ => None,
         }
     }
 
@@ -162,9 +187,23 @@ impl Provider {
             "icloud.com" | "me.com" | "mac.com" => Provider::ICloud,
             "yahoo.com" | "ymail.com" | "rocketmail.com" | "yahoo.co.uk" => Provider::Yahoo,
             "fastmail.com" | "fastmail.fm" | "messagingengine.com" => Provider::Fastmail,
+            "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me" => Provider::Proton,
             _ => Provider::Custom,
         }
     }
+}
+
+/// Strictly identifies local loopback hosts (`127.0.0.1`, `localhost`, `::1`) where Proton Mail
+/// Bridge exposes its local self-signed STARTTLS IMAP/SMTP listener.
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host.trim().to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Fast (`<= 150 ms`) non-blocking probe checking whether Proton Mail Bridge is actively listening
+/// on its default local IMAP port (`127.0.0.1:1143`).
+pub fn detect_proton_bridge() -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1143));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
 /// Auto-detected provider metadata returned by `detect_provider(email)`.
@@ -542,11 +581,20 @@ impl TlsStream {
     }
 
     /// Upgrade an existing `TcpStream` to Windows Schannel TLS 1.2/1.3 (supports both implicit
-    /// TLS on port 993/465 and STARTTLS upgrade on SMTP port 587).
+    /// TLS on port 993/465 and STARTTLS upgrade on SMTP port 587 / Proton Bridge 1143 & 1025).
+    ///
+    /// Strictly accepts self-signed local certificates ONLY when `host` is a loopback address
+    /// (`127.0.0.1` / `localhost` / `::1`, e.g. Proton Mail Bridge); ALL remote hosts require full
+    /// `SCH_CRED_AUTO_CRED_VALIDATION`.
     fn upgrade(tcp: TcpStream, host: &str) -> std::result::Result<Self, String> {
+        let validation = if is_loopback_host(host) {
+            SCH_CRED_MANUAL_CRED_VALIDATION
+        } else {
+            SCH_CRED_AUTO_CRED_VALIDATION
+        };
         let mut sch = SCH_CREDENTIALS {
             dwVersion: SCH_CREDENTIALS_VERSION,
-            dwFlags: (SCH_CRED_AUTO_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO).0,
+            dwFlags: (validation | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO).0,
             ..Default::default()
         };
         let mut cred = SecHandle::default();
@@ -882,8 +930,53 @@ struct ImapItem {
     literals: Vec<Vec<u8>>,
 }
 
+fn read_plain_imap_line(tcp: &mut TcpStream) -> std::result::Result<String, String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = tcp.read(&mut byte).map_err(|e| format!("IMAP read failed: {e}"))?;
+        if n == 0 {
+            return Err("IMAP server closed connection before STARTTLS".into());
+        }
+        buf.push(byte[0]);
+        if byte[0] == b'\n' || buf.len() >= 8192 {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string())
+}
+
 impl Imap {
     fn connect(host: &str, port: u16) -> std::result::Result<Self, String> {
+        // Proton Mail Bridge (127.0.0.1:1143) and standard IMAP port 143 negotiate STARTTLS first.
+        if port == 1143 || port == 143 {
+            let addr = (host, port)
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve {host}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("No address found for {host}"))?;
+            let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+                .map_err(|e| format!("Could not connect to {host}:{port}: {e}"))?;
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
+            let greeting = read_plain_imap_line(&mut tcp)?;
+            if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+                return Err(format!("Unexpected IMAP greeting: {greeting}"));
+            }
+            tcp.write_all(b"A0000 STARTTLS\r\n").map_err(|e| format!("IMAP STARTTLS write failed: {e}"))?;
+            loop {
+                let line = read_plain_imap_line(&mut tcp)?;
+                if let Some(rest) = line.strip_prefix("A0000 ") {
+                    if !rest.starts_with("OK") {
+                        return Err(format!("IMAP STARTTLS rejected: {rest}"));
+                    }
+                    break;
+                }
+            }
+            let tls = TlsStream::upgrade(tcp, host)?;
+            return Ok(Imap { tls, tag: 0, caps: greeting });
+        }
+
         let mut tls = TlsStream::connect(host, port)?;
         let greeting = tls.read_line()?;
         if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
@@ -4019,6 +4112,27 @@ mod tests {
 
         let trash_rfc3501 = build_delete_commands("10:12", MailFolder::Trash, Some("Trash"), false, false);
         assert_eq!(trash_rfc3501.expunge_cmd.as_deref(), Some("EXPUNGE"));
+    }
+
+    #[test]
+    fn proton_mail_bridge_preset_and_loopback_validation_rules() {
+        assert_eq!(Provider::infer("alice@proton.me"), Provider::Proton);
+        assert_eq!(Provider::infer("alice@protonmail.com"), Provider::Proton);
+        assert_eq!(Provider::infer("alice@pm.me"), Provider::Proton);
+        assert_eq!(Provider::from_name("proton"), Some(Provider::Proton));
+        assert_eq!(Provider::from_name("Proton Mail"), Some(Provider::Proton));
+
+        let acc = Account { email: "alice@proton.me".into(), host: String::new(), port: 0, provider: None };
+        assert_eq!(acc.resolved(), ("127.0.0.1".into(), 1143));
+        assert_eq!(acc.resolved_smtp(), ("127.0.0.1".into(), 1025));
+
+        // Self-signed cert validation bypass is strictly restricted to loopback hosts.
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("imap.gmail.com"));
+        assert!(!is_loopback_host("127.0.0.2"));
+        assert!(!is_loopback_host("localhost.evil.com"));
     }
 
     #[test]

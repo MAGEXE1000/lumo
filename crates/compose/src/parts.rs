@@ -1719,6 +1719,155 @@ pub fn draw_storage_dot_matrix(
     }
 }
 
+/// Render a serene, expanding concentric glass halo ring around an incoming notification card
+/// (Direct2D phase helper for `--render` previews and frame-driven accents).
+///
+/// - `r` is the notification card rect in DIPs, `rad` its corner radius, `phase` in `0.0..=1.0`
+///   (where `0.0` starts flush against the card and `1.0` finishes expanded ~26 DIP outward and
+///   faded to `0.0`).
+/// - Draws two calm, whisper-thin concentric rounded-rectangle rings staggered by `0.28` phase
+///   so incoming notifications feel refined and architectural (zero harsh neon flash).
+pub fn draw_soft_pulse_ring(p: &crate::painter::Painter, r: Rect, rad: f32, phase: f32, accent: Color) {
+    if r.w <= 4.0 || r.h <= 4.0 || accent.a <= 0.0 {
+        return;
+    }
+    let t0 = phase.clamp(0.0, 1.0);
+    // Two calm staggered glass rings expanding concentrically around the card silhouette
+    for (delay, peak_alpha, stroke_w) in [(0.0f32, 0.34f32, 1.35f32), (0.28, 0.22, 1.05)] {
+        let local = ((t0 - delay) / (1.0 - delay).max(0.01)).clamp(0.0, 1.0);
+        if local <= 0.002 || local >= 0.998 {
+            continue;
+        }
+        // Silky cubic ease-out expansion (0 -> 26 DIP outward), smooth fade-in then dissolve
+        let eased = 1.0 - (1.0 - local).powi(3);
+        let spread = eased * 26.0;
+        let fade_in = (local / 0.14).min(1.0);
+        let fade_out = (1.0 - local).powf(1.55);
+        let alpha = (accent.a * peak_alpha * fade_in * fade_out).clamp(0.0, 1.0);
+        if alpha <= 0.004 {
+            continue;
+        }
+        let ring_r = rect(r.x - spread, r.y - spread, r.w + spread * 2.0, r.h + spread * 2.0);
+        let ring_rad = (rad + spread * 0.72).min(ring_r.w * 0.5).min(ring_r.h * 0.5);
+        p.stroke(ring_r, ring_rad, stroke_w, accent.alpha(alpha));
+    }
+}
+
+/// Zero-CPU DirectComposition GPU soft expanding concentric glass halo (`SoftPulse`) for incoming
+/// notification cards. Fires once per arrival (`trigger`) using compositor-only `Scale` + `Opacity`
+/// keyframes on two staggered rounded-rectangle `ShapeVisual`s and stops completely when finished
+/// (**0% idle GPU/CPU wakeups**).
+pub struct SoftPulse {
+    pub visual: ContainerVisual,
+    rings: [ShapeVisual; 2],
+    geos: [CompositionRoundedRectangleGeometry; 2],
+    shapes: [CompositionSpriteShape; 2],
+}
+
+impl SoftPulse {
+    /// Maximum outward halo spread in DIPs (visual bounds include this margin around the card).
+    pub const PAD_DIP: f32 = 28.0;
+
+    pub fn new(gfx: &Gfx) -> Result<Self> {
+        let c = &gfx.compositor;
+        let visual = c.CreateContainerVisual()?;
+        let mut rings_v = Vec::with_capacity(2);
+        let mut geos_v = Vec::with_capacity(2);
+        let mut shapes_v = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let sv = c.CreateShapeVisual()?;
+            sv.SetOpacity(0.0)?;
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            let sh = c.CreateSpriteShapeWithGeometry(&geo)?;
+            sh.SetStrokeThickness(1.3)?;
+            sv.Shapes()?.Append(&sh)?;
+            visual.Children()?.InsertAtTop(&sv)?;
+            rings_v.push(sv);
+            geos_v.push(geo);
+            shapes_v.push(sh);
+        }
+        Ok(Self {
+            visual,
+            rings: rings_v.try_into().expect("2 rings"),
+            geos: geos_v.try_into().expect("2 geos"),
+            shapes: shapes_v.try_into().expect("2 shapes"),
+        })
+    }
+
+    /// Fire a serene, one-shot concentric expanding glass halo around card rect `card_px`
+    /// (in physical pixels) with corner radius `rad_px` and DPI `scale`.
+    /// Does nothing (0% GPU/CPU) if `reduced` is `true`.
+    pub fn trigger(&self, gfx: &Gfx, card_px: Rect, rad_px: f32, scale_dpi: f32, accent: Color, reduced: bool) -> Result<()> {
+        if reduced || card_px.w <= 4.0 || card_px.h <= 4.0 {
+            return self.stop();
+        }
+        let k = scale_dpi.clamp(1.0, 3.0);
+        let pad = (Self::PAD_DIP * k).round();
+        let box_w = card_px.w + pad * 2.0;
+        let box_h = card_px.h + pad * 2.0;
+        self.visual.SetOffset(v3(card_px.x - pad, card_px.y - pad))?;
+        self.visual.SetSize(v2(box_w, box_h))?;
+
+        let c = &gfx.compositor;
+        let ease = c.CreateCubicBezierEasingFunction(v2(0.16, 0.88), v2(0.32, 1.0))?;
+        let target_sx = ((card_px.w + pad * 1.85) / card_px.w).clamp(1.06, 1.38);
+        let target_sy = ((card_px.h + pad * 1.85) / card_px.h).clamp(1.12, 1.72);
+        let corner = rad_px.clamp(0.0, card_px.w.min(card_px.h) * 0.5);
+
+        let configs = [(0u64, 980u64, 0.36f32, 1.35 * k), (190, 1020, 0.24, 1.05 * k)];
+        for (i, &(delay_ms, dur_ms, peak_a, stroke_px)) in configs.iter().enumerate() {
+            let sv = &self.rings[i];
+            let geo = &self.geos[i];
+            let sh = &self.shapes[i];
+            sv.SetSize(v2(box_w, box_h))?;
+            sv.SetCenterPoint(v3(box_w * 0.5, box_h * 0.5))?;
+            geo.SetOffset(v2(pad, pad))?;
+            geo.SetSize(v2(card_px.w, card_px.h))?;
+            geo.SetCornerRadius(v2(corner, corner))?;
+            sh.SetStrokeThickness(stroke_px.max(1.0))?;
+            sh.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent))?)?;
+
+            let dur = span(Duration::from_millis(dur_ms));
+            let delay = span(Duration::from_millis(delay_ms));
+
+            for (prop, end_s) in [(h!("Scale.X"), target_sx), (h!("Scale.Y"), target_sy)] {
+                let sc = c.CreateScalarKeyFrameAnimation()?;
+                sc.InsertKeyFrame(0.0, 1.0)?;
+                sc.InsertKeyFrameWithEasingFunction(1.0, end_s, &ease)?;
+                sc.SetDuration(dur)?;
+                if delay_ms > 0 {
+                    sc.SetDelayTime(delay)?;
+                    sc.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+                }
+                sv.StartAnimation(prop, &sc)?;
+            }
+
+            let op = c.CreateScalarKeyFrameAnimation()?;
+            op.InsertKeyFrame(0.0, 0.0)?;
+            op.InsertKeyFrame(0.14, (accent.a * peak_a).clamp(0.0, 1.0))?;
+            op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+            op.SetDuration(dur)?;
+            if delay_ms > 0 {
+                op.SetDelayTime(delay)?;
+                op.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+            }
+            sv.StartAnimation(h!("Opacity"), &op)?;
+        }
+        Ok(())
+    }
+
+    /// Stop both halo animations immediately and hide (`0%` GPU/CPU wakeups).
+    pub fn stop(&self) -> Result<()> {
+        for sv in &self.rings {
+            let _ = sv.StopAnimation(h!("Scale.X"));
+            let _ = sv.StopAnimation(h!("Scale.Y"));
+            let _ = sv.StopAnimation(h!("Opacity"));
+            sv.SetOpacity(0.0)?;
+        }
+        Ok(())
+    }
+}
+
 /// Zero-CPU GPU-composited Do Not Disturb Moon button with smooth interior crescent fill/empty
 /// animation and gentle tilt + bounce — **ZERO white background circle**.
 ///
@@ -2645,7 +2794,10 @@ mod tests {
 
         // Authentic multi-color vector Brand icons (AI, Vault & Mail) render crisp non-empty
         // pixels at both tiny bar-island scale (14 DIP) and full panel-card scale (32 DIP).
-        assert_eq!(crate::brands::Brand::ALL.len(), 16);
+        assert_eq!(crate::brands::Brand::ALL.len(), 17);
+        assert_eq!(crate::brands::Brand::from_name("Proton Mail"), crate::brands::Brand::ProtonMail);
+        assert_eq!(crate::brands::Brand::from_name("Proton Bridge"), crate::brands::Brand::ProtonMail);
+        assert_eq!(crate::brands::Brand::from_name("Proton Pass"), crate::brands::Brand::ProtonPass);
         for &brand in crate::brands::Brand::ALL {
             assert_eq!(crate::brands::Brand::from_name(brand.name()), brand);
             let _accent = crate::brands::brand_color(brand);
@@ -2659,6 +2811,16 @@ mod tests {
                 );
             }
         }
+
+        // Notification SoftPulse (both D2D phase helper & zero-CPU GPU SpriteVisual halo).
+        let px_pulse = gfx.offscreen(440, 150, 1.5, |p| {
+            draw_soft_pulse_ring(p, rect(36.0, 32.0, 220.0, 52.0), 18.0, 0.42, pal.accent);
+        }).unwrap();
+        assert!(px_pulse.as_chunks::<4>().0.iter().any(|b| b[3] > 10), "draw_soft_pulse_ring produced empty output");
+        let pulse = SoftPulse::new(&gfx).unwrap();
+        pulse.trigger(&gfx, rect(40.0, 40.0, 320.0, 82.0), 20.0, 1.5, pal.accent, false).unwrap();
+        pulse.trigger(&gfx, rect(40.0, 40.0, 320.0, 82.0), 20.0, 1.5, pal.accent, true).unwrap();
+        pulse.stop().unwrap();
 
         // AI working comet arc + thinking dots (both D2D phase helpers & zero-CPU GPU visuals).
         let px_ai_fx = gfx.offscreen(140, 48, 1.5, |p| {
@@ -2753,7 +2915,7 @@ mod tests {
         }
 
         // EVERY rounded Coolicons vector icon in the entire catalog renders crisp non-empty pixels.
-        assert!(crate::icons::ALL_GLYPHS.len() >= 203);
+        assert!(crate::icons::ALL_GLYPHS.len() >= 206);
         for &ch in crate::icons::ALL_GLYPHS {
             let px = gfx.offscreen(32, 32, 1.0, |p| {
                 assert!(crate::icons::draw(p, ch, rect(0.0, 0.0, 32.0, 32.0), 20.0, Color::WHITE), "glyph U+{:04X}", ch as u32);

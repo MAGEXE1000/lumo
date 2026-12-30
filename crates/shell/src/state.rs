@@ -3,7 +3,7 @@ use lumo_compose::Bitmap;
 use lumo_core::agents::{Agent, Phase};
 use lumo_core::color::{Color, ColorTheme, Palette};
 use lumo_core::config::{
-    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, Config, Island, MusicStyle, NotifyAnchor, PanelStyle, ShortcutCmd, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
+    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, Config, CursorStyle, FloatEdge, Island, MusicStyle, NotifyAnchor, PanelStyle, ShortcutCmd, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
 };
 use lumo_core::date::{minutes, Date};
 use lumo_core::edit::TextBox;
@@ -88,6 +88,8 @@ pub enum What {
     Weather,
     /// The windows of one app.
     Windows(String),
+    /// Floating popup card for one taskbar app group (`cfg.bar.bar_groups`).
+    BarGroup(String),
     /// One of them, taken from there by the pointer.
     Carried(isize),
     Menu(Menu),
@@ -115,6 +117,9 @@ pub enum Menu {
     StartGroupApp(String, String),
     /// Right-click context menu for a Start menu app group/folder (`Open`, `Rename group`, `Ungroup all`).
     StartGroup(String),
+    /// Right-click context menu for a taskbar app group (`Open`, `Pick what goes in`, `Ungroup`).
+    #[allow(dead_code)]
+    BarGroup(String),
     /// Asks first: many uninstallers do not.
     Uninstall(String),
     File(String),
@@ -139,6 +144,7 @@ pub enum Page {
     Panels,
     Bar,
     Wallpaper,
+    Cursors,
     Music,
     Home,
     Search,
@@ -152,13 +158,18 @@ pub enum Page {
     Privacy,
     About,
 }
+/// Convenience alias matching `SettingsTab::Cursors` / `Page::Cursors`.
+#[allow(dead_code)]
+pub type SettingsTab = Page;
+
 impl Page {
-    pub const ALL: [Page; 17] = [
+    pub const ALL: [Page; 18] = [
         Page::General,
         Page::Look,
         Page::Panels,
         Page::Bar,
         Page::Wallpaper,
+        Page::Cursors,
         Page::Music,
         Page::Home,
         Page::Search,
@@ -175,7 +186,7 @@ impl Page {
     /// Grouped v4 Personalize sidebar order (all real functional pages).
     pub const PERSONALIZE_GROUPS: &'static [(&'static str, &'static [Page])] = &[
         ("", &[Page::General]),
-        ("STYLE", &[Page::Look, Page::Panels, Page::Bar, Page::Wallpaper]),
+        ("STYLE", &[Page::Look, Page::Panels, Page::Bar, Page::Wallpaper, Page::Cursors]),
         ("FEATURES", &[Page::Music, Page::Alerts, Page::Windows, Page::Everyday, Page::Keys]),
         ("THIS PC", &[Page::Gaming, Page::Privacy, Page::About]),
     ];
@@ -257,6 +268,8 @@ pub enum Field {
     VaultApiSecret,
     /// Custom preset name input inside `What::Voice`.
     VoicePresetName,
+    /// Inline rename input for a taskbar app group inside `What::BarGroup`.
+    BarGroupName,
 }
 
 /// Top-level screen inside the compact Coda Voice Mixer (`What::Voice`).
@@ -266,6 +279,32 @@ pub enum VoicePage {
     #[default]
     Mixer,
     Fx,
+}
+
+/// Swipeable slide inside `VoicePage::Mixer` (`Input` mic fader <-> `Outputs` A1/A2/B1/B2 buses).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum VoiceMixerSlide {
+    #[default]
+    Input,
+    Outputs,
+}
+impl VoiceMixerSlide {
+    #[allow(dead_code)]
+    pub const ALL: [VoiceMixerSlide; 2] = [VoiceMixerSlide::Input, VoiceMixerSlide::Outputs];
+}
+
+/// Active mode inside the unified Calculator & Unit Converter panel (`What::Calc`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum CalcMode {
+    #[default]
+    Calc,
+    Convert,
+}
+impl CalcMode {
+    #[allow(dead_code)]
+    pub const ALL: [CalcMode; 2] = [CalcMode::Calc, CalcMode::Convert];
 }
 
 /// Active FX rack tab inside `VoicePage::Fx`.
@@ -304,6 +343,7 @@ pub struct VoiceState {
     pub routable_apps: Vec<os::voice::RoutableApp>,
     pub meters: os::voice::VoiceMeters,
     pub page: VoicePage,
+    pub mixer_slide: VoiceMixerSlide,
     pub section: VoiceTab,
     pub creating_preset: bool,
     pub error: Option<String>,
@@ -1004,6 +1044,8 @@ pub enum Act {
     VoiceRestoreDefaultPresets,
     /// Switch between main Coda Mixer (`VoicePage::Mixer`) and FX Rack (`VoicePage::Fx`).
     VoiceSetPage(VoicePage),
+    /// Switch horizontal mixer slide (`Input` mic fader <-> `Outputs` A1/A2/B1/B2 routing).
+    VoiceSetMixerSlide(VoiceMixerSlide),
     /// Switch Voice Mixer FX Rack tab (`Dynamics`, `Tone`, `Effects`).
     VoiceSetTab(VoiceTab),
     /// Apply a live DSP tweak to `cfg.voice.dsp`, push lock-free `engine.update_from_core`, and debounce-save.
@@ -1056,6 +1098,34 @@ pub enum Act {
     ShortcutClear(ShortcutCmd),
     /// Reset all customizable 2-key global shortcuts back to `Ctrl+F5..F12` defaults.
     ShortcutResetAll,
+    /// Open or toggle a taskbar app group (`Popup` card or `Inline` expansion per `cfg.bar.group_open`).
+    BarGroupOpen(String),
+    /// Enter (`Some(gid)`) or leave (`None`) `"Pick what goes in"` app-picker mode for a taskbar group.
+    BarGroupEdit(Option<String>),
+    /// Add or remove an app inside a taskbar app group `(group_id, app_id)`.
+    BarGroupToggleApp(String, String),
+    /// Ungroup a taskbar app group back into individual icons.
+    BarGroupUngroup(String),
+    /// Create or join a taskbar app group from `(dragged_app_id, target_app_or_group_id)`.
+    BarGroupCreate(String, String),
+    /// Rename a taskbar app group `(group_id, name)`.
+    BarGroupRename(String, String),
+    /// Place an individual bar island on the Top or Bottom screen edge (`cfg.bar.island_edges`).
+    SetIslandEdge(Island, FloatEdge),
+    /// Toggle pin state on a persistent clipboard item and flush `clipboard.json` immediately.
+    ClipTogglePin(u64),
+    /// Hide or unhide a background tray app key inside `cfg.bar.hidden_tray`.
+    TrayToggleHide(String),
+    /// Reveal all hidden background tray apps (`cfg.bar.hidden_tray.clear()`).
+    TrayShowAllHidden,
+    /// Open the executable folder of a background tray app (`tray::open_tray_app_location`).
+    TrayOpenLocation(usize),
+    /// Switch unified `What::Calc` between Calculator and Unit Converter tabs.
+    CalcSetMode(CalcMode),
+    /// Apply a custom animated cursor theme (or restore `CursorStyle::System`).
+    SetCursorStyle(CursorStyle),
+    /// Toggle the `"Cursor problem"` DWM/visibility fix on `cfg.cursors.cursor_problem`.
+    ToggleCursorProblem,
     ColorPicker,
     Quit,
     RestartExplorer,
@@ -1812,6 +1882,24 @@ pub struct State {
     pub start_editing: bool,
     /// ID of the currently expanded Start menu app group/folder (`None` = top-level grid).
     pub open_group: Option<String>,
+    /// Hovered target app/group ID on `Island::Apps` while dragging a taskbar app (`Grab::App`).
+    pub group_drop_target: Option<String>,
+    /// Currently expanded taskbar app group when `cfg.bar.group_open == GroupOpen::Inline`.
+    pub expanded_bar_group: Option<String>,
+    /// Currently editing (`"Pick what goes in"`) taskbar app group ID.
+    pub editing_bar_group: Option<String>,
+    /// Background tray app key currently being dragged inside `What::Background`.
+    pub tray_drag_key: Option<String>,
+    /// True while dragging a background tray app over the Hidden drop zone.
+    pub tray_drag_over_hidden: bool,
+    /// Recorded local DIP rect of the "Hidden apps" drop zone inside `What::Background`.
+    pub tray_hidden_rect: RefCell<Option<Rect>>,
+    /// Active mode inside unified `What::Calc` (`Calc` vs `Convert`).
+    pub calc_mode: CalcMode,
+    /// True when Proton Mail Bridge (`127.0.0.1:1143`) was detected locally during Mail setup.
+    pub proton_bridge_detected: bool,
+    /// Per-app launch debounce timestamps (`2.2 s`) so repeated clicks never spawn duplicate copies.
+    pub last_launch: HashMap<String, Instant>,
     /// Active drag-to-reorder / drag-to-stack state inside `What::Start`.
     pub start_drag: Option<StartDrag>,
     /// Active Start group/tile merge/open pop confirmation (`(group_or_app_id, expires_at)`).
@@ -2042,6 +2130,15 @@ impl State {
             start_all_apps: false,
             start_editing: false,
             open_group: None,
+            group_drop_target: None,
+            expanded_bar_group: None,
+            editing_bar_group: None,
+            tray_drag_key: None,
+            tray_drag_over_hidden: false,
+            tray_hidden_rect: RefCell::new(None),
+            calc_mode: CalcMode::Calc,
+            proton_bridge_detected: false,
+            last_launch: HashMap::new(),
             start_drag: None,
             group_pop: None,
             group_pop_seq: 0,
@@ -2272,7 +2369,7 @@ impl State {
     /// Map any surface `What` to the configurable `ThemePart` that styles it.
     pub fn part_of(w: &What) -> ThemePart {
         match w {
-            What::Island(_) => ThemePart::Bar,
+            What::Island(_) | What::BarGroup(_) => ThemePart::Bar,
             What::Start => ThemePart::Start,
             What::Quick(_) | What::Background => ThemePart::Quick,
             What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Voice | What::Shot | What::Code => ThemePart::Home,
@@ -2405,6 +2502,23 @@ impl State {
     }
     pub fn group_by_id(&self, id: &str) -> Option<&AppGroup> {
         self.cfg.bar.start_groups.iter().find(|g| g.id == id)
+    }
+    /// Stable key for a background tray icon (`tray::tray_app_key`, falling back to `pin_key`)
+    /// used to persist hidden background apps in `cfg.bar.hidden_tray`.
+    pub fn tray_key_for(&self, idx: usize) -> String {
+        let Some(icon) = self.tray.get(idx) else { return String::new() };
+        let exe = self
+            .background
+            .iter()
+            .find(|b| b.tray_index == idx)
+            .map(|b| b.exe.as_str())
+            .unwrap_or("");
+        let key = os::tray::tray_app_key(&icon.tip, exe);
+        if !key.is_empty() {
+            key
+        } else {
+            icon.pin_key.clone()
+        }
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
@@ -2587,6 +2701,7 @@ impl State {
             "icloud" => Some(os::mail::Provider::ICloud),
             "yahoo" => Some(os::mail::Provider::Yahoo),
             "fastmail" => Some(os::mail::Provider::Fastmail),
+            "proton" => Some(os::mail::Provider::Proton),
             "custom" => Some(os::mail::Provider::Custom),
             _ => None,
         };

@@ -49,6 +49,7 @@ fn provider_brand(p: Provider) -> MailBrand {
         Provider::ICloud => MailBrand::ICloud,
         Provider::Yahoo => MailBrand::Yahoo,
         Provider::Fastmail => MailBrand::Fastmail,
+        Provider::Proton => MailBrand::Imap,
         Provider::Custom => MailBrand::Imap,
     }
 }
@@ -270,6 +271,7 @@ fn draw_hero(ui: &Ui, card: Rect, focus: Option<Provider>, title: &str, subtitle
                 Provider::ICloud => (MailBrand::Outlook, MailBrand::Gmail),
                 Provider::Yahoo => (MailBrand::Gmail, MailBrand::Outlook),
                 Provider::Fastmail => (MailBrand::Gmail, MailBrand::ICloud),
+                Provider::Proton => (MailBrand::Gmail, MailBrand::ICloud),
                 Provider::Custom => (MailBrand::Gmail, MailBrand::Outlook),
                 Provider::Gmail => (MailBrand::Outlook, MailBrand::ICloud),
             };
@@ -366,30 +368,50 @@ fn draw_setup(ui: &mut Ui, mut a: Rect, accounts: &[lumo_platform::mail::Account
     );
     a.cut_top(10.0);
 
-    // 3×2 Provider selector chips with authentic vector brand emblems.
-    let grid: [[(Provider, &str); 3]; 2] = [
-        [(Provider::Gmail, "Gmail"), (Provider::Outlook, "Outlook"), (Provider::ICloud, "iCloud")],
-        [(Provider::Yahoo, "Yahoo"), (Provider::Fastmail, "Fastmail"), (Provider::Custom, "IMAP")],
+    // 3×2 + Proton Mail provider selector chips with authentic vector brand emblems.
+    let grid: [&[(Provider, &str)]; 2] = [
+        &[(Provider::Gmail, "Gmail"), (Provider::Outlook, "Outlook"), (Provider::ICloud, "iCloud"), (Provider::Proton, "Proton")],
+        &[(Provider::Yahoo, "Yahoo"), (Provider::Fastmail, "Fastmail"), (Provider::Custom, "IMAP")],
     ];
     let sel_bg = if c.dark { c.accent.mix(rgb(0x0d1117), 0.72) } else { c.accent.alpha(0.16) };
     for (ri, row_items) in grid.iter().enumerate() {
         let row = a.cut_top(35.0);
-        for ((p_kind, lbl), cell) in row_items.iter().zip(row.columns(3, 6.0)) {
+        for ((p_kind, lbl), cell) in row_items.iter().zip(row.columns(row_items.len(), 6.0)) {
             let on = (*p_kind == Provider::Custom && st.mail.custom_imap) || (!st.mail.custom_imap && prov == *p_kind);
             let rad = 11.0;
             ui.p.fill(cell, rad, if on { sel_bg } else { c.card });
             if on {
                 ui.p.stroke(cell, rad, 1.3, c.accent.alpha(0.65));
             }
-            let mut ci = cell.inset(9.0, 0.0);
-            draw_provider_badge(ui.p, provider_brand(*p_kind), ci.cut_left(20.0).center(19.0, 19.0), true);
-            ci.cut_left(7.0);
-            ui.text(lbl, ci, 12.5, if on { 700 } else { 600 }, if on { c.text } else { c.dim });
+            let mut ci = cell.inset(7.0, 0.0);
+            if *p_kind == Provider::Proton {
+                draw_brand(ui.p, ci.cut_left(18.0).center(17.0, 17.0), Brand::ProtonMail);
+            } else {
+                draw_provider_badge(ui.p, provider_brand(*p_kind), ci.cut_left(18.0).center(17.0, 17.0), true);
+            }
+            ci.cut_left(5.0);
+            ui.text(lbl, ci, 11.8, if on { 700 } else { 600 }, if on { c.text } else { c.dim });
             ui.spot(cell, lbl, rad, Act::MailProvider(*p_kind)).role = Role::Radio(on);
         }
         if ri == 0 {
             a.cut_top(6.0);
         }
+    }
+    if prov == Provider::Proton {
+        a.cut_top(6.0);
+        let note = a.cut_top(22.0);
+        let bridge_txt = if st.proton_bridge_detected {
+            tr("Proton Mail Bridge detected (127.0.0.1:1143)")
+        } else {
+            tr("Requires Proton Mail Bridge running on 127.0.0.1:1143")
+        };
+        ui.text(
+            &super::ai::fit_line(ui, bridge_txt, note.w - 8.0, 11.2, 600),
+            note.inset(4.0, 0.0),
+            11.2,
+            600,
+            if st.proton_bridge_detected { c.good } else { c.dim },
+        );
     }
     a.cut_top(10.0);
 
@@ -562,6 +584,7 @@ fn draw_inbox(ui: &mut Ui, mut a: Rect, c: lumo_core::color::Palette) {
                 Provider::ICloud => Brand::ICloud,
                 Provider::Yahoo => Brand::Yahoo,
                 Provider::Fastmail => Brand::Fastmail,
+                Provider::Proton => Brand::ProtonMail,
                 Provider::Custom => Brand::Custom,
             };
             let w = (14.0 + 5.0 + ui.p.measure(&lbl, 11.2, 700).ceil() + 16.0).min(rem).min(138.0);

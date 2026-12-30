@@ -98,10 +98,10 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
     });
 }
 fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
-    let mut told = 0;
+    let mut told = 0u64;
     let part = |n: usize| {
         let p = (n as u64 * 100 / r.size.max(1)).min(100);
-        if p >= told + 2 {
+        if p == 100 || p >= told + 2 {
             told = p;
             link.send(Msg::Fetched(p as f32 / 100.0));
         }
@@ -113,6 +113,9 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
         }
         b => b.map_err(|e| e.message())?,
     };
+    if told < 100 {
+        link.send(Msg::Fetched(1.0));
+    }
     if b.len() as u64 != r.size || sha256(&b) != r.sum {
         return Err(tr("What arrived is not what was published").into());
     }

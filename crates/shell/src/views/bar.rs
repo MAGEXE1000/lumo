@@ -874,18 +874,133 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     };
     let active_tile = if c.dark { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.075) };
     let tasks = st.tasks_on(ctx.monitor);
-    let n = tasks.len().min(ctx.apps);
-    for t in &tasks[..n] {
+    // Partition tasks into top-level bar slots: BarGroup 2×2 folder tiles (or expanded inline members)
+    // + loose ungrouped apps, preserving order.
+    let mut emitted_groups: Vec<&str> = Vec::new();
+    let mut slots_drawn = 0usize;
+    let mut any_overflow = false;
+    let mut overflow_alert = false;
+
+    for t in &tasks {
+        if let Some(grp) = st.cfg.bar.group_for_app(&t.id) {
+            if emitted_groups.contains(&grp.id.as_str()) {
+                continue;
+            }
+            emitted_groups.push(grp.id.as_str());
+            let expanded = st.cfg.bar.group_open == lumo_core::config::GroupOpen::Inline
+                && st.expanded_bar_group.as_deref() == Some(grp.id.as_str());
+
+            if expanded {
+                // Smooth inline unfolded group capsule inside `Island::Apps`.
+                let members: Vec<String> = grp.apps.clone();
+                if slots_drawn + members.len() > ctx.apps {
+                    any_overflow = true;
+                    continue;
+                }
+                let grp_w = (members.len() as f32 * a_slot) + 28.0;
+                let gid_outer = grp.id.clone();
+                let gname = if grp.name.trim().is_empty() { tr("Group").to_string() } else { grp.name.clone() };
+                f.add(grp_w, |ui, r| {
+                    let cap = r.center(grp_w - 4.0, hit_h);
+                    ui.p.fill(cap, hit_r + 2.0, c.card);
+                    ui.p.stroke(cap, hit_r + 2.0, 1.0, c.accent.alpha(0.45));
+                    let mut inner = cap.inset(4.0, 0.0);
+                    let fold_r = inner.cut_left(22.0).center(20.0, 20.0);
+                    ui.p.icon(g::LEFT, fold_r, 12.5, c.dim);
+                    ui.spot(fold_r, &gname, 10.0, Act::BarGroupOpen(gid_outer.clone())).tip = Some(gname.clone());
+                    for app_id in &members {
+                        let cell = inner.cut_left(a_slot);
+                        let aname = st.app_name(app_id);
+                        let m_task = tasks.iter().find(|x| x.id == *app_id);
+                        let on = m_task.is_some_and(|x| x.windows.contains(&st.active));
+                        if on {
+                            ui.p.fill(cell.inset(2.0, 3.0), hit_r - 1.0, active_tile);
+                        }
+                        let s = ui.spot(cell, &aname, hit_r - 1.0, Act::App(app_id.clone()));
+                        s.alt = Act::Open(What::Menu(Menu::App(app_id.clone())));
+                        s.tip = Some(aname.clone());
+                        s.drag = Some(app_id.clone());
+                        s.pic = s.drag.clone();
+                        let ir = rect(cell.cx() - icon / 2.0, cell.cy() - icon / 2.0 - 1.5, icon, icon);
+                        let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
+                        let draw = match ui.st.icon(key) {
+                            Some(b) => Drawn::Icon(b, 1.0),
+                            None => Drawn::Letter(aname),
+                        };
+                        ui.out.sprites.push(Sprite { key: app_id.clone(), r: ir, draw, magnify: true, delay_ms: 0 });
+                    }
+                });
+                slots_drawn += members.len();
+            } else {
+                if slots_drawn >= ctx.apps {
+                    any_overflow = true;
+                    continue;
+                }
+                let gid = grp.id.clone();
+                let gname = if grp.name.trim().is_empty() { tr("Group").to_string() } else { grp.name.clone() };
+                let member_ids: Vec<String> = grp.apps.iter().take(4).cloned().collect();
+                let any_active = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && x.windows.contains(&st.active)));
+                let any_running = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && !x.windows.is_empty()));
+                let drop_here = st.group_drop_target.as_deref().is_some_and(|tgt| tgt == grp.id || grp.apps.iter().any(|id| id == tgt));
+                f.add(a_slot, |ui, r| {
+                    let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
+                    let box_s = (icon + 5.0).clamp(24.0, hit_h - 6.0);
+                    let box_r = rect(r.cx() - box_s / 2.0, r.cy() - box_s / 2.0 - 1.0, box_s, box_s);
+                    ui.p.fill(box_r, 8.0, if any_active { active_tile } else { c.well });
+                    ui.p.stroke(box_r, 8.0, if drop_here { 1.6 } else { 1.0 }, if drop_here { c.accent } else { c.line });
+                    // Crisp 2×2 mini-icon grid inside the folder tile.
+                    let pad = 3.0;
+                    let gap = 2.0;
+                    let mini = ((box_s - pad * 2.0 - gap) / 2.0).max(6.0);
+                    for (idx, mid) in member_ids.iter().enumerate() {
+                        let col = (idx % 2) as f32;
+                        let row = (idx / 2) as f32;
+                        let mr = rect(box_r.x + pad + col * (mini + gap), box_r.y + pad + row * (mini + gap), mini, mini);
+                        let key = st.cfg.bar.icons.get(mid).unwrap_or(mid);
+                        ui.picture(&IconRef::App(key.clone()), mr);
+                    }
+                    let s = ui.spot(hit, &gname, hit_r, Act::BarGroupOpen(gid.clone()));
+                    s.alt = Act::Open(What::Menu(Menu::BarGroup(gid.clone())));
+                    s.tip = Some(gname.clone());
+                    s.drag = Some(format!("group:{gid}"));
+                    if any_running {
+                        let w = if any_active { 14.0 } else { 6.0 };
+                        ui.out.sprites.push(Sprite {
+                            key: format!("dot:grp:{gid}"),
+                            r: rect(r.cx() - w / 2.0, r.bottom() - 4.8, w, 2.8),
+                            draw: Drawn::Dot(if any_active { active_dot } else { c.faint }),
+                            magnify: false,
+                            delay_ms: 0,
+                        });
+                    }
+                });
+                slots_drawn += 1;
+            }
+            continue;
+        }
+
+        if slots_drawn >= ctx.apps {
+            any_overflow = true;
+            if st.alert(t) {
+                overflow_alert = true;
+            }
+            continue;
+        }
+        slots_drawn += 1;
         f.add(a_slot, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
+            let drop_here = st.group_drop_target.as_deref() == Some(t.id.as_str());
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
             let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
             let dom_col = (c.color_theme != lumo_core::color::ColorTheme::Monochrome)
                 .then(|| st.icon_color_for_app(&t.id))
                 .flatten();
-            if on {
+            if drop_here {
+                ui.p.fill(hit, hit_r, c.accent.alpha(if c.dark { 0.20 } else { 0.14 }));
+                ui.p.stroke(hit, hit_r, 1.5, c.accent);
+            } else if on {
                 let tile_col = dom_col.map_or(active_tile, |col| col.alpha(if c.dark { 0.22 } else { 0.14 }));
                 ui.p.fill(hit, hit_r, tile_col);
             }
@@ -930,10 +1045,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             }
         });
     }
-    if n < tasks.len() {
+    if any_overflow {
         f.add(a_slot, |ui, r| {
-            let alert = tasks[n..].iter().any(|t| st.alert(t));
-            ui.p.icon(g::MORE, r, 15.0, if alert { c.warn } else { c.dim });
+            ui.p.icon(g::MORE, r, 15.0, if overflow_alert { c.warn } else { c.dim });
             ui.spot(r.center((a_slot - 2.0).max(28.0), hit_h), tr("More apps"), hit_r, Act::Toggle(What::Widget(Island::Apps)));
         });
     }

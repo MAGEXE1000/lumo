@@ -204,8 +204,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_SYSCOMMAND => return LRESULT(0),
             WM_CLOSE => {
-                // Synchronously restore the Windows taskbar before signaling clean exit so Task Manager
-                // "End task" never escalates to TerminateProcess or leaves the taskbar hidden!
+                // Synchronously restore the Windows taskbar & system cursors before signaling clean exit so Task Manager
+                // "End task" never escalates to TerminateProcess or leaves the taskbar/cursors altered!
+                lumo_platform::cursors::restore_if_custom();
                 lumo_platform::taskbar::restore();
                 push(Ev::Call(Call::Quit));
                 return LRESULT(0);
@@ -276,7 +277,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Ending);
                 return LRESULT(1);
             }
-            WM_ENDSESSION if w.0 != 0 => lumo_platform::taskbar::give_back(std::time::Duration::from_secs(2)),
+            WM_ENDSESSION if w.0 != 0 => {
+                lumo_platform::cursors::restore_if_custom();
+                lumo_platform::taskbar::give_back(std::time::Duration::from_secs(2));
+            }
             WM_GETOBJECT => {
                 if let Some(r) = crate::uia::answer(h, w, l) {
                     return r;

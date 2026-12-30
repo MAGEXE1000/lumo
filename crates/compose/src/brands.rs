@@ -21,6 +21,7 @@ pub enum Brand {
     T3Code,
     Bitwarden,
     ProtonPass,
+    ProtonMail,
     Gmail,
     Outlook,
     ICloud,
@@ -41,6 +42,7 @@ impl Brand {
         Brand::T3Code,
         Brand::Bitwarden,
         Brand::ProtonPass,
+        Brand::ProtonMail,
         Brand::Gmail,
         Brand::Outlook,
         Brand::ICloud,
@@ -61,6 +63,7 @@ impl Brand {
             Self::T3Code => "T3 Code",
             Self::Bitwarden => "Bitwarden",
             Self::ProtonPass => "Proton Pass",
+            Self::ProtonMail => "Proton Mail",
             Self::Gmail => "Gmail",
             Self::Outlook => "Outlook",
             Self::ICloud => "iCloud",
@@ -91,6 +94,8 @@ impl Brand {
             Self::T3Code
         } else if low.contains("bitwarden") || low.contains("vaultwarden") {
             Self::Bitwarden
+        } else if low.contains("proton") && (low.contains("mail") || low.contains("bridge")) {
+            Self::ProtonMail
         } else if low.contains("proton") {
             Self::ProtonPass
         } else if low.contains("gmail") || low.contains("google") {
@@ -122,6 +127,7 @@ pub const fn brand_color(brand: Brand) -> Color {
         Brand::T3Code => rgb(0xe879f9),
         Brand::Bitwarden => rgb(0x175ddc),
         Brand::ProtonPass => rgb(0x6d4aff),
+        Brand::ProtonMail => rgb(0x6d4aff),
         Brand::Gmail => rgb(0xea4335),
         Brand::Outlook => rgb(0x0078d4),
         Brand::ICloud => rgb(0x2d9cff),
@@ -330,6 +336,23 @@ pub fn draw_brand(p: &Painter, r: Rect, brand: Brand) {
             // Crisp white keyhole emblem centered on the front shield
             p.circle(ox + 10.8 * u, oy + 12.0 * u, 2.2 * u, Color::WHITE);
             p.fill(rect(ox + 9.9 * u, oy + 12.6 * u, 1.8 * u, 3.6 * u), 0.9 * u, Color::WHITE);
+        }
+
+        // Proton Mail: authentic #6D4AFF -> #9B7BFF layered royal-violet envelope fold mark
+        Brand::ProtonMail => {
+            // Back rich Proton violet rounded envelope base
+            let env = rect(ox + 2.4 * u, oy + 4.4 * u, 19.2 * u, 15.2 * u);
+            p.fill_gradient(env, 3.6 * u, &[(0.0, rgb(0x6d4aff)), (1.0, rgb(0x4c2cd6))], false);
+            // Right deeper structural fold facet (signature Proton Mail asymmetric M-wing)
+            let right_fold = "M16.2 10.8L21.6 6.8V16.2C21.6 18.1 20.1 19.6 18.2 19.6H16.2V10.8Z";
+            p.svg_path(right_fold, ox, oy, u, None, Some(rgb(0x4121c9)));
+            // Bright luminous upper-left lavender/lilac flap sweeping into the center V
+            let top_flap = "M2.4 7.4C2.4 5.7 3.8 4.4 5.5 4.4H18.5C20.2 4.4 21.6 5.7 21.6 7.4L13.3 13.8C12.5 14.4 11.4 14.4 10.6 13.8L2.4 7.4Z";
+            p.svg_path(top_flap, ox, oy, u, None, Some(rgb(0x9b7bff)));
+            // Crisp specular white-lilac left wing highlight
+            let left_wing = "M2.4 7.4L10.6 13.8C11.4 14.4 12.4 14.4 13.2 13.8L16.2 11.5V19.6H5.8C3.9 19.6 2.4 18.1 2.4 16.2V7.4Z";
+            p.svg_path(left_wing, ox, oy, u, None, Some(rgb(0xc8b6ff).alpha(0.32)));
+            p.stroke(env, 3.6 * u, (0.8 * u).clamp(0.5, 1.4), Color::WHITE.alpha(0.22));
         }
 
         // Gmail: authentic 4-color M envelope mark (Blue left, Red V, Green right, Amber corner)

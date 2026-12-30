@@ -61,6 +61,22 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
+/// Load persistent clipboard history from `clipboard.json` (falling back seamlessly to legacy `stash.json`).
+pub fn load_stash() -> lumo_core::stash::Stash {
+    let primary = file("clipboard.json");
+    if primary.exists() {
+        lumo_core::store::load(&primary)
+    } else {
+        lumo_core::store::load(&file("stash.json"))
+    }
+}
+
+/// Persist clipboard history atomically to `clipboard.json`.
+#[allow(dead_code)]
+pub fn save_stash(stash: &lumo_core::stash::Stash) -> bool {
+    lumo_core::store::save(&file("clipboard.json"), stash).is_ok()
+}
+
 /// Brief re-capture guard so a stray duplicate `WM_CLIPBOARDUPDATE` immediately after deleting an
 /// item from Lumo Clipboard never resurrects that deleted item.
 const CLIP_DELETE_GUARD: Duration = Duration::from_millis(1500);
@@ -216,17 +232,37 @@ impl App {
         gone.retain(|p| !keep_paths.contains(p));
         self.forget_pictures(gone);
     }
-    /// Clear all unpinned clipboard items from `st.stash` cleanly in one step, arming 4.5s Undo.
+    /// Clear all unpinned clipboard items from `st.stash` cleanly in one step (or all items if only
+    /// pinned entries remain), arming 4.5s Undo.
     pub fn clear_clips(&mut self) {
         let now = Instant::now();
+        let has_unpinned = self.st.stash.items.iter().any(|i| !i.pinned);
         let mut removed_items = Vec::new();
-        for item in &self.st.stash.items {
-            if !item.pinned {
+        let mut gone = if has_unpinned {
+            for item in &self.st.stash.items {
+                if !item.pinned {
+                    self.clip_delete_guard.record(item.kind.clone(), now);
+                    removed_items.push(item.clone());
+                }
+            }
+            self.st.stash.clear_unpinned()
+        } else {
+            for item in &self.st.stash.items {
                 self.clip_delete_guard.record(item.kind.clone(), now);
                 removed_items.push(item.clone());
             }
-        }
-        let mut gone = self.st.stash.clear();
+            let all_imgs: Vec<String> = self
+                .st
+                .stash
+                .items
+                .drain(..)
+                .filter_map(|i| match i.kind {
+                    StashKind::Image(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            all_imgs
+        };
         self.st.clips_selecting = false;
         self.st.clips_selected.clear();
         if !removed_items.is_empty() {

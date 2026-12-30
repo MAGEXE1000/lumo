@@ -7,6 +7,7 @@ pub mod ai_accounts;
 pub mod apps;
 pub mod audio;
 pub mod clipboard;
+pub mod cursors;
 pub mod desktop;
 pub mod disk;
 pub mod drag;

@@ -418,7 +418,7 @@ impl App {
         st.habits = store::load(&file("habits.json"));
         st.active_note = st.quick_notes.first().map(|n| n.id);
         st.own = store::load(&file("events.json"));
-        st.stash = store::load(&file("stash.json"));
+        st.stash = crate::clips::load_stash();
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
@@ -523,6 +523,15 @@ impl App {
         a.tidy();
         if !run.hands_off && a.st.cfg.voice.enabled {
             a.start_voice_engine();
+        }
+        if !run.hands_off
+            && (a.st.cfg.cursors.style != lumo_core::config::CursorStyle::System || a.st.cfg.cursors.cursor_problem)
+        {
+            let pack = os::cursors::CursorPack::from_core(a.st.cfg.cursors.style);
+            let prob = a.st.cfg.cursors.cursor_problem;
+            util::thread("cursors-boot", move || {
+                let _ = os::cursors::apply_cursor_pack(pack, prob);
+            });
         }
         if a.st.stash.forget_codes() {
             a.unsaved.stash = true;
@@ -2047,6 +2056,10 @@ impl App {
                 self.st.vault.proton_cli_available = avail;
                 self.dirty |= topic::VIEW;
             }
+            Msg::ProtonBridge(avail) => {
+                self.st.proton_bridge_detected = avail;
+                self.dirty |= topic::MAIL | topic::VIEW;
+            }
             Msg::VaultSynced { account_id, res } => {
                 self.st.vault.syncing = false;
                 self.st.vault.last_activity = Instant::now();
@@ -2516,6 +2529,9 @@ impl App {
 
     /// Exchange pins that cannot be started for the apps they stand for, and deduplicate equivalent entries.
     fn mend_pins(&mut self) {
+        if self.st.apps.is_empty() {
+            return;
+        }
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| {
@@ -2980,6 +2996,13 @@ impl App {
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
+                // Ensure native Windows Start / Search overlay is never stuck open behind Lumo Start!
+                let fg = wins::foreground();
+                if fg != 0 && !self.game && wins::shell_overlay(fg) {
+                    unsafe {
+                        let _ = PostMessageW(Some(util::hwnd(fg)), WM_CANCELMODE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                    }
+                }
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected, self.st.search_selected) = (vec![], 0, 0);
                 self.st.start_page = 0;
@@ -3020,9 +3043,17 @@ impl App {
                 }
             }
             What::Calc => {
-                self.set_field(None);
+                if self.st.calc_mode == CalcMode::Convert {
+                    if self.st.draft(Field::Convert).trim().is_empty() {
+                        self.st.drafts.insert(Field::Convert, TextBox::new("1"));
+                    }
+                    self.set_field(Some(Field::Convert));
+                } else {
+                    self.set_field(None);
+                }
             }
             What::Convert => {
+                self.st.calc_mode = CalcMode::Convert;
                 if self.st.draft(Field::Convert).trim().is_empty() {
                     self.st.drafts.insert(Field::Convert, TextBox::new("1"));
                 }
@@ -3118,6 +3149,10 @@ impl App {
             }
             What::Mail => {
                 self.st.mail.error = None;
+                let link = self.link.clone();
+                util::thread("proton-bridge-probe", move || {
+                    link.send(Msg::ProtonBridge(os::mail::detect_proton_bridge()));
+                });
                 if self.st.mail_accounts().is_empty() {
                     self.st.mail.setup = true;
                     self.set_field(Some(Field::MailEmail));
@@ -3928,6 +3963,14 @@ impl App {
                 s.configure_lens(&self.st, self.motion);
             }
         }
+        if was.cursors != now.cursors && !self.run.hands_off {
+            let pack = os::cursors::CursorPack::from_core(now.cursors.style);
+            let prob = now.cursors.cursor_problem;
+            util::thread("cursors-apply", move || {
+                let _ = os::cursors::apply_cursor_pack(pack, prob);
+                let _ = os::cursors::apply_cursor_problem_fix(prob);
+            });
+        }
         // Narrow dirty invalidation masks on localized edits instead of forcing `topic::ALL`
         // across every bar island when only a single panel's settings changed.
         if was.look != now.look || was.general != now.general {
@@ -4001,7 +4044,7 @@ impl App {
         }
         if u.stash {
             match store::to_json_bytes(&st.stash) {
-                Ok(b) => batch.files.push((file("stash.json"), b)),
+                Ok(b) => batch.files.push((file("clipboard.json"), b)),
                 Err(_) => ok = false,
             }
         }
@@ -4041,7 +4084,7 @@ impl App {
             ok &= store::save(&file("events.json"), &st.own).is_ok();
         }
         if u.stash {
-            ok &= store::save(&file("stash.json"), &st.stash).is_ok();
+            ok &= store::save(&file("clipboard.json"), &st.stash).is_ok();
         }
         if u.screen {
             ok &= store::save(&file("screen.json"), &st.screen).is_ok();
@@ -4115,6 +4158,7 @@ impl App {
         self.screen_time();
         self.save_sync();
         os::mail::close_sessions();
+        os::cursors::restore_if_custom();
         if let Some(prev) = self.prev_min_anim.take() {
             let _ = wins::set_system_minimize_anim(prev);
         }
@@ -4737,6 +4781,7 @@ impl App {
                         os::mail::Provider::ICloud => "icloud",
                         os::mail::Provider::Yahoo => "yahoo",
                         os::mail::Provider::Fastmail => "fastmail",
+                        os::mail::Provider::Proton => "proton",
                         os::mail::Provider::Custom => "custom",
                     };
                     let entry = MailAccountCfg { email: acct.email.clone(), host: acct.host.clone(), port: acct.port, provider: prov.into() };

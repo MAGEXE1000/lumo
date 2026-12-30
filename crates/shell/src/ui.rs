@@ -3,7 +3,7 @@
 use crate::state::*;
 #[allow(unused_imports)]
 pub use lumo_compose::{
-    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, draw_storage_dot_matrix, Brand, Entrance, MailBrand, MatrixSegment,
+    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, draw_soft_pulse_ring, draw_storage_dot_matrix, Brand, Entrance, MailBrand, MatrixSegment,
 };
 use lumo_compose::{Align, Bitmap, Painter, TextStyle, Thumb};
 use lumo_core::color::{rgb, Color, Palette};
@@ -206,6 +206,12 @@ pub mod g {
     pub const EFFECTS_WAND: char = cg::EFFECTS_WAND;
     pub const HEADPHONES_OFF: char = cg::HEADPHONES_OFF;
     pub const HEADPHONES_MONITOR: char = cg::HEADPHONES_MONITOR;
+    // Rounded Coolicons v5 v14 glyphs (v0.8.0: Taskbar Groups, Voice Swipe, Cursors, Edit).
+    pub const UNGROUP: char = cg::UNGROUP;
+    pub const SWIPE_HINT: char = cg::SWIPE_HINT;
+    pub const HAND_POINTER: char = cg::HAND_POINTER;
+    pub const CURSOR_PTR: char = cg::CURSOR_PTR;
+    pub const PENCIL: char = cg::PENCIL;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

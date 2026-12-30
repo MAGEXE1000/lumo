@@ -204,8 +204,61 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "voice" => {
             seed_demo_voice(st, VoicePage::Mixer, VoiceTab::Dynamics);
+            st.voice.mixer_slide = VoiceMixerSlide::Input;
             What::Voice
         }
+        "voice-outputs" => {
+            seed_demo_voice(st, VoicePage::Mixer, VoiceTab::Dynamics);
+            st.voice.mixer_slide = VoiceMixerSlide::Outputs;
+            What::Voice
+        }
+        "bar-groups" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            st.cfg.bar.bar_groups = vec![lumo_core::config::BarGroup {
+                id: "dev-group".into(),
+                name: "Dev".into(),
+                apps: vec![
+                    "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
+                    "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                    "MSEdge".into(),
+                ],
+            }];
+            return Some(vec![]);
+        }
+        "bar-group-popup" => {
+            st.cfg.bar.bar_groups = vec![lumo_core::config::BarGroup {
+                id: "dev-group".into(),
+                name: "Dev".into(),
+                apps: vec![
+                    "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
+                    "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                    "MSEdge".into(),
+                ],
+            }];
+            What::BarGroup("dev-group".into())
+        }
+        "bar-split" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            st.cfg.bar.set_island_edge(Island::Clock, lumo_core::config::FloatEdge::Top);
+            st.cfg.bar.set_island_edge(Island::Status, lumo_core::config::FloatEdge::Top);
+            return Some(vec![]);
+        }
+        "start-center" => {
+            st.cfg.bar.center_start = true;
+            What::Start
+        }
+        "tray" => {
+            populate_demo_tray(st);
+            st.cfg.bar.hidden_tray = vec!["exe:mstsc".into()];
+            What::Background
+        }
+        "settings-cursors" => What::Settings(Page::Cursors),
         "voice-fx" => {
             seed_demo_voice(st, VoicePage::Fx, VoiceTab::Dynamics);
             What::Voice
@@ -1216,7 +1269,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
 fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let split_bar = list.is_empty() && st.cfg.bar.has_split_edges();
     let (w, h) = match list.first() {
+        None if split_bar => (1920.0, 280.0),
         None => (1920.0, (views::bar::pill_height(st) + layout::MARGIN * 2.0 + 30.0).max(130.0)),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
@@ -1231,9 +1286,12 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
         }
         match list.first() {
             None => {
+                if split_bar {
+                    ctx.h = h;
+                }
                 let all = layout::islands(st, sh, &mut ctx, None);
                 for (i, r) in all {
-                    let r = r.offset(0.0, h - ctx.h);
+                    let r = if split_bar { r } else { r.offset(0.0, h - ctx.h) };
                     let what = What::Island(i);
                     glass(p, st, r, views::radius(st, &what, r.h));
                     view(p, st, ctx, &what, r);

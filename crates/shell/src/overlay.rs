@@ -8,7 +8,7 @@ use crate::views;
 use crate::win;
 use lumo_compose::parts::{Frame, Lens};
 use lumo_compose::play::{self, Away, Carrier, Held};
-use lumo_compose::{Backdrop, Bitmap, ClipDrop, ClipDropKind, Gfx, GlassStyle, Layer, Shape, Thumb, Thumbs, WindowMorph};
+use lumo_compose::{Backdrop, Bitmap, ClipDrop, ClipDropKind, Gfx, GlassStyle, Layer, Shape, SoftPulse, Thumb, Thumbs, WindowMorph};
 use lumo_core::config::{Edge, Island};
 use lumo_core::{rect, Rect};
 use lumo_motion::Motion;
@@ -48,7 +48,7 @@ pub struct Cargo {
 
 /// Which island a panel grows out of, if it does.
 pub fn grows_from(st: &State, w: &What) -> Option<Island> {
-    if st.cfg.bar.floating_panels {
+    if st.cfg.bar.floating_panels || (matches!(w, What::Start) && st.cfg.bar.center_start) {
         None
     } else {
         panel_owner(st, w)
@@ -193,12 +193,15 @@ pub struct Overlay {
     thumbs_for: Vec<Thumb>,
     strip: Option<Strip>,
     strip_at: Option<Instant>,
+    clamped_once: bool,
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
     toast: Option<Surface>,
+    toast_pulse: Option<SoftPulse>,
+    last_toast_seq: u64,
     menu: Option<Surface>,
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
@@ -252,6 +255,10 @@ impl Overlay {
         let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
+        let toast_pulse = SoftPulse::new(gfx).ok();
+        if let Some(ref pulse) = toast_pulse {
+            let _ = panels.Children().and_then(|ch| ch.InsertAtBottom(&pulse.visual));
+        }
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -272,11 +279,14 @@ impl Overlay {
             thumbs_for: vec![],
             strip: None,
             strip_at: None,
+            clamped_once: false,
             bar: vec![],
             carriers: vec![],
             pop: None,
             sheet: None,
             toast: None,
+            toast_pulse,
+            last_toast_seq: 0,
             menu: None,
             tip: None,
             cargo: None,
@@ -393,11 +403,22 @@ impl Overlay {
         if !on {
             self.strip = None;
             self.strip_at = None;
+            self.clamped_once = false;
             return;
         }
         let height = (layout::strip(st) * self.scale).round() as i32;
-        self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, st.cfg.bar.edge == Edge::Top, height);
+        let top = st.cfg.bar.edge == Edge::Top;
+        self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, top, height);
         self.strip_at = Some(Instant::now());
+        if !self.clamped_once {
+            self.clamped_once = true;
+            let work = if top {
+                rect(self.m.x as f32, (self.m.y + height) as f32, self.m.w as f32, (self.m.h - height).max(100) as f32)
+            } else {
+                rect(self.m.x as f32, self.m.y as f32, self.m.w as f32, (self.m.h - height).max(100) as f32)
+            };
+            let _ = lumo_platform::wins::clamp_maximized_windows(self.m.id, work);
+        }
     }
     /// Re-apply the reserved strip if Explorer dropped it from this screen's work area.
     pub fn check_strip(&mut self, st: &State) {
@@ -421,6 +442,7 @@ impl Overlay {
     pub fn forget_strip(&mut self) {
         self.strip = None;
         self.strip_at = None;
+        self.clamped_once = false;
     }
 
     /// Bring everything on this screen in line with the state.
@@ -597,7 +619,8 @@ impl Overlay {
                         self.bar.push((*i, s));
                     }
                     None => {
-                        let anchor = if *i == Island::Activity { (0.0, edge.1) } else { edge };
+                        let island_edge = if st.cfg.bar.edge_for(*i) == Edge::Bottom { (0.5, 1.0) } else { (0.5, 0.0) };
+                        let anchor = if *i == Island::Activity { (0.0, island_edge.1) } else { island_edge };
                         let mut s = Surface::new(&cx, &self.style, size, &what, *r, anchor)?;
                         if *i == Island::Ai {
                             let pulse = st.ai_status.any_working
@@ -660,9 +683,11 @@ impl Overlay {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             let base = match &p.what {
                 w if in_the_middle(st, w) => layout::middle(cx.ctx, s),
+                What::Start if st.cfg.bar.center_start => layout::center_start(cx.ctx, s, layout::strip(st) + 14.0),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 14.0 } else { 8.0 }),
+                What::BarGroup(_) => layout::above(st, cx.ctx, p.from, s, 10.0),
                 w if st.cfg.bar.floating_panels && panel_owner(st, w).is_some() => layout::popover(st, cx.ctx, p.from, s),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             };
@@ -701,8 +726,15 @@ impl Overlay {
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
+                    let centered_start = matches!(p.what, What::Start) && st.cfg.bar.center_start;
                     let menu_from_bar = is_menu && (if bottom { p.from.y > self.ctx.h - layout::strip(st) - 8.0 } else { p.from.y < layout::strip(st) + 8.0 });
-                    let use_anchor = if is_menu && !menu_from_bar { (0.0, 0.0) } else { anchor };
+                    let use_anchor = if centered_start {
+                        (0.5, 0.5)
+                    } else if is_menu && !menu_from_bar {
+                        (0.0, 0.0)
+                    } else {
+                        anchor
+                    };
                     let s = Surface::new(&cx, &self.style, size, &p.what, r, use_anchor)?;
                     self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                     if is_menu {
@@ -820,6 +852,19 @@ impl Overlay {
                 let anchor = toast_anchor_of(r);
                 let _ = s.glass.set_anchor(anchor.0, anchor.1);
                 s.update_fluid(&cx, &What::Toast, r, dirty, motion.notify(), motion.morph_lag(), r.h >= s.rect.h)?;
+                if let Some(t) = st.active_toast() {
+                    if st.cfg.alerts.pulse && t.seq != self.last_toast_seq {
+                        self.last_toast_seq = t.seq;
+                        let accent = st.sender_color(&t.note).unwrap_or(st.pal.accent);
+                        if let Some(ref pulse) = self.toast_pulse {
+                            let _ = pulse.trigger(&self.gfx, px(r, self.scale), views::radius(st, &What::Toast, r.h) * self.scale, self.scale, accent, motion.reduced);
+                        }
+                    } else if !st.cfg.alerts.pulse {
+                        if let Some(ref pulse) = self.toast_pulse {
+                            let _ = pulse.stop();
+                        }
+                    }
+                }
             }
             (None, true) => {
                 let sz = views::size(st, &sh, cx.ctx, &What::Toast);
@@ -840,9 +885,22 @@ impl Overlay {
                     s.glass.corner_pop_in(dx, dy, motion.notify(), motion.popover())?;
                     self.toast = Some(s);
                 }
+                if let Some(t) = st.active_toast() {
+                    self.last_toast_seq = t.seq;
+                    if st.cfg.alerts.pulse {
+                        let accent = st.sender_color(&t.note).unwrap_or(st.pal.accent);
+                        if let Some(ref pulse) = self.toast_pulse {
+                            let _ = pulse.trigger(&self.gfx, px(r, self.scale), views::radius(st, &What::Toast, r.h) * self.scale, self.scale, accent, motion.reduced);
+                        }
+                    }
+                }
             }
             (Some(_), false) => {
                 let s = self.toast.take().unwrap();
+                self.last_toast_seq = 0;
+                if let Some(ref pulse) = self.toast_pulse {
+                    let _ = pulse.stop();
+                }
                 let anchor = toast_anchor_of(s.rect);
                 let _ = s.glass.set_anchor(anchor.0, anchor.1);
                 let (dx, dy) = corner_delta(s.rect);
@@ -1027,10 +1085,15 @@ impl Overlay {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
         if self.side != Side::Here && !self.kept_off {
-            // A thread at the edge brings the bar back.
+            // A thread at the edge brings the bar back (both edges when split Top + Bottom!).
             let strip = (2.0 * k).round().max(2.0) as i32;
-            let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
-            v.push((0, y, self.m.w, y + strip, 0));
+            if st.cfg.bar.has_split_edges() {
+                v.push((0, 0, self.m.w, strip, 0));
+                v.push((0, self.m.h - strip, self.m.w, self.m.h, 0));
+            } else {
+                let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
+                v.push((0, y, self.m.w, y + strip, 0));
+            }
         }
         let keep_live = st.cfg.alerts.keep_live_visible;
         let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0, keep_live) && matches!(b.1.what, What::Island(_))).map(|b| self.to_the_edge(st, b.0, b.1.rect)).collect();
@@ -1059,7 +1122,7 @@ impl Overlay {
     fn to_the_edge(&self, st: &State, i: Island, r: Rect) -> Rect {
         let corner = i == Island::ShowDesktop && r.right() > self.ctx.w - layout::MARGIN - 1.0;
         let r = if corner { rect(r.x, r.y, self.ctx.w - r.x, r.h) } else { r };
-        match st.cfg.bar.edge {
+        match st.cfg.bar.edge_for(i) {
             Edge::Bottom => rect(r.x, r.cy(), r.w, self.ctx.h - r.cy()),
             Edge::Top => rect(r.x, 0.0, r.w, r.cy()),
         }
@@ -1163,7 +1226,6 @@ impl Overlay {
         let (min_x, max_x) = list.iter().fold((f32::MAX, f32::MIN), |(a, b), l| (a.min(l.1.rect.x), b.max(l.1.rect.right())));
         let center_x = if self.alone || min_x >= max_x { self.ctx.w * 0.5 } else { (min_x + max_x) * 0.5 };
         let reach = 46.0;
-        let dy = if st.cfg.bar.edge == Edge::Bottom { reach } else { -reach } * self.scale;
         let dist = |r: Rect| if self.alone { 0.0 } else { (r.cx() - center_x).abs() };
         let max_dist = list.iter().map(|l| dist(l.1.rect)).fold(1.0f32, f32::max);
         let mut longest = Duration::ZERO;
@@ -1173,6 +1235,7 @@ impl Overlay {
             motion.popover().mul_f32(1.45).max(Duration::from_millis(240))
         };
         for (i, s, c, on) in list {
+            let dy = if st.cfg.bar.edge_for(i) == Edge::Bottom { reach } else { -reach } * self.scale;
             let d = dist(s.rect);
             let ratio = (d / max_dist).clamp(0.0, 1.0);
             // Subtle symmetrical bloom outward from center (never jarring wide shifts).
@@ -1258,7 +1321,7 @@ impl Overlay {
     /// An island rises subtly to meet the pointer (calm, poised hover — zero blue glow).
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
         let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };
-        let dy = if st.cfg.bar.edge == Edge::Bottom { -2.0 } else { 2.0 } * self.scale;
+        let dy = if st.cfg.bar.edge_for(i) == Edge::Bottom { -2.0 } else { 2.0 } * self.scale;
         let boost = if up && !motion.reduced && st.cfg.bar.venom { 1.012 } else { 1.0 };
         let _ = s.glass.hover_lift(if up && !motion.reduced { dy.round() } else { 0.0 }, boost, motion.follow());
     }
@@ -1619,6 +1682,9 @@ mod tests {
     fn floating_panels_leave_their_islands_in_place() {
         let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
+        // With `center_start = true` (v0.8.0 default), Start floats centered instead of growing from Pill.
+        assert_eq!(grows_from(&st, &What::Start), None);
+        st.cfg.bar.center_start = false;
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
             assert_eq!(grows_from(&st, &What::Start), (!floating).then_some(Island::Pill));

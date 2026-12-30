@@ -51,6 +51,7 @@ pub struct Picture {
 pub struct StashItem {
     pub id: u64,
     pub at: i64,
+    #[serde(default)]
     pub pinned: bool,
     pub kind: StashKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +236,16 @@ impl Stash {
     pub fn get(&self, id: u64) -> Option<&StashItem> {
         self.items.iter().find(|i| i.id == id)
     }
+    /// Toggle `pinned` on one clipboard entry; returns the new pinned state (`None` if `id` does not exist).
+    pub fn toggle_pin(&mut self, id: u64) -> Option<bool> {
+        let item = self.items.iter_mut().find(|i| i.id == id)?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+    /// Number of currently pinned clipboard entries.
+    pub fn pinned_count(&self) -> usize {
+        self.items.iter().filter(|i| i.pinned).count()
+    }
     pub fn remove(&mut self, id: u64) -> Vec<String> {
         let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.id == id);
         self.items = keep;
@@ -246,11 +257,19 @@ impl Stash {
         self.items.retain(|i| !i.passing());
         self.items.len() < n
     }
+    /// Clear all unpinned items while preserving pinned entries; returns evicted image filenames.
+    pub fn clear_unpinned(&mut self) -> Vec<String> {
+        self.clear()
+    }
     /// Pinned things survive.
     pub fn clear(&mut self) -> Vec<String> {
         let (keep, gone) = std::mem::take(&mut self.items).into_iter().partition(|i| i.pinned);
         self.items = keep;
         images(&gone)
+    }
+    /// Items matching `sort`, pinned entries always first followed by recent unpinned entries newest-first.
+    pub fn ordered(&self, sort: Sort) -> Vec<u64> {
+        self.find("", sort)
     }
     /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
@@ -410,5 +429,48 @@ mod tests {
         let s: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":5,"pinned":true,"kind":{"Image":"x.png"}}],"next":7}"#).unwrap();
         assert_eq!((s.items[0].picture, s.items[0].pinned), (None, true));
         assert!(!serde_json::to_string(&s).unwrap().contains("picture"));
+        // Also handles entries omitting `pinned` completely.
+        let s2: Stash = serde_json::from_str(r#"{"items":[{"id":8,"at":6,"kind":{"Text":"hi"}}],"next":8}"#).unwrap();
+        assert!(!s2.items[0].pinned);
+    }
+    #[test]
+    fn persistent_clipboard_round_trip_and_pinning() {
+        let mut s = Stash::default();
+        s.push(text("hello world"), 10, None);
+        s.push(text("#2f7cf6"), 11, None);
+        s.push(text("https://lumo.app/docs"), 12, None);
+        s.push(StashKind::Files(vec![r"C:\Docs\notes.md".into(), r"C:\Docs\preview.png".into()]), 13, None);
+        s.push(image("shot-01"), 14, Some(SHOT));
+        s.push(StashKind::Code { code: "998877".into(), from: "Auth".into() }, 15, None);
+
+        // Pin the color (#2) and the screenshot (#5).
+        assert_eq!(s.toggle_pin(2), Some(true));
+        assert_eq!(s.toggle_pin(5), Some(true));
+        assert_eq!(s.toggle_pin(999), None);
+        assert_eq!(s.pinned_count(), 2);
+
+        // Ordered view always places Pinned first, then Recent newest-first.
+        assert_eq!(s.ordered(Sort::All), [5, 2, 6, 4, 3, 1]);
+
+        // JSON persistence across restarts keeps texts, colors, links, file lists, image refs, and pins
+        // while dropping unpinned ephemeral login codes.
+        let saved = serde_json::to_string(&s).unwrap();
+        let mut restored: Stash = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.items.len(), 5);
+        assert_eq!(restored.pinned_count(), 2);
+        assert!(restored.get(2).unwrap().pinned);
+        assert!(restored.get(2).unwrap().color().is_some());
+        assert_eq!(restored.get(3).unwrap().link(), Some("https://lumo.app/docs"));
+        assert_eq!(restored.get(4).unwrap().face(), Some(r"C:\Docs\preview.png"));
+        assert_eq!(restored.get(5).unwrap().picture, Some(SHOT));
+        assert!(restored.get(6).is_none(), "unpinned login codes are never persisted");
+        assert_eq!(restored.ordered(Sort::All), [5, 2, 4, 3, 1]);
+
+        // Unpinning and clearing unpinned leaves only pinned items and returns evicted image paths.
+        assert_eq!(restored.toggle_pin(5), Some(false));
+        let evicted = restored.clear_unpinned();
+        assert_eq!(evicted, ["shot-01.png"]);
+        assert_eq!(restored.items.len(), 1);
+        assert_eq!(restored.items[0].id, 2);
     }
 }

@@ -522,13 +522,68 @@ impl Island {
     }
 }
 
-/// Screen edge where the floating Live Activity pill snaps when the bar auto-hides.
+/// Screen edge where the floating Live Activity pill or a split bar island snaps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FloatEdge {
     #[default]
     Bottom,
     Top,
+}
+
+impl FloatEdge {
+    pub fn to_edge(self) -> Edge {
+        match self {
+            FloatEdge::Bottom => Edge::Bottom,
+            FloatEdge::Top => Edge::Top,
+        }
+    }
+    pub fn from_edge(edge: Edge) -> Self {
+        match edge {
+            Edge::Top => FloatEdge::Top,
+            Edge::Bottom => FloatEdge::Bottom,
+        }
+    }
+}
+
+choice!(
+    /// How clicking a Taskbar App Group reveals its apps (`Popup` floating glass card or `Inline` bar expansion).
+    GroupOpen { Popup, Inline }
+);
+
+/// One taskbar app group created by dragging an app icon onto another or via right-click -> Group apps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarGroup {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
+choice!(
+    /// Custom animated cursor theme (`System` restores standard Windows cursors).
+    CursorStyle { System, LumoDark, LumoLight, MinimalDot, AccentGlow }
+);
+
+impl CursorStyle {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            CursorStyle::System => "System",
+            CursorStyle::LumoDark => "Lumo Dark",
+            CursorStyle::LumoLight => "Lumo Light",
+            CursorStyle::MinimalDot => "Minimal Dot",
+            CursorStyle::AccentGlow => "Accent Glow",
+        }
+    }
+}
+
+/// Custom animated cursor & cursor-visibility recovery configuration (`[cursors]` section in `config.toml`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CursorConfig {
+    pub style: CursorStyle,
+    /// When enabled, enforces cursor visibility, clears stuck clip-rects, and enables a subtle high-contrast visibility halo.
+    pub cursor_problem: bool,
 }
 
 /// Persistent magnetic grid position for the floating Live Activity pill (`slot` in `-4..=4`, `0` = dead center).
@@ -1303,6 +1358,7 @@ pub struct Config {
     pub spaces: SpacesCfg,
     pub voice: VoiceMixerConfig,
     pub keys: KeysConfig,
+    pub cursors: CursorConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1446,17 +1502,73 @@ pub struct Bar {
     pub start_pins: Option<Vec<String>>,
     /// Named folders/groups of apps inside Start.
     pub start_groups: Vec<AppGroup>,
+    /// Taskbar app groups shown as stacked-mini-icon tiles inside the Apps island.
+    pub bar_groups: Vec<BarGroup>,
+    /// Whether clicking a taskbar app group opens a floating popup (`Popup`) or expands inline on the bar (`Inline`).
+    pub group_open: GroupOpen,
+    /// Per-island Top / Bottom edge overrides (empty = all islands follow `cfg.bar.edge`).
+    pub island_edges: BTreeMap<Island, FloatEdge>,
+    /// Open Start menu and Search floating centered above the taskbar (default `true`).
+    pub center_start: bool,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    /// Background tray app keys tucked away into the "Hidden apps" section.
+    pub hidden_tray: Vec<String>,
     /// Persistent magnetic grid position (`Bottom`/`Top`, slot `-4..=4`, default `Bottom`/`0`) for floating Live Activity.
     pub live_pos: LiveFloatPos,
 }
 
 impl Bar {
+    /// Resolve the screen edge (`Top` or `Bottom`) for one island, falling back to `self.edge`.
+    pub fn edge_for(&self, i: Island) -> Edge {
+        self.island_edges.get(&i).map_or(self.edge, |e| e.to_edge())
+    }
+    /// Pin one island to the Top or Bottom screen edge (removes redundant override when matching `self.edge`).
+    pub fn set_island_edge(&mut self, i: Island, edge: FloatEdge) {
+        if edge.to_edge() == self.edge {
+            self.island_edges.remove(&i);
+        } else {
+            self.island_edges.insert(i, edge);
+        }
+    }
+    /// True when at least one visible island in `self.order` sits on the opposite edge from `self.edge`.
+    pub fn has_split_edges(&self) -> bool {
+        self.order.iter().any(|&i| self.edge_for(i) != self.edge)
+    }
+    /// Find the taskbar app group containing `app_id`, if any.
+    pub fn group_for_app(&self, app_id: &str) -> Option<&BarGroup> {
+        self.bar_groups.iter().find(|g| g.apps.iter().any(|a| a.eq_ignore_ascii_case(app_id)))
+    }
+    /// Remove `app_id` from every taskbar app group, dropping any group left empty.
+    pub fn remove_app_from_groups(&mut self, app_id: &str) {
+        for g in &mut self.bar_groups {
+            g.apps.retain(|a| !a.eq_ignore_ascii_case(app_id));
+        }
+        self.bar_groups.retain(|g| !g.apps.is_empty());
+    }
+    /// Toggle a background tray app key in `hidden_tray`. Returns `true` if now hidden.
+    pub fn toggle_hidden_tray(&mut self, key: &str) -> bool {
+        let key = key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        if self.hidden_tray.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+            self.hidden_tray.retain(|k| !k.eq_ignore_ascii_case(key));
+            false
+        } else {
+            self.hidden_tray.push(key.to_owned());
+            self.tray_pins.retain(|k| !k.eq_ignore_ascii_case(key));
+            true
+        }
+    }
+    pub fn is_tray_hidden(&self, key: &str) -> bool {
+        self.hidden_tray.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
         } else {
+            self.hidden_tray.retain(|k| !k.eq_ignore_ascii_case(key));
             self.tray_pins.push(key.to_owned());
             if !self.order.contains(&Island::Tray) {
                 let at = self.order.iter().position(|i| *i == Island::Status).unwrap_or(0);
@@ -1519,6 +1631,8 @@ pub struct Alerts {
     pub live_calls: bool,
     /// Pop a bouncy live banner when a call or party starts or ends.
     pub call_banners: bool,
+    /// Render a soft accent-tinted breathing pulse halo on incoming notifications and active call cards.
+    pub pulse: bool,
     pub codes: bool,
     pub seconds: u32,
     pub agents: Agents,
@@ -1865,7 +1979,12 @@ impl Default for Bar {
             icons: BTreeMap::new(),
             start_pins: None,
             start_groups: vec![],
+            bar_groups: vec![],
+            group_open: GroupOpen::Popup,
+            island_edges: BTreeMap::new(),
+            center_start: true,
             tray_pins: vec![],
+            hidden_tray: vec![],
             live_pos: LiveFloatPos::default(),
         }
     }
@@ -1894,6 +2013,7 @@ impl Default for Alerts {
             keep_live_visible: false,
             live_calls: true,
             call_banners: true,
+            pulse: true,
             codes: true,
             seconds: 6,
             agents: Agents::Off,
@@ -2036,6 +2156,7 @@ impl Config {
             spaces: section(&t, "spaces"),
             voice: section(&t, "voice"),
             keys: section(&t, "keys"),
+            cursors: section(&t, "cursors"),
         };
         c.repair();
         c
@@ -2063,6 +2184,29 @@ impl Config {
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         self.bar.magnify_scale = if self.bar.magnify_scale.is_finite() { self.bar.magnify_scale.clamp(Bar::MAGNIFY_MIN, Bar::MAGNIFY_MAX) } else { 1.07 };
         self.bar.live_pos.slot = self.bar.live_pos.slot.clamp(LiveFloatPos::SLOT_MIN, LiveFloatPos::SLOT_MAX);
+        // Sanitize taskbar app groups (ensure non-empty id/name and deduplicated non-empty app IDs).
+        for (idx, g) in self.bar.bar_groups.iter_mut().enumerate() {
+            g.name = g.name.trim().to_string();
+            if g.name.is_empty() {
+                g.name = format!("Group {}", idx + 1);
+            }
+            if g.id.trim().is_empty() {
+                g.id = format!("group-{}", idx + 1);
+            } else {
+                g.id = g.id.trim().to_string();
+            }
+            let mut seen_apps = std::collections::HashSet::new();
+            g.apps.retain_mut(|a| {
+                *a = a.trim().to_string();
+                !a.is_empty() && seen_apps.insert(a.to_ascii_lowercase())
+            });
+        }
+        // Sanitize hidden background tray app keys (trim, drop empty, case-insensitive dedup).
+        let mut seen_hidden = std::collections::HashSet::new();
+        self.bar.hidden_tray.retain_mut(|k| {
+            *k = k.trim().to_string();
+            !k.is_empty() && seen_hidden.insert(k.to_ascii_lowercase())
+        });
         self.voice.repair();
         self.keys.commands.repair();
         if !matches!(self.look.accent.as_str(), "" | "windows" | "wallpaper") && Color::parse(&self.look.accent).is_none() {
@@ -2640,5 +2784,84 @@ sources = ["https://example.com/quota.json"]
         let repaired = Config::parse("[keys.commands]\nmute_mic = { mods = 255, vk = 77 }\ndeafen = { mods = 7, vk = 0 }\n");
         assert_eq!(repaired.keys.commands.get(ShortcutCmd::MuteMic), KeyBinding::new(0x0F, 77));
         assert_eq!(repaired.keys.commands.get(ShortcutCmd::Deafen), KeyBinding::disabled());
+    }
+
+    #[test]
+    fn v080_groups_split_edges_pulse_hidden_tray_and_cursors_round_trip_and_repair() {
+        // 1. Defaults match v0.8.0 spec.
+        let mut c = Config::default();
+        assert!(c.bar.bar_groups.is_empty());
+        assert_eq!(c.bar.group_open, GroupOpen::Popup);
+        assert!(c.bar.island_edges.is_empty());
+        assert!(c.bar.center_start);
+        assert!(c.bar.hidden_tray.is_empty());
+        assert!(c.alerts.pulse);
+        assert_eq!(c.cursors, CursorConfig { style: CursorStyle::System, cursor_problem: false });
+        assert_eq!(c.bar.edge_for(Island::Clock), Edge::Bottom);
+        assert!(!c.bar.has_split_edges());
+
+        // 2. Customize all v0.8.0 settings and verify TOML round-trip.
+        c.bar.bar_groups.push(BarGroup {
+            id: "dev-tools".into(),
+            name: "Dev".into(),
+            apps: vec!["code.exe".into(), "wt.exe".into()],
+        });
+        c.bar.group_open = GroupOpen::Inline;
+        c.bar.set_island_edge(Island::Clock, FloatEdge::Top);
+        c.bar.set_island_edge(Island::Status, FloatEdge::Top);
+        c.bar.set_island_edge(Island::Apps, FloatEdge::Bottom); // matches default bar.edge -> not stored
+        assert!(!c.bar.island_edges.contains_key(&Island::Apps));
+        assert_eq!(c.bar.edge_for(Island::Clock), Edge::Top);
+        assert_eq!(c.bar.edge_for(Island::Apps), Edge::Bottom);
+        assert!(c.bar.has_split_edges());
+        assert_eq!(c.bar.group_for_app("CODE.EXE").map(|g| g.id.as_str()), Some("dev-tools"));
+
+        c.bar.center_start = false;
+        assert!(c.bar.toggle_hidden_tray("app:steam:1"));
+        assert!(c.bar.is_tray_hidden("APP:STEAM:1"));
+        c.alerts.pulse = false;
+        c.cursors = CursorConfig { style: CursorStyle::AccentGlow, cursor_problem: true };
+
+        let rt = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(rt, c);
+        assert_eq!(rt.bar.edge_for(Island::Clock), Edge::Top);
+        assert_eq!(rt.cursors.style.display_name(), "Accent Glow");
+        assert!(rt.cursors.cursor_problem);
+
+        // 3. Unhiding / pinning tray app stays mutually exclusive; removing last app cleans group.
+        let mut m = rt.clone();
+        m.bar.toggle_tray_pin("app:steam:1");
+        assert!(!m.bar.is_tray_hidden("app:steam:1"));
+        assert!(m.bar.tray_pins.contains(&"app:steam:1".to_string()));
+        m.bar.remove_app_from_groups("code.exe");
+        assert_eq!(m.bar.bar_groups.len(), 1);
+        m.bar.remove_app_from_groups("wt.exe");
+        assert!(m.bar.bar_groups.is_empty());
+
+        // 4. All CursorStyle variants round-trip cleanly.
+        for &style in CursorStyle::ALL {
+            let mut tmp = Config::default();
+            tmp.cursors.style = style;
+            let parsed = Config::parse(&toml::to_string_pretty(&tmp).unwrap());
+            assert_eq!(parsed.cursors.style, style);
+            assert!(!style.display_name().is_empty());
+        }
+
+        // 5. Repair sanitizes blank group IDs/names, duplicate apps, and duplicate hidden tray entries.
+        let repaired = Config::parse(
+            r#"
+[bar]
+hidden_tray = [" app:discord:1 ", "APP:DISCORD:1", "   ", "guid:99"]
+[[bar.bar_groups]]
+id = "  "
+name = " "
+apps = [" code.exe ", "CODE.EXE", "", "wt.exe"]
+"#,
+        );
+        assert_eq!(repaired.bar.hidden_tray, vec!["app:discord:1", "guid:99"]);
+        assert_eq!(repaired.bar.bar_groups.len(), 1);
+        assert_eq!(repaired.bar.bar_groups[0].id, "group-1");
+        assert_eq!(repaired.bar.bar_groups[0].name, "Group 1");
+        assert_eq!(repaired.bar.bar_groups[0].apps, vec!["code.exe", "wt.exe"]);
     }
 }

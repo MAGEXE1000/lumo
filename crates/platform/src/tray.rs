@@ -819,6 +819,42 @@ pub fn quit(i: &Icon) -> bool {
     }
     sent
 }
+/// Open the owning app's native tray context menu (`WM_RBUTTONDOWN`/`WM_RBUTTONUP`/`WM_CONTEXTMENU`).
+pub fn open_native_menu(i: &Icon, x: i32, y: i32, place: RECT) {
+    click(i, Click::Right, x, y, place);
+}
+
+/// Stable normalized identifier for hiding/unhiding background tray apps across restarts.
+pub fn tray_app_key(tip: &str, exe: &str) -> String {
+    let exe_trimmed = exe.trim();
+    if !exe_trimmed.is_empty() {
+        let stem = crate::apps::exe_stem(exe_trimmed);
+        if !stem.is_empty() {
+            return format!("exe:{stem}");
+        }
+    }
+    let first = tip.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if !first.is_empty() {
+        return format!("tip:{}", first.to_ascii_lowercase());
+    }
+    String::new()
+}
+
+/// Open Windows Explorer selecting the background app's executable (`explorer.exe /select,"<path>"`).
+pub fn open_tray_app_location(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(path) = crate::util::process_path(pid) else {
+        return false;
+    };
+    if !std::path::Path::new(&path).exists() {
+        return false;
+    }
+    let arg = HSTRING::from(format!("/select,\"{path}\""));
+    unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(arg.as_ptr()), None, SW_SHOWNORMAL).0 as isize > 32 }
+}
+
 /// Force-terminate a background tray app (refuses to terminate Explorer / desktop shell).
 pub fn force_quit(i: &Icon) -> bool {
     crate::wins::end_task(owner_pid(i))
@@ -1041,5 +1077,19 @@ mod tests {
         assert!(!is_windows_privacy_or_system_tray(0, Some(r"C:\Users\Ada\Documents\VoxMix\Release\VoxMix.App.exe"), "Coda", 1));
         assert!(!is_windows_privacy_or_system_tray(0, Some(r"C:\Users\Ada\AppData\Local\Programs\ZapFast\zapfast.exe"), "ZapFast", 2));
         assert!(!is_windows_privacy_or_system_tray(0, Some(r"C:\Program Files\Windhawk\windhawk.exe"), "Windhawk", 1));
+    }
+
+    #[test]
+    fn tray_app_key_normalizes_exe_and_tooltip_consistently() {
+        assert_eq!(
+            tray_app_key("Discord - Online\nVoice Connected", r"C:\Users\Ada\AppData\Local\Discord\app-1.0\Discord.exe"),
+            "exe:discord"
+        );
+        assert_eq!(
+            tray_app_key("  Coda  \nRunning", r"C:\Users\Ada\Documents\VoxMix\Release\VoxMix.App.exe"),
+            "exe:voxmix.app"
+        );
+        assert_eq!(tray_app_key("\n  Proton VPN  \nConnected", ""), "tip:proton vpn");
+        assert_eq!(tray_app_key("   ", ""), "");
     }
 }

@@ -13,8 +13,11 @@ const PAD: f32 = 16.0;
 // Calculator (`What::Calc`)
 // ---------------------------------------------------------------------------
 
-pub fn calc_size(ctx: Ctx) -> (f32, f32) {
-    (360.0, 444.0f32.min(ctx.h - 24.0))
+pub fn calc_size(st: &State, ctx: Ctx) -> (f32, f32) {
+    match st.calc_mode {
+        CalcMode::Calc => (386.0_f32.min(ctx.w - 24.0), 488.0_f32.min(ctx.h - 24.0)),
+        CalcMode::Convert => (416.0_f32.min(ctx.w - 24.0), 530.0_f32.min(ctx.h - 24.0)),
+    }
 }
 
 pub fn draw_calc(ui: &mut Ui) {
@@ -30,12 +33,35 @@ pub fn draw_calc(ui: &mut Ui) {
     ui.spot(back, tr("Back"), 17.0, Act::Open(What::Tools));
     head.cut_left(10.0);
 
-    let copy_r = head.cut_right(34.0).center(34.0, 34.0);
-    ui.p.circle(copy_r.cx(), copy_r.cy(), 17.0, c.card);
-    ui.p.icon(g::COPY, copy_r, 16.0, c.text);
-    ui.spot(copy_r, tr("Copy"), 17.0, Act::CalcCopy).tip = Some(tr("Copy").into());
-    head.cut_right(8.0);
-    ui.enter_heading("calc:hdr:title", tr("Calculator"), head, 18.5, 700, c.text, lumo_compose::Align::Left);
+    if st.calc_mode == CalcMode::Convert {
+        let swap_r = head.cut_right(34.0).center(34.0, 34.0);
+        ui.p.circle(swap_r.cx(), swap_r.cy(), 17.0, c.card);
+        ui.p.icon(g::CONVERT, swap_r, 17.0, c.text);
+        ui.spot(swap_r, tr("Swap units"), 17.0, Act::ConvertSwap).tip = Some(tr("Swap units").into());
+        head.cut_right(8.0);
+    } else {
+        let copy_r = head.cut_right(34.0).center(34.0, 34.0);
+        ui.p.circle(copy_r.cx(), copy_r.cy(), 17.0, c.card);
+        ui.p.icon(g::COPY, copy_r, 16.0, c.text);
+        ui.spot(copy_r, tr("Copy"), 17.0, Act::CalcCopy).tip = Some(tr("Copy").into());
+        head.cut_right(8.0);
+    }
+
+    let heading = if st.calc_mode == CalcMode::Convert { tr("Convert") } else { tr("Calculator") };
+    ui.enter_heading("calc:hdr:title", heading, head, 18.0, 700, c.text, lumo_compose::Align::Left);
+
+    // GPU-sliding `Calculator | Convert` segmented tab bar.
+    let mode_tabs = [
+        (tr("Calculator").to_string(), st.calc_mode == CalcMode::Calc, Act::CalcSetMode(CalcMode::Calc)),
+        (tr("Convert").to_string(), st.calc_mode == CalcMode::Convert, Act::CalcSetMode(CalcMode::Convert)),
+    ];
+    ui.segments(a.cut_top(34.0), &mode_tabs);
+    a.cut_top(10.0);
+
+    if st.calc_mode == CalcMode::Convert {
+        draw_convert_body(ui, a);
+        return;
+    }
 
     // Display card (click to copy).
     let disp = a.cut_top(84.0);
@@ -82,7 +108,7 @@ pub fn draw_calc(ui: &mut Ui) {
 }
 
 // ---------------------------------------------------------------------------
-// 8-Category Unit Converter (`What::Convert`)
+// 8-Category Unit Converter (`What::Convert` & `What::Calc` Convert tab)
 // ---------------------------------------------------------------------------
 
 pub fn convert_size(ctx: Ctx) -> (f32, f32) {
@@ -103,7 +129,7 @@ pub fn category_label(cat: Category) -> &'static str {
 }
 
 pub fn draw_convert(ui: &mut Ui) {
-    let (st, c) = (ui.st, ui.c);
+    let c = ui.c;
     let mut a = ui.p.area().inset(PAD, PAD);
 
     ui.out.entrance = Some(Entrance::card(0));
@@ -121,6 +147,12 @@ pub fn draw_convert(ui: &mut Ui) {
     ui.spot(swap_r, tr("Swap units"), 17.0, Act::ConvertSwap).tip = Some(tr("Swap units").into());
     head.cut_right(8.0);
     ui.enter_heading("conv:hdr:title", tr("Convert"), head, 18.5, 700, c.text, lumo_compose::Align::Left);
+
+    draw_convert_body(ui, a);
+}
+
+fn draw_convert_body(ui: &mut Ui, mut a: lumo_core::Rect) {
+    let (st, c) = (ui.st, ui.c);
 
     // 4×2 category pills (all 8 categories visible cleanly without truncation).
     for (ri, chunk) in Category::ALL.chunks(4).enumerate() {

@@ -122,11 +122,13 @@ impl App {
                     v.push(id);
                 }
                 self.set(|c| c.bar.pins = Some(v));
+                self.save();
             }
             Act::Unpin(id) => {
                 let mut v = self.st.pins().to_vec();
                 v.retain(|p| *p != id);
                 self.set(|c| c.bar.pins = Some(v));
+                self.save();
             }
             Act::StartPin(id, on) => {
                 let mut v = crate::views::start::pinned(&self.st);
@@ -607,6 +609,143 @@ impl App {
                 lumo_platform::keys::CAPTURING.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.set(|c| c.keys.commands.reset_all());
                 self.sync_custom_shortcuts();
+            }
+            Act::BarGroupOpen(gid) => {
+                if self.st.cfg.bar.group_open == lumo_core::config::GroupOpen::Inline {
+                    self.st.expanded_bar_group = if self.st.expanded_bar_group.as_deref() == Some(gid.as_str()) {
+                        None
+                    } else {
+                        Some(gid)
+                    };
+                    self.dirty |= topic::APPS | topic::VIEW;
+                } else {
+                    let target = What::BarGroup(gid);
+                    if self.is_open(&target, at.monitor) {
+                        self.close(true);
+                    } else {
+                        self.st.editing_bar_group = None;
+                        self.open(target, Some(at.monitor), Some(at.from));
+                    }
+                }
+            }
+            Act::BarGroupEdit(gid) => {
+                self.st.editing_bar_group = gid;
+                self.dirty |= topic::VIEW;
+            }
+            Act::BarGroupToggleApp(gid, app_id) => {
+                let mut emptied = false;
+                self.set(|c| {
+                    if let Some(pos) = c.bar.bar_groups.iter().position(|g| g.id == gid) {
+                        if let Some(idx) = c.bar.bar_groups[pos].apps.iter().position(|a| a.eq_ignore_ascii_case(&app_id)) {
+                            c.bar.bar_groups[pos].apps.remove(idx);
+                            if c.bar.bar_groups[pos].apps.is_empty() {
+                                c.bar.bar_groups.remove(pos);
+                                emptied = true;
+                            }
+                        } else {
+                            for other in &mut c.bar.bar_groups {
+                                other.apps.retain(|a| !a.eq_ignore_ascii_case(&app_id));
+                            }
+                            if let Some(g) = c.bar.bar_groups.iter_mut().find(|g| g.id == gid) {
+                                g.apps.push(app_id.clone());
+                            }
+                            c.bar.bar_groups.retain(|g| !g.apps.is_empty());
+                        }
+                    }
+                });
+                if emptied {
+                    if self.st.expanded_bar_group.as_deref() == Some(gid.as_str()) {
+                        self.st.expanded_bar_group = None;
+                    }
+                    if self.st.editing_bar_group.as_deref() == Some(gid.as_str()) {
+                        self.st.editing_bar_group = None;
+                    }
+                    if self.panel() == Some(&What::BarGroup(gid)) {
+                        self.close(true);
+                    }
+                }
+                self.save();
+            }
+            Act::BarGroupUngroup(gid) => {
+                if self.st.expanded_bar_group.as_deref() == Some(gid.as_str()) {
+                    self.st.expanded_bar_group = None;
+                }
+                if self.st.editing_bar_group.as_deref() == Some(gid.as_str()) {
+                    self.st.editing_bar_group = None;
+                }
+                if self.panel() == Some(&What::BarGroup(gid.clone())) {
+                    self.close(true);
+                }
+                self.set(|c| {
+                    c.bar.bar_groups.retain(|g| g.id != gid);
+                });
+                self.save();
+            }
+            Act::BarGroupCreate(dragged, target) => {
+                if dragged.eq_ignore_ascii_case(&target) || dragged.is_empty() || target.is_empty() {
+                    return;
+                }
+                self.set(|c| {
+                    // Remove `dragged` from any previous group first.
+                    for g in &mut c.bar.bar_groups {
+                        g.apps.retain(|a| !a.eq_ignore_ascii_case(&dragged));
+                    }
+                    c.bar.bar_groups.retain(|g| !g.apps.is_empty());
+                    // If `target` is an existing group ID or an app already inside a group, join it.
+                    if let Some(g) = c
+                        .bar
+                        .bar_groups
+                        .iter_mut()
+                        .find(|g| g.id == target || g.apps.iter().any(|a| a.eq_ignore_ascii_case(&target)))
+                    {
+                        if !g.apps.iter().any(|a| a.eq_ignore_ascii_case(&dragged)) {
+                            g.apps.push(dragged.clone());
+                        }
+                    } else {
+                        let id = format!("bgrp-{}", util::now());
+                        let name = format!("{} {}", tr("Group"), c.bar.bar_groups.len() + 1);
+                        c.bar.bar_groups.push(lumo_core::config::BarGroup {
+                            id,
+                            name,
+                            apps: vec![target.clone(), dragged.clone()],
+                        });
+                    }
+                });
+                self.save();
+            }
+            Act::BarGroupRename(gid, name) => {
+                let clean = name.trim().to_string();
+                if !clean.is_empty() {
+                    self.set(|c| {
+                        if let Some(g) = c.bar.bar_groups.iter_mut().find(|g| g.id == gid) {
+                            g.name = clean;
+                        }
+                    });
+                    self.save();
+                }
+            }
+            Act::SetIslandEdge(island, edge) => {
+                self.set(|c| c.bar.set_island_edge(island, edge));
+            }
+            Act::CalcSetMode(mode) => {
+                if self.st.calc_mode != mode {
+                    self.st.calc_mode = mode;
+                    if mode == CalcMode::Convert {
+                        if self.st.draft(Field::Convert).trim().is_empty() {
+                            self.st.drafts.insert(Field::Convert, TextBox::new("1"));
+                        }
+                        self.set_field(Some(Field::Convert));
+                    } else if self.st.field == Some(Field::Convert) {
+                        self.set_field(None);
+                    }
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                }
+            }
+            Act::SetCursorStyle(style) => {
+                self.set(|c| c.cursors.style = style);
+            }
+            Act::ToggleCursorProblem => {
+                self.set(|c| c.cursors.cursor_problem ^= true);
             }
             Act::BrightnessStep(delta) => {
                 let target_mon = self
@@ -1321,7 +1460,41 @@ impl App {
                     self.habits_changed();
                 }
             }
-            Act::TrayNativeMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::TrayNativeMenu(i) => {
+                if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
+                    let point = |x: f32, y: f32| (screen.m.x + (x * screen.scale).round() as i32, screen.m.y + (y * screen.scale).round() as i32);
+                    let (x, y) = point(at.x, at.y);
+                    let ((left, top), (right, bottom)) = (point(at.from.x, at.from.y), point(at.from.right(), at.from.bottom()));
+                    self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
+                    tray::open_native_menu(&t, x, y, RECT { left, top, right, bottom });
+                }
+            }
+            Act::TrayToggleHide(key) => {
+                self.set(|c| {
+                    c.bar.toggle_hidden_tray(&key);
+                });
+            }
+            Act::TrayShowAllHidden => {
+                self.set(|c| c.bar.hidden_tray.clear());
+            }
+            Act::TrayOpenLocation(i) => {
+                let pid = self
+                    .st
+                    .background
+                    .iter()
+                    .find(|b| b.tray_index == i)
+                    .map(|b| b.pid)
+                    .filter(|&p| p != 0)
+                    .or_else(|| self.st.tray.get(i).map(tray::owner_pid))
+                    .unwrap_or(0);
+                if pid != 0 {
+                    self.expect();
+                    self.close(false);
+                    util::thread("tray-open-location", move || {
+                        let _ = tray::open_tray_app_location(pid);
+                    });
+                }
+            }
             Act::DesktopRefresh => {
                 util::thread("desktop-refresh", || {
                     let _ = desktop::refresh();
@@ -1411,6 +1584,10 @@ impl App {
                 self.st.mail.error = None;
                 if on {
                     self.set_field(Some(Field::MailEmail));
+                    let link = self.link.clone();
+                    util::thread("proton-bridge-probe", move || {
+                        link.send(crate::jobs::Msg::ProtonBridge(lumo_platform::mail::detect_proton_bridge()));
+                    });
                 } else {
                     self.st.drafts.remove(&Field::MailPassword);
                     self.set_field(None);
@@ -1432,6 +1609,12 @@ impl App {
                     self.st.drafts.insert(Field::MailHost, TextBox::new(p.default_host()));
                 }
                 self.st.drafts.insert(Field::MailPort, TextBox::new(&p.default_port().to_string()));
+                if p == lumo_platform::mail::Provider::Proton {
+                    let link = self.link.clone();
+                    util::thread("proton-bridge-probe", move || {
+                        link.send(crate::jobs::Msg::ProtonBridge(lumo_platform::mail::detect_proton_bridge()));
+                    });
+                }
                 self.dirty |= topic::MAIL | topic::EDIT | topic::VIEW;
             }
             Act::MailToggleCustom => {
@@ -2138,11 +2321,10 @@ impl App {
             Act::StashCopy(id) => self.copy_item(id),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
-            Act::StashPin(id) => {
-                if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
-                    i.pinned ^= true;
-                }
+            Act::StashPin(id) | Act::ClipTogglePin(id) => {
+                self.st.stash.toggle_pin(id);
                 self.forget_pictures(vec![]);
+                self.save();
             }
             Act::StashDelete(id) => self.delete_clips(&[id]),
             Act::StashClear => self.clear_clips(),
@@ -2654,6 +2836,13 @@ impl App {
                 self.st.voice.page = page;
                 self.dirty |= topic::VIEW;
             }
+            Act::VoiceSetMixerSlide(slide) => {
+                if self.st.voice.mixer_slide != slide {
+                    self.st.page_swipe_dir = if slide == VoiceMixerSlide::Outputs { 1 } else { -1 };
+                    self.st.voice.mixer_slide = slide;
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Act::VoiceSetTab(tab) => {
                 self.st.voice.section = tab;
                 self.dirty |= topic::VIEW;
@@ -2816,6 +3005,21 @@ impl App {
         }
     }
     fn launch(&mut self, id: String, admin: bool) {
+        // 2.2-second per-app launch debounce prevents double-spawning slow Electron/browser apps
+        // when the user clicks an icon twice before its first window appears.
+        let key = id.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        self.st.last_launch.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(10));
+        if self
+            .st
+            .last_launch
+            .get(&key)
+            .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_millis(2200))
+        {
+            self.poke(&id, Poke::Hop(STEP));
+            return;
+        }
+        self.st.last_launch.insert(key, now);
         self.expect();
         self.close(false);
         self.starts(&id);
@@ -3231,6 +3435,16 @@ impl App {
             Field::VoicePresetName => {
                 let at = self.keyboard();
                 self.act(Act::VoiceSavePresetSubmit, at);
+            }
+            Field::BarGroupName => {
+                if let Some(What::BarGroup(gid)) = self.panel().cloned() {
+                    let name = self.st.draft(Field::BarGroupName).trim().to_string();
+                    if !name.is_empty() {
+                        let at = self.keyboard();
+                        self.act(Act::BarGroupRename(gid, name), at);
+                    }
+                }
+                self.set_field(None);
             }
             Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch => self.set_field(None),
         }

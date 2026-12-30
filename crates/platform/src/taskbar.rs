@@ -125,29 +125,33 @@ pub fn finish(time: Duration) -> bool {
 
 /// It is being given back, so nobody may hide it again.
 static RETURNED: AtomicBool = AtomicBool::new(false);
-/// True while we moved Explorer's taskbars to a 0x0 HRGN / transparent bottom layer instead of
-/// `SW_HIDE`, so that even if `lumo.exe` is hard-killed (`TerminateProcess`), Explorer's taskbar
-/// remains `WS_VISIBLE` and `ABS_AUTOHIDE` (hovering the edge or pressing Win immediately brings
-/// it back instead of leaving the Windows taskbar permanently vanished!).
-static SOFT_HIDE_ONLY: AtomicBool = AtomicBool::new(true);
+/// By default (`false`), `taskbar::hide()`/`cover()` uses `ShowWindowAsync(h, SW_HIDE)` alongside
+/// `ABS_AUTOHIDE` + `taskbar.txt` state backup so Explorer NEVER flashes colored app icons behind
+/// Lumo's live-blur glass on bottom-edge hover. Taskbar recovery is guaranteed by synchronous
+/// `restore()` on `WM_CLOSE`, `WM_ENDSESSION`, `atexit`, crash/Ctrl handlers, and next launch.
+/// Opt-in `set_kill_safe_hide(true)` uses `HWND_BOTTOM` without `SW_HIDE`.
+static SOFT_HIDE_ONLY: AtomicBool = AtomicBool::new(false);
 
-/// Control whether `taskbar::hide()` uses the kill-safe non-`SW_HIDE` strategy (default `true`).
+/// Control whether `taskbar::hide()` uses the non-`SW_HIDE` `HWND_BOTTOM` fallback (default `false`
+/// for zero double-taskbar flash behind live blur).
 pub fn set_kill_safe_hide(on: bool) {
     SOFT_HIDE_ONLY.store(on, SeqCst);
+}
+
+/// Whether zero-flash `SW_HIDE` mode is active (default `true`).
+pub fn is_zero_flash_hide() -> bool {
+    !SOFT_HIDE_ONLY.load(SeqCst)
 }
 
 pub fn hidden() -> bool {
     note().exists()
 }
 
-/// Hide Explorer's taskbar safely:
+/// Hide Explorer's taskbar cleanly with ZERO flash behind live blur:
 /// 1. Persists the original `ABM_GETSTATE` to `taskbar.txt` BEFORE making any change.
-/// 2. Switches Explorer's taskbar to `ABS_AUTOHIDE` (so Windows naturally tucks it off-screen and
-///    NEVER leaves `Shell_TrayWnd` permanently `SW_HIDE` if `lumo.exe` is hard-killed via
-///    `TerminateProcess`!).
-/// 3. Moves `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` to the bottom of Z-order (`HWND_BOTTOM`,
-///    `SWP_NOACTIVATE`) without calling `ShowWindow(SW_HIDE)`, so hovering the bottom edge or
-///    pressing the Windows key immediately recovers Explorer's taskbar even after a hard kill!
+/// 2. Switches Explorer's taskbar to `ABS_AUTOHIDE` so the work area is cleanly reclaimed.
+/// 3. Calls `cover()` (`ShowWindowAsync(h, SW_HIDE)` by default) so Explorer NEVER slides up or
+///    paints colored app icons behind Lumo's translucent bar when hovering the screen edge.
 pub fn hide() {
     ask(|| {
         let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
@@ -160,22 +164,16 @@ pub fn hide() {
     });
 }
 
-/// Keep Explorer's taskbar cleanly tucked behind Lumo WITHOUT ever issuing `SW_HIDE` (unless
-/// kill-safe mode is explicitly disabled).
-///
-/// Using `HWND_BOTTOM | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE` + `ABS_AUTOHIDE` guarantees:
-/// - While Lumo runs, Lumo's `HWND_TOPMOST` bar sits cleanly over the edge and captures mouse input.
-/// - If `lumo.exe` is hard-killed (`TerminateProcess` / `taskkill /F`), Explorer's taskbar is STILL
-///   `WS_VISIBLE` and `ABS_AUTOHIDE`, so touching the bottom edge or pressing `Win` brings it right
-///   back immediately — NEVER permanently vanished!
+/// Keep Explorer's taskbar completely hidden so it never flashes behind Lumo's live blur.
+/// Skips automatically while a fullscreen game is active so we never disturb game presentation.
 pub fn cover() {
-    if RETURNED.load(SeqCst) || !hidden() {
+    if RETURNED.load(SeqCst) || !hidden() || crate::wins::game_running() {
         return;
     }
-    let kill_safe = SOFT_HIDE_ONLY.load(SeqCst);
+    let soft_only = SOFT_HIDE_ONLY.load(SeqCst);
     for h in explorer_bars() {
         unsafe {
-            if kill_safe {
+            if soft_only {
                 let _ = SetWindowPos(
                     h,
                     Some(HWND_BOTTOM),
@@ -405,5 +403,14 @@ mod tests {
         drop(tx);
         assert!(finish(Duration::from_secs(5)));
         assert_eq!(order.iter().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn zero_flash_hide_is_default_and_toggleable() {
+        assert!(is_zero_flash_hide());
+        set_kill_safe_hide(true);
+        assert!(!is_zero_flash_hide());
+        set_kill_safe_hide(false);
+        assert!(is_zero_flash_hide());
     }
 }

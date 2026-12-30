@@ -114,6 +114,8 @@ pub enum Msg {
     },
     /// Result of probing whether official Proton Pass CLI (`pass-cli.exe`) is installed.
     ProtonCliDetected(bool),
+    /// Result of probing whether local Proton Mail Bridge (`127.0.0.1:1143`) is reachable.
+    ProtonBridge(bool),
     /// Result of importing a Proton Pass JSON file (DPAPI-encrypted on disk).
     VaultImported {
         account_id: String,

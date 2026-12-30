@@ -179,7 +179,7 @@ pub fn body(ui: &mut Ui) {
     let pins = pins(st);
     for (n, id) in st.clips.iter().enumerate() {
         if pins > 0 && (n == 0 || n == pins) {
-            ui.text(if n == 0 { tr("Kept") } else { tr("Recent") }, a.cut_top(HEAD).inset(6.0, 0.0), 12.0, 600, c.faint);
+            ui.text(if n == 0 { tr("Pinned") } else { tr("Recent") }, a.cut_top(HEAD).inset(6.0, 0.0), 12.0, 600, c.faint);
         }
         let r = a.cut_top(ROW);
         if let Some(i) = st.stash.get(*id) {
@@ -194,7 +194,7 @@ fn emit_row_action_buttons(ui: &mut Ui, q: Rect, id: u64, pinned: bool) {
     let c = ui.c;
     let del_r = rect(q.right() - 30.0, q.cy() - 12.0, 24.0, 24.0);
     let pin_r = rect(del_r.x - 24.0, q.cy() - 12.0, 24.0, 24.0);
-    let pin_lbl = if pinned { tr("Unpin") } else { tr("Keep") };
+    let pin_lbl = if pinned { tr("Unpin") } else { tr("Pin") };
 
     ui.out.sprites.push(Sprite {
         key: format!("clip:pin:{id}"),
@@ -212,7 +212,7 @@ fn emit_row_action_buttons(ui: &mut Ui, q: Rect, id: u64, pinned: bool) {
         magnify: false,
         delay_ms: 0,
     });
-    ui.spot(pin_r, pin_lbl, 12.0, Act::StashPin(id)).tip = Some(pin_lbl.into());
+    ui.spot(pin_r, pin_lbl, 12.0, Act::ClipTogglePin(id)).tip = Some(pin_lbl.into());
 
     ui.out.sprites.push(Sprite {
         key: format!("clip:del:{id}"),

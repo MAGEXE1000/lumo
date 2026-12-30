@@ -266,11 +266,23 @@ fn parse_transcript_tail_bytes(bytes: &[u8], now_secs: i64, stats: &mut LocalTra
         let explicit_tokens = v
             .get("usage")
             .or_else(|| v.get("message").and_then(|m| m.get("usage")))
+            .or_else(|| v.get("payload").and_then(|p| p.get("info")).and_then(|i| i.get("last_token_usage")))
+            .or_else(|| v.get("payload").and_then(|p| p.get("info")).and_then(|i| i.get("total_token_usage")))
             .map(|u| {
                 let inp = u.get("input_tokens").or_else(|| u.get("prompt_tokens")).and_then(serde_json::Value::as_u64).unwrap_or(0);
                 let out = u.get("output_tokens").or_else(|| u.get("completion_tokens")).and_then(serde_json::Value::as_u64).unwrap_or(0);
-                let cache = u.get("cache_read_input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                inp + out + (cache / 4)
+                let cache_create = u.get("cache_creation_input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let cache_read = u
+                    .get("cache_read_input_tokens")
+                    .or_else(|| u.get("cached_input_tokens"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let direct = inp + out + cache_create + (cache_read / 4);
+                if direct > 0 {
+                    direct
+                } else {
+                    u.get("total_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                }
             })
             .unwrap_or(0);
         if explicit_tokens > 0 {
@@ -366,12 +378,21 @@ fn scan_claude_transcript_plan(proj_dir: &Path, now_secs: i64) -> Option<Plan> {
     const WINDOW_5H: i64 = 5 * 3600;
     const SOFT_CLAUDE_5H_TOKENS: f32 = 200_000.0;
     let cutoff = now_secs.saturating_sub(WINDOW_5H);
+    let mut dirs: Vec<(i64, PathBuf)> = std::fs::read_dir(proj_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            p.is_dir().then(|| (mtime_secs(&p).unwrap_or(0), p))
+        })
+        .collect();
+    dirs.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    dirs.truncate(32);
+
     let mut files: Vec<(i64, PathBuf)> = Vec::new();
-    for dir in std::fs::read_dir(proj_dir).into_iter().flatten().flatten().take(16) {
-        if !dir.path().is_dir() {
-            continue;
-        }
-        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten().take(12) {
+    for (_, dir) in dirs {
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().take(24) {
             let p = f.path();
             if p.extension().is_some_and(|e| e == "jsonl") {
                 if let Some(ts) = mtime_secs(&p) {
@@ -383,13 +404,13 @@ fn scan_claude_transcript_plan(proj_dir: &Path, now_secs: i64) -> Option<Plan> {
         }
     }
     files.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
-    files.truncate(6);
+    files.truncate(8);
     if files.is_empty() {
         return None;
     }
     let mut stats = LocalTranscriptStats::default();
     for (_, path) in &files {
-        if let Some(tail) = read_file_tail(path, 160 << 10) {
+        if let Some(tail) = read_file_tail(path, 256 << 10) {
             parse_transcript_tail_bytes(&tail, now_secs, &mut stats);
         }
     }
@@ -409,6 +430,44 @@ fn scan_claude_transcript_plan(proj_dir: &Path, now_secs: i64) -> Option<Plan> {
         maker: "Claude".into(),
         windows: vec![usage::Window {
             label: format!("5h · {}k tok · {} turns", tok_k, stats.steps_5h),
+            used: pct,
+            resets_at,
+            length: WINDOW_5H,
+        }],
+        seen: now_secs,
+        spare: 0,
+    })
+}
+
+/// Fallback local 5-hour Codex token burn from `~/.codex/sessions/**/*.jsonl` when a session file
+/// has not yet emitted an explicit server `rate_limits` payload.
+fn scan_codex_transcript_plan(files: &[(i64, PathBuf)], now_secs: i64) -> Option<Plan> {
+    const WINDOW_5H: i64 = 5 * 3600;
+    const SOFT_CODEX_5H_TOKENS: f32 = 250_000.0;
+    let cutoff = now_secs.saturating_sub(WINDOW_5H);
+    let mut stats = LocalTranscriptStats::default();
+    for (ts, path) in files.iter().filter(|(ts, _)| *ts >= cutoff).take(6) {
+        let _ = ts;
+        if let Some(tail) = read_file_tail(path, 256 << 10) {
+            parse_transcript_tail_bytes(&tail, now_secs, &mut stats);
+        }
+    }
+    if stats.steps_5h == 0 && stats.approx_tokens_5h == 0 {
+        return None;
+    }
+    let pct = ((stats.approx_tokens_5h as f32 / SOFT_CODEX_5H_TOKENS) * 100.0).clamp(1.0, 100.0);
+    let resets_at = if stats.oldest_in_window > 0 {
+        stats.oldest_in_window + WINDOW_5H
+    } else {
+        now_secs + WINDOW_5H
+    };
+    let tok_k = (stats.approx_tokens_5h as f32 / 1000.0).round() as u64;
+    Some(Plan {
+        id: "codex".into(),
+        name: "Codex".into(),
+        maker: "Codex".into(),
+        windows: vec![usage::Window {
+            label: format!("5h · {}k tok", tok_k),
             used: pct,
             resets_at,
             length: WINDOW_5H,
@@ -465,28 +524,43 @@ fn antigravity_fast_working(brain: &Path, now_secs: i64) -> bool {
 }
 
 fn newest_codex_files(sessions_root: &Path) -> Vec<(i64, PathBuf)> {
-    let desc_dirs = |p: &Path| -> Vec<PathBuf> {
+    let desc_entries = |p: &Path| -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
         v.sort();
         v.reverse();
         v
     };
-    let days = desc_dirs(sessions_root)
+    let mut files: Vec<(i64, PathBuf)> = Vec::new();
+    // 1. Direct flat `.jsonl` session files under `~/.codex/sessions/`.
+    for entry in desc_entries(sessions_root).into_iter().take(16) {
+        if entry.is_file() && entry.extension().is_some_and(|e| e == "jsonl") {
+            if let Some(ts) = mtime_secs(&entry) {
+                files.push((ts, entry));
+            }
+        }
+    }
+    // 2. Date-nested `~/.codex/sessions/YYYY/MM/DD/*.jsonl` session files.
+    let days = desc_entries(sessions_root)
         .into_iter()
+        .filter(|p| p.is_dir())
         .take(2)
-        .flat_map(|y| desc_dirs(&y).into_iter().take(2))
-        .flat_map(|m| desc_dirs(&m).into_iter().take(4));
-    let mut files: Vec<(i64, PathBuf)> = days
-        .take(6)
-        .flat_map(|d| desc_dirs(&d))
-        .filter_map(|f| Some((mtime_secs(&f)?, f)))
-        .collect();
+        .flat_map(|y| desc_entries(&y).into_iter().filter(|p| p.is_dir()).take(3))
+        .flat_map(|m| desc_entries(&m).into_iter().filter(|p| p.is_dir()).take(5));
+    for d in days.take(8) {
+        for f in desc_entries(&d).into_iter().take(12) {
+            if f.is_file() {
+                if let Some(ts) = mtime_secs(&f) {
+                    files.push((ts, f));
+                }
+            }
+        }
+    }
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(5);
+    files.truncate(10);
     files
 }
 
-fn read_codex_plan(home: &Path, files: &[(i64, PathBuf)]) -> Option<Plan> {
+fn read_codex_plan(home: &Path, files: &[(i64, PathBuf)], now_secs: i64) -> Option<Plan> {
     let signed_in = mtime_secs(&home.join("auth.json"));
     usage::newest_codex(files, signed_in, |f| {
         let mut file = File::open(f).ok()?;
@@ -496,6 +570,7 @@ fn read_codex_plan(home: &Path, files: &[(i64, PathBuf)]) -> Option<Plan> {
         file.read_to_end(&mut buf).ok()?;
         Some(buf)
     })
+    .or_else(|| scan_codex_transcript_plan(files, now_secs))
 }
 
 fn scan_claude_activity_and_plan(now_secs: i64, read_plans: bool) -> (bool, i64, u32, Option<Plan>) {
@@ -551,9 +626,17 @@ fn scan_claude_activity_and_plan(now_secs: i64, read_plans: bool) -> (bool, i64,
 
     let plan = if read_plans {
         let mut plans = Vec::new();
-        if let (Some(seen), Ok(text)) = (mtime_secs(&claude_json), std::fs::read_to_string(&claude_json)) {
-            if let Some(p) = usage::claude(&text, seen) {
-                plans.push(p);
+        let mut status_candidates = vec![claude_json];
+        if let Some(home) = user_home() {
+            let dot_claude = home.join(".claude");
+            status_candidates.push(dot_claude.join("claude.json"));
+            status_candidates.push(dot_claude.join("usage.json"));
+        }
+        for path in status_candidates {
+            if let (Some(seen), Ok(text)) = (mtime_secs(&path), std::fs::read_to_string(&path)) {
+                if let Some(p) = usage::claude(&text, seen) {
+                    plans.push(p);
+                }
             }
         }
         if let Some((_, p)) = &app_file {
@@ -694,7 +777,7 @@ pub fn poll_status() -> AiStatus {
             let files = newest_codex_files(&home.join("sessions"));
             let last = files.first().map_or(0, |(ts, _)| *ts);
             let active = files.iter().filter(|(ts, _)| is_recently_active(*ts, now)).count() as u32;
-            let plan = read_codex_plan(home, &files);
+            let plan = read_codex_plan(home, &files, now);
             (last, active, plan)
         }
         _ => (0, 0, None),
@@ -815,6 +898,21 @@ mod tests {
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].name, "Antigravity");
         assert!((plans[0].windows[0].used - 32.0).abs() < 0.01);
+
+        // Verify Codex flat + nested session discovery and local 5h token fallback.
+        let codex_sessions = dir.join(r"codex\sessions\2026\12\30");
+        std::fs::create_dir_all(&codex_sessions).unwrap();
+        let codex_file = codex_sessions.join("rollout-test.jsonl");
+        std::fs::write(
+            &codex_file,
+            "{\"type\":\"event_msg\",\"payload\":{\"info\":{\"last_token_usage\":{\"input_tokens\":18000,\"output_tokens\":4000}}}}\n",
+        )
+        .unwrap();
+        let found = newest_codex_files(&dir.join(r"codex\sessions"));
+        assert_eq!(found.len(), 1);
+        let cx_plan = scan_codex_transcript_plan(&found, now).expect("codex local 5h plan");
+        assert_eq!(cx_plan.id, "codex");
+        assert!(cx_plan.windows[0].used >= 1.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

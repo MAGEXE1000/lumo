@@ -1,6 +1,8 @@
 # Lumo — Repository Engineering & Craftsmanship Rules (`AGENTS.md`)
 
-Every agent or contributor editing `C:\Users\Mauren\Documents\Smooth` MUST follow `docs/DESIGN.md` and the **Zero-Compromise Lumo Craftsmanship & Attention-to-Detail Standard** below on every change, with zero shortcuts.
+Every agent or contributor editing `C:\Users\Mauren\Documents\Smooth` MUST follow the **Lumo Design Law — Zero Slop Standard** in `docs/DESIGN.md` and the **Zero-Compromise Lumo Craftsmanship & Attention-to-Detail Standard** below on every change, with zero shortcuts.
+
+> **Lumo Design Law (Summary — see `docs/DESIGN.md` for full rules)**: Preserve the calm, refined visual craft of **Home** and **Notifications** everywhere — matte obsidian/porcelain glass (`c.card`/`c.solid`), subtle `1px` hairlines (`c.line`), generous negative space, bold editorial typography, GPU-gliding `TabPill` under crisp D2D text for every segmented tab, vertical studio faders for audio, and unified `Motion` springs (0% idle GPU/CPU). **FORBIDDEN**: noisy multi-color 2×5 rainbow icon-box grids, neon outlines around every card, cramped/mismatched pills, duplicate redundant icons, or overlapping double-pill tab animations.
 
 ## Permanent Non-Negotiable Quality Gates
 

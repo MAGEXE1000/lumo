@@ -96,6 +96,14 @@ pub mod glyph {
     pub const EFFECTS_WAND: char = '\u{F24A}';
     pub const HEADPHONES_OFF: char = '\u{F24B}';
     pub const HEADPHONES_MONITOR: char = '\u{E7F6}';
+    // Lumo v0.8.0 Taskbar Groups, Cursors & Swipe Coolicons v5 additions
+    pub const UNGROUP: char = '\u{F24C}';
+    pub const SWIPE_HINT: char = '\u{F24D}';
+    pub const HAND_POINTER: char = '\u{F24E}';
+    pub const PIN: char = '\u{E718}';
+    pub const UNPIN: char = '\u{E77A}';
+    pub const CURSOR_PTR: char = '\u{F226}';
+    pub const PENCIL: char = '\u{E70F}';
 }
 
 /// Supported email providers for crisp multi-color vector brand emblems (`draw_provider_badge`).
@@ -803,6 +811,18 @@ const CI_EFFECTS_WAND: &[Op] = &[
 const CI_HEADPHONES_OFF: &[Op] = &[
     Op::Stroke("M5 12C5 8.13401 8.13401 5 12 5C14.18767 5 16.14095 6.00356 17.42458 7.57542M6 19H5C3.89543 19 3 18.10457 3 17V14C3 12.89543 3.89543 12 5 12H6C7.10457 12 8 12.89543 8 14V17M19 12C20.10457 12 21 12.89543 21 14V17C21 18.10457 20.10457 19 19 19H18C16.89543 19 16 18.10457 16 17V15M3 22L22 3"),
 ];
+/// Official Coolicons v5 `line/round/split.svg` (Ungroup taskbar app group)
+const CI_UNGROUP: &[Op] = &[
+    Op::Stroke("M12 19V12L5 5M12 12L19 5M9 5H5V9M15 5H19V9"),
+];
+/// Official Coolicons v5 `line/round/move-horizontal.svg` (Horizontal swipe / reposition hint)
+const CI_SWIPE_HINT: &[Op] = &[
+    Op::Stroke("M6 9L3 12L6 15M18 15L21 12L18 9M3 12H21"),
+];
+/// Official Coolicons v5 `line/round/hand-pointer.svg` (Interactive pointer / click preview)
+const CI_HAND_POINTER: &[Op] = &[
+    Op::Stroke("M9 13V5C9 3.89543 9.89543 3 11 3C12.10457 3 13 3.89543 13 5V10C13 8.89543 13.89543 8 15 8C16.10457 8 17 8.89543 17 10V11C17 9.89543 17.89543 9 19 9C20.10457 9 21 9.89543 21 11V16C21 18.76142 18.76142 21 16 21H12C11.35971 21 10.64029 20.64029 10 20L4 14C2 12 5 9 7 11L9 13ZM13 10V13M17 11V13"),
+];
 
 /// All glyphs supported natively by Coolicons vector rendering (verified by `parts.rs` pixel tests).
 pub const ALL_GLYPHS: &[char] = &[
@@ -1020,6 +1040,10 @@ pub const ALL_GLYPHS: &[char] = &[
     glyph::EQUALIZER,
     glyph::EFFECTS_WAND,
     glyph::HEADPHONES_OFF,
+    // Lumo v0.8.0 Taskbar Groups, Cursors & Swipe Coolicons v5 additions
+    glyph::UNGROUP,
+    glyph::SWIPE_HINT,
+    glyph::HAND_POINTER,
 ];
 
 /// Draw a rounded Coolicons 24×24 vector icon centred in `a`. Returns `true` if handled.
@@ -1230,6 +1254,10 @@ pub fn draw(p: &Painter, glyph: char, a: Rect, size: f32, col: Color) -> bool {
         glyph::EQUALIZER => render_ops(p, CI_EQUALIZER, ox, oy, u, sw, col),
         glyph::EFFECTS_WAND => render_ops(p, CI_EFFECTS_WAND, ox, oy, u, sw, col),
         glyph::HEADPHONES_OFF => render_ops(p, CI_HEADPHONES_OFF, ox, oy, u, sw, col),
+        // Lumo v0.8.0 Taskbar Groups, Cursors & Swipe Coolicons v5 additions
+        glyph::UNGROUP => render_ops(p, CI_UNGROUP, ox, oy, u, sw, col),
+        glyph::SWIPE_HINT => render_ops(p, CI_SWIPE_HINT, ox, oy, u, sw, col),
+        glyph::HAND_POINTER => render_ops(p, CI_HAND_POINTER, ox, oy, u, sw, col),
         _ => return false,
     }
     true

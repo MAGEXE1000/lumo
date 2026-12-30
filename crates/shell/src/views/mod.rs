@@ -92,6 +92,13 @@ pub fn title(st: &State, w: &What) -> String {
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
         What::Windows(id) => st.app_name(id),
+        What::BarGroup(gid) => st
+            .cfg
+            .bar
+            .bar_groups
+            .iter()
+            .find(|g| g.id == *gid)
+            .map_or_else(|| tr("Group").into(), |g| g.name.clone()),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
         What::Welcome(_) => lumo_core::APP.into(),
@@ -149,6 +156,7 @@ pub fn topics(w: &What) -> u32 {
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
+        What::BarGroup(_) => APPS | ICONS | VIEW | EDIT,
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
@@ -223,7 +231,7 @@ pub fn key(st: &State, w: &What) -> Key {
             if st.lyrics_open { st.lyrics_key.clone() } else { String::new() },
         ),
         What::Tools => ("tools".into(), String::new()),
-        What::Calc => ("calc".into(), String::new()),
+        What::Calc => ("calc".into(), format!("{:?}", st.calc_mode)),
         What::Convert => ("convert".into(), String::new()),
         What::Disk => ("disk".into(), format!("{:?}", st.disk_mode)),
         What::Spaces => ("spaces".into(), String::new()),
@@ -256,7 +264,10 @@ pub fn key(st: &State, w: &What) -> Key {
             format!("{}:{:?}", st.vault.active_account.as_deref().unwrap_or(""), st.vault.adding),
         ),
         What::Accounts => ("accounts".into(), format!("{:?}", st.accounts_tab)),
-        What::Voice => ("voice".into(), format!("{:?}:{:?}:{}", st.voice.page, st.voice.section, st.voice.creating_preset as u8)),
+        What::Voice => (
+            "voice".into(),
+            format!("{:?}:{:?}:{:?}:{}", st.voice.page, st.voice.mixer_slide, st.voice.section, st.voice.creating_preset as u8),
+        ),
         What::Quick(Quick::Main) => (
             "quick-main".into(),
             if st.mixer { "mixer".into() } else { format!("tiles:{}", st.quick_page) },
@@ -297,7 +308,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Home => home::size(st, ctx),
         What::Music => home::music_size(st, ctx),
         What::Tools => home::tools_size(st, ctx),
-        What::Calc => tools::calc_size(ctx),
+        What::Calc => tools::calc_size(st, ctx),
         What::Convert => tools::convert_size(ctx),
         What::Disk => tools::disk_size(st, ctx),
         What::Spaces => spaces::spaces_size(st, ctx),
@@ -324,6 +335,19 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
+        What::BarGroup(gid) => {
+            let n = st.cfg.bar.bar_groups.iter().find(|g| g.id == *gid).map_or(0, |g| g.apps.len());
+            let editing = st.editing_bar_group.as_deref() == Some(gid.as_str());
+            if editing {
+                (356.0_f32.min(ctx.w - 24.0), 348.0_f32.min(ctx.h - 28.0))
+            } else {
+                let cols = n.clamp(2, 4);
+                let rows = n.div_ceil(4).clamp(1, 2);
+                let w = (cols as f32 * 78.0 + 32.0).clamp(248.0, 356.0);
+                let h = 16.0 + 34.0 + 10.0 + rows as f32 * 82.0 + 16.0;
+                (w.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
+            }
+        }
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Tip(t) => (sh.measure(t, 12.5, 600, None).0.min(420.0).ceil() + 24.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
@@ -357,7 +381,7 @@ pub fn radius(st: &State, w: &What, h: f32) -> f32 {
         What::Menu(_) => (c + 2.0).clamp(14.0, 20.0),
         What::Carried(_) => c,
         What::Tip(_) => (st.pal.control_radius - 1.0).clamp(8.0, 14.0),
-        What::Windows(_) => 16.0,
+        What::Windows(_) | What::BarGroup(_) => 16.0,
         What::Widget(_) | What::Weather => (p - 2.0).max(16.0),
         _ => p,
     }
@@ -396,6 +420,108 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
+        What::BarGroup(gid) => {
+            use lumo_core::i18n::tr;
+            let (st, c) = (ui.st, ui.c);
+            let mut a = ui.p.area().inset(16.0, 14.0);
+            ui.out.entrance = Some(crate::ui::Entrance::card(0));
+            let Some(group) = st.cfg.bar.bar_groups.iter().find(|g| g.id == *gid).cloned() else {
+                ui.empty(a, crate::ui::g::APPS_GROUP, tr("Group"), "");
+                return;
+            };
+            let editing = st.editing_bar_group.as_deref() == Some(gid.as_str());
+            let title = if group.name.trim().is_empty() { tr("Group") } else { group.name.as_str() };
+
+            // Clean floating group header: title + edit pencil + ungroup button.
+            let mut head = a.cut_top(32.0);
+            a.cut_top(10.0);
+
+            let ungrp = head.cut_right(30.0).center(28.0, 28.0);
+            ui.p.circle(ungrp.cx(), ungrp.cy(), 14.0, c.card);
+            ui.p.icon(crate::ui::g::UNGROUP, ungrp, 14.0, c.dim);
+            ui.spot(ungrp, tr("Ungroup"), 14.0, Act::BarGroupUngroup(gid.clone()))
+                .tip = Some(tr("Ungroup").into());
+            head.cut_right(6.0);
+
+            let edit_r = head.cut_right(30.0).center(28.0, 28.0);
+            ui.p.circle(edit_r.cx(), edit_r.cy(), 14.0, if editing { c.accent } else { c.card });
+            ui.p.icon(
+                if editing { crate::ui::g::CHECK } else { crate::ui::g::PENCIL },
+                edit_r,
+                14.0,
+                if editing { c.on_accent } else { c.text },
+            );
+            ui.spot(
+                edit_r,
+                tr("Pick what goes in"),
+                14.0,
+                Act::BarGroupEdit(if editing { None } else { Some(gid.clone()) }),
+            )
+            .tip = Some(tr("Pick what goes in").into());
+            head.cut_right(8.0);
+
+            if editing {
+                ui.text(tr("Pick what goes in"), head, 15.5, 700, c.text);
+                // Group name edit field + checkable app grid below.
+                ui.field(a.cut_top(34.0), Field::BarGroupName, tr("Group name"), Some(crate::ui::g::PENCIL), 12.5);
+                a.cut_top(10.0);
+
+                // Collect candidate apps (group members first + pinned/running taskbar apps).
+                let mut candidates: Vec<String> = group.apps.clone();
+                for t in st.tasks_on(ui.ctx.monitor) {
+                    if !candidates.contains(&t.id) {
+                        candidates.push(t.id);
+                    }
+                }
+                for app in st.visible_apps().into_iter().take(16) {
+                    if candidates.len() >= 12 {
+                        break;
+                    }
+                    if !candidates.contains(&app.id) {
+                        candidates.push(app.id.clone());
+                    }
+                }
+                let cols = 4usize;
+                for chunk in candidates.chunks(cols).take(3) {
+                    let row = a.cut_top(74.0);
+                    a.cut_top(6.0);
+                    for (app_id, cell) in chunk.iter().zip(row.columns(cols, 6.0)) {
+                        let in_grp = group.apps.contains(app_id);
+                        let name = st.app_name(app_id);
+                        ui.p.fill(cell, 12.0, if in_grp { c.raised } else { c.card });
+                        ui.p.stroke(cell, 12.0, 1.0, if in_grp { c.accent.alpha(0.60) } else { c.line });
+                        let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
+                        ui.picture(&IconRef::App(key.clone()), lumo_core::rect(cell.cx() - 16.0, cell.y + 8.0, 32.0, 32.0));
+                        if in_grp {
+                            let chk = lumo_core::rect(cell.right() - 18.0, cell.y + 4.0, 14.0, 14.0);
+                            ui.p.circle(chk.cx(), chk.cy(), 7.0, c.accent);
+                            ui.p.icon(crate::ui::g::CHECK, chk, 8.5, c.on_accent);
+                        }
+                        let fitted = ai::fit_line(ui, &name, cell.w - 8.0, 10.6, if in_grp { 700 } else { 500 });
+                        ui.center(&fitted, lumo_core::rect(cell.x + 4.0, cell.bottom() - 22.0, cell.w - 8.0, 16.0), 10.6, if in_grp { 700 } else { 500 }, c.text);
+                        ui.spot(cell, &name, 12.0, Act::BarGroupToggleApp(gid.clone(), app_id.clone())).role = crate::ui::Role::Toggle(in_grp);
+                    }
+                }
+            } else {
+                ui.text(title, head, 15.5, 700, c.text);
+                let cols = group.apps.len().clamp(2, 4);
+                for chunk in group.apps.chunks(4).take(2) {
+                    let row = a.cut_top(76.0);
+                    a.cut_top(6.0);
+                    for (app_id, cell) in chunk.iter().zip(row.columns(cols, 8.0)) {
+                        let name = st.app_name(app_id);
+                        ui.card(cell);
+                        ui.p.stroke(cell, c.card_radius.min(12.0), 1.0, c.line);
+                        let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
+                        ui.picture(&IconRef::App(key.clone()), lumo_core::rect(cell.cx() - 18.0, cell.y + 10.0, 36.0, 36.0));
+                        let fitted = ai::fit_line(ui, &name, cell.w - 8.0, 11.2, 600);
+                        ui.center(&fitted, lumo_core::rect(cell.x + 4.0, cell.bottom() - 22.0, cell.w - 8.0, 16.0), 11.2, 600, c.text);
+                        let s = ui.spot(cell, &name, c.card_radius.min(12.0), Act::App(app_id.clone()));
+                        s.alt = Act::Open(What::Menu(Menu::App(app_id.clone())));
+                    }
+                }
+            }
+        }
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
             let mut a = ui.p.area();
