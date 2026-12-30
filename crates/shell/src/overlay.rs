@@ -1684,7 +1684,10 @@ mod tests {
     fn floating_panels_leave_their_islands_in_place() {
         let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        // With `center_start = true` (v0.8.0 default), Start floats centered instead of growing from Pill.
+        // Classic default (`center_start = false`): Start morphs cleanly from middle Island::Pill.
+        assert!(!st.cfg.bar.center_start);
+        assert_eq!(grows_from(&st, &What::Start), Some(Island::Pill));
+        st.cfg.bar.center_start = true;
         assert_eq!(grows_from(&st, &What::Start), None);
         st.cfg.bar.center_start = false;
         for floating in [false, true, false] {

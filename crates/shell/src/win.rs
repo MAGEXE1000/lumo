@@ -307,13 +307,36 @@ pub fn register() -> Result<()> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         IDS.set([RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated")), call_message()]);
+        let app_icon = load_app_icon(hi, 0);
         for name in [CLASS, HOST] {
-            let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: name, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+            let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: hi.into(), hIcon: app_icon, lpszClassName: name, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
             if RegisterClassW(&wc) == 0 {
                 return Err(Error::from_thread());
             }
         }
         Ok(())
+    }
+}
+
+#[allow(clippy::manual_dangling_ptr)]
+fn load_app_icon(hi: HMODULE, size: i32) -> HICON {
+    unsafe {
+        LoadImageW(Some(hi.into()), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    }
+}
+
+fn attach_app_icons(h: HWND, hi: HMODULE) {
+    let big = load_app_icon(hi, 32);
+    let small = load_app_icon(hi, 16);
+    unsafe {
+        if !big.is_invalid() {
+            let _ = SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+        }
+        if !small.is_invalid() {
+            let _ = SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+        }
     }
 }
 
@@ -326,6 +349,7 @@ pub fn host() -> Result<isize> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HOST, &home(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None)?;
+        attach_app_icons(h, hi);
         let _ = RegisterShellHookWindow(h);
         let _ = RegisterPowerSettingNotification(h.into(), &windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
@@ -348,6 +372,7 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let input = CreateWindowExW(common, CLASS, &HSTRING::from(lumo_core::APP), WS_POPUP, x, y, 1, 1, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
         for h in [show, input] {
+            attach_app_icons(h, hi);
             // They cover the whole screen, but are not a program in full screen. Without this mark Windows takes them for one,
             // turns on "do not disturb" by itself, and notifications arrive without a sound.
             let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));

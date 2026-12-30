@@ -1519,7 +1519,7 @@ pub struct Bar {
     pub group_open: GroupOpen,
     /// Per-island Top / Bottom edge overrides (empty = all islands follow `cfg.bar.edge`).
     pub island_edges: BTreeMap<Island, FloatEdge>,
-    /// Open Start menu and Search floating centered above the taskbar (default `true`).
+    /// Open Start menu and Search floating centered above the taskbar (default `false` = morph from middle pill).
     pub center_start: bool,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
@@ -1993,7 +1993,7 @@ impl Default for Bar {
             bar_groups: vec![],
             group_open: GroupOpen::Popup,
             island_edges: BTreeMap::new(),
-            center_start: true,
+            center_start: false,
             tray_pins: vec![],
             hidden_tray: vec![],
             live_pos: LiveFloatPos::default(),
@@ -2809,7 +2809,7 @@ sources = ["https://example.com/quota.json"]
         assert!(c.bar.bar_groups.is_empty());
         assert_eq!(c.bar.group_open, GroupOpen::Popup);
         assert!(c.bar.island_edges.is_empty());
-        assert!(c.bar.center_start);
+        assert!(!c.bar.center_start);
         assert!(c.bar.hidden_tray.is_empty());
         assert!(c.alerts.pulse);
         assert_eq!(c.cursors, CursorConfig { style: CursorStyle::System, cursor_problem: false });
@@ -2832,7 +2832,7 @@ sources = ["https://example.com/quota.json"]
         assert!(c.bar.has_split_edges());
         assert_eq!(c.bar.group_for_app("CODE.EXE").map(|g| g.id.as_str()), Some("dev-tools"));
 
-        c.bar.center_start = false;
+        c.bar.center_start = true;
         assert!(c.bar.toggle_hidden_tray("app:steam:1"));
         assert!(c.bar.is_tray_hidden("APP:STEAM:1"));
         c.alerts.pulse = false;

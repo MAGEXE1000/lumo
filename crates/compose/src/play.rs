@@ -577,6 +577,36 @@ pub fn card_enter(v: &Visual, rise_px: f32, from_scale: f32, spring: Option<Spri
     Ok(())
 }
 
+/// Staggered 120Hz DirectComposition GPU cascade bounce for one horizontal content band (`i = 0, 1, 2, ...`)
+/// inside an opening panel or menu (0 extra RAM, 0% idle CPU, skipped when `reduced == true`):
+/// - Delay: `(band_index * 26).min(140)` ms
+/// - `Offset.Y`: `base_y_px + 14 DIP -> base_y_px` via silky bouncy spring (`omega = 22.0, zeta = 0.60`)
+/// - `Scale`: `(0.96, 0.96) -> (1.0, 1.0)` centered on the band
+/// - `Opacity`: `0.0 -> 1.0` (`140 ms` ease-out)
+pub fn band_cascade(
+    v: &Visual,
+    band_index: usize,
+    base_y_px: f32,
+    band_w_px: f32,
+    band_h_px: f32,
+    scale_dpi: f32,
+    reduced: bool,
+) -> Result<()> {
+    v.SetCenterPoint(Vector3 { X: band_w_px * 0.5, Y: band_h_px * 0.5, Z: 0.0 })?;
+    if reduced {
+        v.SetOffset(Vector3 { X: 0.0, Y: base_y_px, Z: 0.0 })?;
+        v.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        v.SetOpacity(1.0)?;
+        return Ok(());
+    }
+    let delay = Duration::from_millis((band_index as u64 * 26).min(140));
+    let spring = Some(Spring { omega: 22.0, zeta: 0.60 });
+    let rise_px = 14.0 * scale_dpi;
+    fade(v, Some(0.0), 1.0, Duration::from_millis(140), delay)?;
+    go(v, h!("Offset.Y"), Some(base_y_px + rise_px), base_y_px, spring, delay)?;
+    scale(v, Some(0.96), 1.0, spring, delay)
+}
+
 /// Tactile bouncy hover scale grow/settle for interactive cards (e.g. Timer / To-do cards).
 pub fn hover_scale(v: &Visual, hovered: bool, target_scale: f32, spring: Option<Spring>) -> Result<()> {
     let to = if hovered { target_scale.clamp(1.0, 1.08) } else { 1.0 };

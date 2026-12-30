@@ -28,7 +28,8 @@ pub struct Cx<'a> {
     pub lens: &'a Lens,
 }
 
-const TILE: f32 = 480.0;
+const TILE: f32 = 96.0;
+const CHROME_BAND: f32 = 84.0;
 /// Where strip `i` begins and how high it is. It ends on a whole pixel, or two strips would share one,
 /// and what is translucent would show a line there.
 fn strip(i: i32, total: f32, k: f32) -> (f32, f32) {
@@ -82,6 +83,10 @@ struct Body {
     thumb_fade_at: Option<Instant>,
     /// Becomes `true` after the first paint so scroll-revealed strips don't replay open entrance bounces.
     entered: bool,
+    /// Enable staggered GPU band cascade on first paint (disabled during horizontal deck swipes).
+    cascade: bool,
+    /// Starting band index so `Body` strips stagger smoothly right after the chrome header band.
+    cascade_base: usize,
     out: Out,
 }
 
@@ -198,6 +203,8 @@ impl Body {
             last_range: None,
             thumb_fade_at: None,
             entered: false,
+            cascade: true,
+            cascade_base: 1,
             out: Out::default(),
         })
     }
@@ -269,11 +276,16 @@ impl Body {
             self.strip_outs.insert(i, strip_out);
             if fresh {
                 let top = (y * k).round();
+                let h_px = (h * k).ceil();
                 l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
                 if self.limit() > 0.0 {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
                 strip_kids.InsertAtTop(&l.visual)?;
+                if !self.entered && self.cascade && !cx.motion.reduced {
+                    let idx = self.cascade_base + (i - from).max(0) as usize;
+                    let _ = play::band_cascade(&l.visual.cast()?, idx, top, self.area.w * k, h_px, k, false);
+                }
             }
         }
         self.last_range = Some((from, to));
@@ -1052,10 +1064,13 @@ pub struct Page {
     pin_above: ContainerVisual,
     root: ContainerVisual,
     above: ContainerVisual,
-    /// Dedicated underlay container strictly BELOW `chrome.visual` so GPU `TabPill` glides under crisp D2D text.
+    /// Dedicated underlay container strictly BELOW `chrome_host` so GPU `TabPill` glides under crisp D2D text.
     sprites_under: ContainerVisual,
     sprites_in: ContainerVisual,
-    chrome: Layer,
+    /// Container holding horizontal GPU chrome bands (`1` band for bar pills/tips, `~84 DIP` bands for panels & menus).
+    chrome_host: ContainerVisual,
+    chrome_bands: Vec<(Layer, f32, f32)>,
+    bands_entered: bool,
     size: Rect,
     body: Option<Body>,
     hover: Option<Frame>,
@@ -1087,7 +1102,9 @@ impl Drop for Page {
         for (_, d, _) in &mut self.dust {
             d.release();
         }
-        self.chrome.release();
+        for (band, _, _) in &self.chrome_bands {
+            band.release();
+        }
         self.old_bodies.clear();
         for s in self.sprites.values() {
             if let Some(pic) = &s.pic {
@@ -1110,15 +1127,15 @@ impl Page {
     fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
         let c = &cx.gfx.compositor;
         let (pin_root, pin_above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
-        let (root, above, sprites_under, sprites_in) = (
+        let (root, above, sprites_under, chrome_host, sprites_in) = (
+            c.CreateContainerVisual()?,
             c.CreateContainerVisual()?,
             c.CreateContainerVisual()?,
             c.CreateContainerVisual()?,
             c.CreateContainerVisual()?,
         );
-        let chrome = cx.gfx.layer()?;
         root.Children()?.InsertAtTop(&sprites_under)?;
-        root.Children()?.InsertAtTop(&chrome.visual)?;
+        root.Children()?.InsertAtTop(&chrome_host)?;
         root.Children()?.InsertAtTop(&sprites_in)?;
         pin_root.Children()?.InsertAtTop(&root)?;
         pin_above.Children()?.InsertAtTop(&above)?;
@@ -1131,7 +1148,9 @@ impl Page {
             above,
             sprites_under,
             sprites_in,
-            chrome,
+            chrome_host,
+            chrome_bands: vec![],
+            bands_entered: false,
             size: Rect::default(),
             body: None,
             hover: None,
@@ -1190,11 +1209,53 @@ impl Page {
         }
         let mut out = Out::default();
         let pal = cx.st.palette_for(w);
-        self.chrome.paint(at.w, at.h, k, |p| {
-            let mut ui = Ui::with_palette(p, cx.st, cx.ctx, pal);
-            views::draw(&mut ui, w);
-            out = ui.out;
-        })?;
+        let want_bands = !matches!(w, What::Island(_) | What::Tip(_) | What::Carried(_)) && at.h > 100.0;
+        let band_count = if want_bands {
+            ((at.h / CHROME_BAND).ceil() as usize).clamp(1, 8)
+        } else {
+            1
+        };
+        let band_kids = self.chrome_host.Children()?;
+        while self.chrome_bands.len() > band_count {
+            if let Some((old, _, _)) = self.chrome_bands.pop() {
+                let _ = band_kids.Remove(&old.visual);
+                old.release();
+            }
+        }
+        let step_px = (p.h / band_count as f32).floor().max(1.0);
+        let fresh_cascade = !self.bands_entered && want_bands && !cx.motion.reduced;
+        for i in 0..band_count {
+            let y0_px = i as f32 * step_px;
+            let y1_px = if i + 1 == band_count { p.h } else { (i + 1) as f32 * step_px };
+            let h_px = (y1_px - y0_px).max(1.0);
+            let y_dip = y0_px / k;
+            let h_dip = (h_px - 0.01).max(1.0) / k;
+            if i == self.chrome_bands.len() {
+                let l = cx.gfx.layer()?;
+                l.visual.SetOffset(Vector3 { X: 0.0, Y: y0_px, Z: 0.0 })?;
+                band_kids.InsertAtTop(&l.visual)?;
+                self.chrome_bands.push((l, y0_px, h_px));
+            }
+            let (ref layer, ref mut cur_y, ref mut cur_h) = self.chrome_bands[i];
+            let moved = (*cur_y - y0_px).abs() > 0.5 || (*cur_h - h_px).abs() > 0.5;
+            *cur_y = y0_px;
+            *cur_h = h_px;
+            layer.paint(at.w, h_dip, k, |painter| {
+                painter.inner(rect(0.0, -y_dip, at.w, at.h), |painter| {
+                    let mut ui = Ui::with_palette(painter, cx.st, cx.ctx, pal);
+                    views::draw(&mut ui, w);
+                    if i == 0 {
+                        out = ui.out;
+                    }
+                })
+            })?;
+            if fresh_cascade {
+                let _ = play::band_cascade(&layer.visual.cast()?, i, y0_px, p.w, h_px, k, false);
+            } else if moved {
+                layer.visual.SetOffset(Vector3 { X: 0.0, Y: y0_px, Z: 0.0 })?;
+            }
+        }
+        self.bands_entered = true;
         self.out = out;
         self.parts(cx, &pal)?;
         self.sprites(cx, &pal)?;
@@ -1203,6 +1264,9 @@ impl Page {
                 if swap || self.body.is_none() {
                     let was = self.body.take();
                     let mut b = Body::new(cx, &self.root, area, total)?;
+                    // Start body band cascade cleanly right after chrome header band (`index 1`) so
+                    // scrolling lists cascade in lockstep from top to bottom!
+                    b.cascade_base = if area.y > 40.0 { 1 } else { 0 };
                     if swap {
                         if cx.st.page_swipe_dir != 0 {
                             let dir = cx.st.page_swipe_dir;
@@ -1212,6 +1276,7 @@ impl Page {
                             b.scroller.SetCenterPoint(Vector3 { X: (area.w * k) * 0.5, Y: (area.h * k) * 0.5, Z: 0.0 })?;
                             // Suppress competing vertical enter bounce while sliding horizontally across deck pages.
                             b.entered = true;
+                            b.cascade = false;
                             if let Some(old) = was {
                                 play::swipe_deck_transition(&old.scroller.cast()?, &b.scroller.cast()?, dir, width_px, sp, out_dur)?;
                                 self.old_bodies.push((old, Instant::now() + out_dur));
@@ -1220,9 +1285,6 @@ impl Page {
                             }
                         } else {
                             fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                            if let Some(sp) = cx.motion.card_enter() {
-                                go(&b.scroller, h!("Offset.Y"), Some(16.0 * k), 0.0, Some(sp), Duration::ZERO)?;
-                            }
                             if let Some(old) = was {
                                 self.retire(cx, old)?;
                             }
@@ -1231,6 +1293,7 @@ impl Page {
                         self.drop_part(&old.clip);
                         let pos = b.scroll.go(Instant::now(), old.scroll_pos(), None);
                         glide(&b.scroller, 0.0, -(pos * k).round(), None)?;
+                        b.cascade = false;
                     }
                     // It must be in its place before it is seen for the first time.
                     b.mark(k, None)?;
@@ -1501,7 +1564,7 @@ impl Page {
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
             (Place::Body(_), Some(b)) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll_pos()),
-            _ => (self.root.clone(), self.chrome.visual.cast()?, x, y),
+            _ => (self.root.clone(), self.chrome_host.cast()?, x, y),
         };
         let v = play::bloom(cx.gfx, px(r, k), q * k, (x * k, y * k), light, time)?;
         host.Children()?.InsertAbove(&v, &above)?;
@@ -1597,7 +1660,7 @@ impl Page {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
-                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome_host)?;
                     self.hover = Some(f);
                 }
                 let target_px = px(r, k);
@@ -1779,16 +1842,19 @@ impl Surface {
         };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
-        let ent = s.page.out.entrance.filter(|e| e.is_active()).or_else(|| {
-            (!matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
-                .then(|| Entrance::new(0, 18.0, 0.95))
-        });
-        if let Some(ent) = ent {
-            let boosted = Entrance::new(ent.stagger_ms, ent.rise_px.max(18.0), ent.from_scale.min(0.95));
-            for v in [&s.page.root, &s.page.above] {
-                let _ = v.SetCenterPoint(Vector3 { X: s.page.size.w * anchor.0, Y: s.page.size.h * anchor.1, Z: 0.0 });
-                let vis: Visual = v.cast()?;
-                let _ = enter_visual(&vis, boosted, cx.scale, cx.motion.card_enter(), cx.motion.content_in());
+        let bands_active = s.page.chrome_bands.len() > 1 && !cx.motion.reduced;
+        if !bands_active {
+            let ent = s.page.out.entrance.filter(|e| e.is_active()).or_else(|| {
+                (!matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
+                    .then(|| Entrance::new(0, 18.0, 0.95))
+            });
+            if let Some(ent) = ent {
+                let boosted = Entrance::new(ent.stagger_ms, ent.rise_px.max(18.0), ent.from_scale.min(0.95));
+                for v in [&s.page.root, &s.page.above] {
+                    let _ = v.SetCenterPoint(Vector3 { X: s.page.size.w * anchor.0, Y: s.page.size.h * anchor.1, Z: 0.0 });
+                    let vis: Visual = v.cast()?;
+                    let _ = enter_visual(&vis, boosted, cx.scale, cx.motion.card_enter(), cx.motion.content_in());
+                }
             }
         }
         Ok(s)
@@ -1855,7 +1921,11 @@ impl Surface {
                         (horiz == 0.0 && !matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
                             .then(|| Entrance::new(0, 18.0, 0.95))
                     });
-                    if let Some(ent) = page_entrance.filter(|_| horiz == 0.0) {
+                    let bands_active = self.page.chrome_bands.len() > 1 && !cx.motion.reduced;
+                    if bands_active && horiz == 0.0 {
+                        // Individual chrome & body bands already stagger in smoothly with GPU springs;
+                        // leave `page.root` & `page.above` crisp at full opacity so bands never double-fade.
+                    } else if let Some(ent) = page_entrance.filter(|_| horiz == 0.0) {
                         // ALWAYS bounce `page.root` & `page.above` up visibly on fresh open / page switch
                         // (even when `Drawn::EnterCard` sprites also fire secondary staggered pops!).
                         let boosted = Entrance::new(ent.stagger_ms, ent.rise_px.max(18.0), ent.from_scale.min(0.95));

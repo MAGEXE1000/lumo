@@ -15,6 +15,7 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Done = windows::core::Result<()>;
@@ -98,6 +99,13 @@ impl InstallOpts {
     }
 }
 
+/// Ask Windows Explorer to flush its cached icon entry so updated `lumo.ico` appears immediately without rebooting.
+pub fn notify_icon_cache() {
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
 /// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
 /// Supports optional `--no-launch`, `--autostart`, and `--no-autostart` flags.
 pub fn install(args: &[String]) -> Done {
@@ -147,21 +155,32 @@ pub fn install(args: &[String]) -> Done {
         }
         None => {}
     }
+    notify_icon_cache();
     if from != to && !opts.no_launch {
         Command::new(&to).spawn().map_err(wrong)?;
     }
     Ok(())
 }
 
-/// After an update: *Installed apps* in Windows should show the version that is there now.
+/// After an update or version change: update *Installed apps*, refresh any Start Menu shortcut icon,
+/// and flush Explorer's icon cache so Windows displays the updated app icon immediately.
 pub fn refresh() {
+    let cur = exe();
     let to = home().join("lumo.exe");
-    if exe() != to || util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_none() {
-        return;
+    if cur == to && util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_some() {
+        let path = to.to_string_lossy();
+        let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
+        let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+        let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayIcon", &format!("{path},0"));
+        let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+        if shortcut().exists() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let _ = apps::write_link(&shortcut(), &path, "", tr("A shell for Windows 11"));
+        }
     }
-    let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
-    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
-    let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+    notify_icon_cache();
 }
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
