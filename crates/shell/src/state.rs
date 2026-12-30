@@ -3,7 +3,7 @@ use lumo_compose::Bitmap;
 use lumo_core::agents::{Agent, Phase};
 use lumo_core::color::{Color, ColorTheme, Palette};
 use lumo_core::config::{
-    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, Config, Island, MusicStyle, NotifyAnchor, PanelStyle, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
+    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, Config, Island, MusicStyle, NotifyAnchor, PanelStyle, ShortcutCmd, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
 };
 use lumo_core::date::{minutes, Date};
 use lumo_core::edit::TextBox;
@@ -72,6 +72,8 @@ pub enum What {
     Vault,
     /// Unified Connected Accounts hub (`AI`, `Passwords`, `Mail`).
     Accounts,
+    /// Native Coda / VoxMix Voice Mixer (`What::Voice` — DSP, virtual output, monitor, single-app routing).
+    Voice,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
@@ -253,6 +255,36 @@ pub enum Field {
     VaultApiClient,
     /// Inline Bitwarden API key client_secret (masked).
     VaultApiSecret,
+    /// Custom preset name input inside `What::Voice`.
+    VoicePresetName,
+}
+
+/// Active tab inside the Coda Voice Mixer (`What::Voice`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum VoiceTab {
+    #[default]
+    Clean,
+    Tone,
+    Effects,
+    Routing,
+}
+impl VoiceTab {
+    #[allow(dead_code)]
+    pub const ALL: [VoiceTab; 4] = [VoiceTab::Clean, VoiceTab::Tone, VoiceTab::Effects, VoiceTab::Routing];
+}
+
+/// Live runtime state of the Coda / VoxMix Voice Mixer (`What::Voice`).
+/// `engine` is lazy-allocated ONLY when `cfg.voice.enabled == true` (0 threads & 0 buffers when OFF!).
+#[derive(Default)]
+pub struct VoiceState {
+    pub engine: Option<os::voice::VoiceEngine>,
+    pub devices: Vec<os::voice::AudioDevice>,
+    pub routable_apps: Vec<os::voice::RoutableApp>,
+    pub meters: os::voice::VoiceMeters,
+    pub section: VoiceTab,
+    pub creating_preset: bool,
+    pub error: Option<String>,
 }
 
 /// Active tab inside the unified Connected Accounts hub (`What::Accounts`).
@@ -386,6 +418,7 @@ pub struct StartDrag {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub enum Slide {
     Volume,
     Brightness(isize),
@@ -396,6 +429,21 @@ pub enum Slide {
     BarGap,
     IconSize,
     Magnify,
+    // Coda Voice Mixer real-time sliders (0.0..=1.0 mapped to DSP range, lock-free live swap).
+    VoiceInputGain,
+    VoiceMonitorGain,
+    VoiceRoutedAppGain,
+    VoiceGateThresh,
+    VoiceDenoise,
+    VoiceDeesser,
+    VoiceCompThresh,
+    VoiceCompRatio,
+    VoiceCompMakeup,
+    VoiceEqLow,
+    VoiceEqMid,
+    VoiceEqHigh,
+    VoiceFxMix,
+    VoicePitch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,6 +457,8 @@ pub enum Session {
 
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
+/// A live DSP parameter edit inside the Coda Voice Mixer.
+pub type VoiceDspChange = Rc<dyn Fn(&mut lumo_core::config::VoiceDspSettings)>;
 
 /// Which programs of Claude tell its limits. Claude Code has to be connected; the app is read as well then.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -899,6 +949,62 @@ pub enum Act {
     ChangelogOpen,
     /// Close and permanently mark the current version's "What's New" changelog as seen.
     ChangelogDismiss,
+    /// Navigate back inside the same owning island (`st.panel_back` stack) or close if empty.
+    PanelBack,
+    /// Open the native Coda Voice Mixer (`What::Voice`) in-place on the current island (or Pill/Activity).
+    OpenVoice,
+    /// Start or stop the lazy-allocated Coda Voice Mixer audio engine.
+    VoiceTogglePower,
+    /// Switch active Voice Mixer preset (loads DSP settings & pushes lock-free live update).
+    VoiceSelectPreset(String),
+    /// Open inline custom preset name input in `What::Voice`.
+    VoiceSavePresetStart,
+    /// Save current live DSP settings as a named custom preset (`Field::VoicePresetName`).
+    VoiceSavePresetSubmit,
+    /// Cancel inline custom preset creation.
+    VoiceSavePresetCancel,
+    /// Delete a user-created custom Voice Mixer preset by ID.
+    VoiceDeletePreset(String),
+    /// Switch Voice Mixer section tab (`Clean`, `Tone`, `Effects`, `Routing`).
+    VoiceSetTab(VoiceTab),
+    /// Apply a live DSP tweak to `cfg.voice.dsp`, push lock-free `engine.update_live`, and debounce-save.
+    VoiceSetDsp(VoiceDspChange),
+    /// Toggle live sidetone monitor (hear yourself).
+    VoiceToggleMonitor,
+    /// Set monitor sidetone gain (`0.0..=2.0`).
+    VoiceSetMonitorGain(f32),
+    /// Set mic input gain (`0.0..=2.0`).
+    VoiceSetInputGain(f32),
+    /// Select WASAPI capture (microphone) endpoint ID.
+    VoiceSelectInput(String),
+    /// Select virtual output endpoint ID (VB-Cable / virtual audio driver).
+    VoiceSelectVirtualOut(String),
+    /// Select monitor output endpoint ID.
+    VoiceSelectMonitorOut(String),
+    /// Select (or clear) the single running app routed into the virtual output.
+    VoiceSelectRoutedApp(Option<String>),
+    /// Set single-app routed audio mix gain (`0.0..=1.5`).
+    VoiceSetRoutedAppGain(f32),
+    /// Re-enumerate WASAPI capture/render/virtual devices & active audio apps off the UI thread.
+    VoiceRefreshDevices,
+    /// Open VB-Cable / Virtual Audio Cable setup page when no virtual output is installed.
+    VoiceInstallVirtualCable,
+    /// Toggle one granular Disk Cleanup target ID inside `What::Disk`.
+    DiskToggleTarget(String),
+    /// Select or deselect all Disk Cleanup targets inside `What::Disk`.
+    DiskSelectAll(bool),
+    /// Clean all selected Disk Cleanup targets with live progress feedback.
+    DiskCleanSelected,
+    /// Re-scan `C:\` storage breakdown & cleanup targets off the UI thread.
+    DiskRescan,
+    /// Enter live global shortcut capture mode for `cmd` (sets `keys::CAPTURING`).
+    ShortcutStartCapture(ShortcutCmd),
+    /// Cancel active global shortcut capture mode.
+    ShortcutCancelCapture,
+    /// Clear / unbind a customizable global shortcut (`vk = 0`).
+    ShortcutClear(ShortcutCmd),
+    /// Reset all customizable 2-key global shortcuts back to `Ctrl+F5..F12` defaults.
+    ShortcutResetAll,
     ColorPicker,
     Quit,
     RestartExplorer,
@@ -1521,6 +1627,30 @@ pub struct State {
     pub disk_selected: HashSet<os::disk::CleanupKind>,
     pub disk_cleaning: bool,
     pub disk_report: Option<os::disk::CleanupReport>,
+    /// Fast `C:\` storage category breakdown for the glowing Dot-Matrix Storage Division Bar.
+    pub disk_breakdown: Option<os::disk::DiskBreakdown>,
+    /// Complete 9-target safe disk cleanup inventory (Old Installers unchecked by default).
+    pub disk_targets: Vec<os::disk::CleanupTarget>,
+    /// Selected cleanup target IDs (`"user-temp"`, `"browser-cache"`, etc.).
+    pub disk_target_selected: HashSet<String>,
+    /// Live cleanup progress fraction (`0.0..=1.0`) while `disk_cleaning == true`.
+    pub disk_clean_progress: f32,
+    /// Label of the cleanup target currently being cleaned.
+    pub disk_clean_label: String,
+    /// Latest complete cleanup report (`freed_bytes`, `files_removed`, etc.).
+    pub disk_clean_result: Option<os::disk::CleanupReport>,
+    /// Smooth `0.0 -> 1.0` spring animating the dot-matrix sweep when opening `What::Disk`.
+    pub disk_reveal: lumo_motion::Animated,
+    /// Native Coda / VoxMix Voice Mixer runtime state (`engine` is `None` while disabled!).
+    pub voice: VoiceState,
+    /// Magnetic grid snap preview while dragging the solo floating Live Activity pill (`Side::Live`).
+    pub live_snap_preview: Option<lumo_core::config::LiveFloatPos>,
+    /// Preserved owning island for in-place same-island subpanel navigation (`Vault`, `Accounts`, `Shelf`, `Voice`).
+    pub panel_anchor: Option<Island>,
+    /// In-place back-navigation history stack within the currently open island (cleared on close).
+    pub panel_back: Vec<What>,
+    /// Active customizable shortcut currently listening for a 2-key/3-key capture in Settings -> Shortcuts.
+    pub capturing_shortcut: Option<ShortcutCmd>,
     /// Live Windows Night Light toggle state (refreshed when Quick/Power opens).
     pub night_light: bool,
 
@@ -1771,9 +1901,25 @@ impl State {
             startup_loaded_at: None,
             disk_summary: None,
             disk_loading: false,
-            disk_selected: os::disk::CleanupKind::ALL.into_iter().collect(),
+            disk_selected: os::disk::CleanupKind::ALL.into_iter().filter(|k| k.default_checked()).collect(),
             disk_cleaning: false,
             disk_report: None,
+            disk_breakdown: None,
+            disk_targets: Vec::new(),
+            disk_target_selected: os::disk::CleanupKind::ALL
+                .into_iter()
+                .filter(|k| k.default_checked())
+                .map(|k| k.id().to_string())
+                .collect(),
+            disk_clean_progress: 0.0,
+            disk_clean_label: String::new(),
+            disk_clean_result: None,
+            disk_reveal: lumo_motion::Animated::new(1.0),
+            voice: VoiceState::default(),
+            live_snap_preview: None,
+            panel_anchor: None,
+            panel_back: Vec::new(),
+            capturing_shortcut: None,
             night_light: false,
             notes: vec![],
             notes_denied: false,
@@ -1899,6 +2045,16 @@ impl State {
     #[allow(dead_code)]
     pub fn home_timer_share(&self) -> f32 {
         self.home_split.value(Instant::now()).clamp(0.32, 0.68)
+    }
+    /// Current `0.0..=1.0` reveal progress for the glowing Dot-Matrix Storage Division Bar.
+    #[allow(dead_code)]
+    pub fn disk_reveal_value(&self) -> f32 {
+        self.disk_reveal.value(Instant::now()).clamp(0.0, 1.0)
+    }
+    /// True when the active panel has an in-place back destination (`Act::PanelBack`).
+    #[allow(dead_code)]
+    pub fn can_go_back(&self) -> bool {
+        !self.panel_back.is_empty()
     }
     pub fn h24(&self) -> bool {
         use lumo_core::config::Clock;
@@ -2065,7 +2221,7 @@ impl State {
             What::Island(_) => ThemePart::Bar,
             What::Start => ThemePart::Start,
             What::Quick(_) | What::Background => ThemePart::Quick,
-            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Shot | What::Code => ThemePart::Home,
+            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Voice | What::Shot | What::Code => ThemePart::Home,
             What::Toast | What::Notifications => ThemePart::Notifications,
             What::Settings(_) | What::Accounts | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
         }

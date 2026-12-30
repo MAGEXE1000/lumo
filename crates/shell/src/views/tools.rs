@@ -210,131 +210,251 @@ fn cleanup_label(kind: CleanupKind) -> &'static str {
         CleanupKind::BrowserCaches => tr("Browser caches"),
         CleanupKind::ShaderCache => tr("Shader caches"),
         CleanupKind::ThumbnailCache => tr("Thumbnail cache"),
+        CleanupKind::CrashDumps => tr("Crash dumps"),
+        CleanupKind::DeliveryOpt => tr("Delivery optimization"),
+        CleanupKind::OldInstallers => tr("Old installers (30d+)"),
+    }
+}
+
+fn division_label(k: lumo_platform::disk::StorageCategoryKind) -> &'static str {
+    use lumo_platform::disk::StorageCategoryKind as K;
+    match k {
+        K::Apps => tr("Apps"),
+        K::System => tr("System"),
+        K::MediaGames => tr("Media"),
+        K::DownloadsDocs => tr("Docs"),
+        K::CachesTemp => tr("Caches"),
+        K::RecycleBin => tr("Trash"),
+        K::Other => tr("Other"),
+        K::Free => tr("Free"),
     }
 }
 
 pub fn disk_size(st: &State, ctx: Ctx) -> (f32, f32) {
-    let report_h = if st.disk_report.is_some() { 48.0 } else { 0.0 };
-    let h = PAD + 36.0 + 10.0 + 96.0 + 12.0 + 24.0 + (CleanupKind::ALL.len() as f32 * CAT_ROW_H).min(276.0) + 12.0 + report_h + 44.0 + PAD;
-    (402.0, h.min(ctx.h - 24.0))
+    let report_h = if st.disk_clean_result.is_some() || st.disk_report.is_some() { 46.0 } else { 0.0 };
+    let n = st.disk_targets.len().max(CleanupKind::ALL.len());
+    let list_h = (n as f32 * CAT_ROW_H).min(248.0);
+    let h = PAD + 36.0 + 10.0 + 148.0 + 12.0 + 26.0 + list_h + 12.0 + report_h + 44.0 + PAD;
+    (442.0_f32.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
 }
 
 pub fn draw_disk(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
+    ui.out.entrance = Some(Entrance::card(0));
 
-    // Header: < Storage + Refresh.
+    // Header: `<` Back + bold "Storage" + used/total readout + Rescan icon button.
     let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
     let back = head.cut_left(34.0).center(34.0, 34.0);
     ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
     ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Home));
+    let back_act = if st.can_go_back() { Act::PanelBack } else { Act::Open(What::Home) };
+    ui.spot(back, tr("Back"), 17.0, back_act).tip = Some(tr("Back").into());
     head.cut_left(10.0);
 
     let ref_r = head.cut_right(34.0).center(34.0, 34.0);
     ui.p.circle(ref_r.cx(), ref_r.cy(), 17.0, c.card);
-    ui.p.icon(g::REFRESH, ref_r, 16.5, if st.disk_loading { c.accent } else { c.text });
-    ui.spot(ref_r, tr("Refresh"), 17.0, Act::DiskRefresh).tip = Some(tr("Refresh").into());
+    ui.p.icon(g::REFRESH, ref_r, 16.0, if st.disk_loading { c.accent } else { c.text });
+    ui.spot(ref_r, tr("Rescan"), 17.0, Act::DiskRescan).tip = Some(tr("Rescan").into());
     head.cut_right(8.0);
-    ui.enter_heading("disk:hdr:title", tr("Disk cleanup"), head, 18.5, 700, c.text, lumo_compose::Align::Left);
 
-    // Hero storage summary card.
-    let hero = a.cut_top(96.0);
+    let (total, used, free) = if let Some(b) = &st.disk_breakdown {
+        (b.total_bytes, b.used_bytes, b.free_bytes)
+    } else if let Some(s) = &st.disk_summary {
+        (s.total_bytes, s.used_bytes, s.free_bytes)
+    } else {
+        let d = st.stats.disks.first().cloned().unwrap_or_default();
+        (d.total, d.total.saturating_sub(d.free), d.free)
+    };
+    let summary_txt = format!("{} / {}", bytes(used), bytes(total));
+    let sw = ui.p.measure(&summary_txt, 12.0, 600).ceil() + 8.0;
+    ui.right(&summary_txt, head.cut_right(sw), 12.0, 600, c.dim);
+    head.cut_right(6.0);
+    ui.enter_heading("disk:hdr:title", tr("Storage"), head, 18.0, 800, c.text, lumo_compose::Align::Left);
+
+    // Hero Glowing Dot-Matrix Storage Division Card!
+    let hero = a.cut_top(148.0);
     a.cut_top(12.0);
     ui.card(hero);
-    let mut hr = hero.inset(16.0, 12.0);
-    let (total, used, free, reclaim) = match &st.disk_summary {
-        Some(s) => (s.total_bytes, s.used_bytes, s.free_bytes, s.reclaimable_bytes),
-        None => {
-            let d = st.stats.disks.first().cloned().unwrap_or_default();
-            (d.total, d.total.saturating_sub(d.free), d.free, 0)
-        }
-    };
-    let used_frac = if total > 0 { (used as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
-    let mut top = hr.cut_top(44.0);
-    let ring = top.cut_left(44.0);
-    ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, used_frac, super::bar::load_color(&c, used_frac), c.track);
-    ui.p.icon(g::DISK, ring, 16.0, c.text);
-    top.cut_left(12.0);
-    if reclaim > 0 {
-        let rec_txt = tr("{} reclaimable").replace("{}", &bytes(reclaim));
-        let rw = ui.p.measure(&rec_txt, 12.0, 700) + 18.0;
-        let pill = top.cut_right(rw).center(rw, 26.0);
-        ui.p.fill(pill, 13.0, c.good.alpha(0.18));
-        ui.center(&rec_txt, pill, 12.0, 700, c.good);
-        top.cut_right(6.0);
-    }
-    let free_title = tr("{} free").replace("{}", &bytes(free));
-    ui.text(&free_title, rect(top.x, top.y + 2.0, top.w, 22.0), 17.5, 800, c.text);
-    let sub = format!("{} / {}", bytes(used), bytes(total));
-    ui.text(&sub, rect(top.x, top.y + 24.0, top.w, 17.0), 12.0, 500, c.dim);
+    let mut hr = hero.inset(14.0, 12.0);
 
-    hr.cut_top(8.0);
-    let bar = rect(hr.x, hr.y, hr.w, 16.0);
-    let busy = st.disk_loading || st.disk_cleaning;
-    ui.wavy_progress(
-        "disk:hero:bar",
-        bar,
-        if busy { -1.0 } else { used_frac },
-        super::bar::load_color(&c, used_frac),
-        c.track,
-        busy,
-    );
+    let mut top = hr.cut_top(26.0);
+    let free_lbl = tr("{} free").replace("{}", &bytes(free));
+    let fw = ui.p.measure(&free_lbl, 13.5, 800).ceil() + 8.0;
+    ui.text(&free_lbl, top.cut_left(fw.min(top.w * 0.6)), 13.5, 800, c.text);
+    let drive_lbl = st.disk_breakdown.as_ref().map_or("C:\\", |b| b.drive_label.as_str());
+    let pct_used = if total > 0 { ((used as f32 / total as f32) * 100.0).round() as u32 } else { 0 };
+    let used_lbl = format!("{drive_lbl} · {pct_used}%");
+    ui.right(&used_lbl, top, 12.0, 600, c.dim);
+    hr.cut_top(6.0);
 
-    // Bottom clean button + optional last cleanup report banner.
-    let mut foot = a.cut_bottom(44.0);
-    a.cut_bottom(10.0);
-    if let Some(rep) = &st.disk_report {
-        let banner = a.cut_bottom(38.0);
-        a.cut_bottom(10.0);
-        ui.p.fill(banner, 12.0, c.good.alpha(0.16));
-        let msg = tr("Freed {} ({} files)").replace("{}", &bytes(rep.freed_bytes));
-        let msg = msg.replacen("{}", &rep.files_removed.to_string(), 1);
-        ui.center(&msg, banner.inset(10.0, 0.0), 12.5, 700, c.good);
-    }
-    let selected_bytes: u64 = st
-        .disk_summary
-        .as_ref()
-        .map(|s| s.categories.iter().filter(|cat| st.disk_selected.contains(&cat.kind)).map(|cat| cat.bytes).sum())
-        .unwrap_or(0);
-    let clean_lbl = if st.disk_cleaning {
-        tr("Cleaning…").to_string()
-    } else if selected_bytes > 0 {
-        tr("Clean selected ({})").replace("{}", &bytes(selected_bytes))
+    // Animated Glowing Dot-Matrix Division Bar (`draw_storage_dot_matrix`).
+    let bar_r = hr.cut_top(48.0);
+    let segments: Vec<MatrixSegment> = if let Some(b) = &st.disk_breakdown {
+        let denom = b.total_bytes.max(1) as f32;
+        b.divisions
+            .iter()
+            .filter(|d| d.kind != lumo_platform::disk::StorageCategoryKind::Free && d.bytes > 0)
+            .map(|d| MatrixSegment {
+                frac: (d.bytes as f32 / denom).clamp(0.0, 1.0),
+                color: lumo_core::color::rgb(d.color_hex),
+            })
+            .collect()
     } else {
-        tr("Clean selected").to_string()
+        let frac = if total > 0 { (used as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        vec![MatrixSegment { frac, color: c.accent }]
     };
-    let can_clean = !st.disk_cleaning && !st.disk_selected.is_empty();
-    let settings_w = 44.0;
-    let set_btn = foot.cut_right(settings_w);
-    foot.cut_right(8.0);
-    ui.p.fill(set_btn, 14.0, c.card);
-    ui.p.icon(g::EXTERNAL, set_btn, 18.0, c.text);
-    ui.spot(set_btn, tr("Free up space"), 14.0, Act::Url("ms-settings:storagesense".into())).tip = Some(tr("Free up space").into());
+    draw_storage_dot_matrix(ui.p, bar_r, &segments, st.disk_reveal_value(), c.dark);
+    hr.cut_top(8.0);
 
-    ui.p.fill(foot, 14.0, if can_clean { c.accent } else { c.track });
-    let mut btn_in = foot.center((ui.p.measure(&clean_lbl, 13.5, 700) + 26.0).min(foot.w - 16.0), foot.h);
-    let fg = if can_clean { c.on_accent } else { c.dim };
-    ui.p.icon(g::TRASH_FULL, btn_in.cut_left(18.0), 16.5, fg);
-    btn_in.cut_left(6.0);
-    ui.text(&clean_lbl, btn_in, 13.5, 700, fg);
-    if can_clean {
-        ui.spot(foot, &clean_lbl, 14.0, Act::DiskClean);
+    // Compact 2-row wrapping proportional legend (colored dot + concise label + exact size, zero truncation!).
+    if let Some(b) = &st.disk_breakdown {
+        let divs: Vec<_> = b.divisions.iter().filter(|d| d.bytes > 0).take(6).collect();
+        let row1 = hr.cut_top(18.0);
+        hr.cut_top(4.0);
+        let row2 = hr.cut_top(18.0);
+        for (slice, row_r) in [(&divs[..divs.len().min(3)], row1), (&divs[divs.len().min(3)..], row2)] {
+            if slice.is_empty() {
+                continue;
+            }
+            for (d, cell) in slice.iter().zip(row_r.columns(3, 6.0)) {
+                let col = if d.kind == lumo_platform::disk::StorageCategoryKind::Free {
+                    c.faint
+                } else {
+                    lumo_core::color::rgb(d.color_hex)
+                };
+                ui.p.circle(cell.x + 4.0, cell.cy(), 3.2, col);
+                let sz = bytes(d.bytes);
+                let lbl = format!("{} · {}", division_label(d.kind), sz);
+                let fitted = super::ai::fit_line(ui, &lbl, cell.w - 11.0, 10.6, 600);
+                ui.text(&fitted, rect(cell.x + 11.0, cell.y, cell.w - 11.0, cell.h), 10.6, 600, c.dim);
+            }
+        }
     }
 
-    // Category checklist header + scrollable body.
-    ui.text(tr("Safe to clean"), a.cut_top(24.0).inset(4.0, 0.0), 12.5, 700, c.dim);
-    if st.disk_loading && st.disk_summary.is_none() {
+    // Bottom CTA / Cleaning WavyBar + optional freed-bytes celebration banner.
+    let foot = a.cut_bottom(44.0);
+    a.cut_bottom(10.0);
+    if let Some(rep) = st.disk_clean_result.as_ref().or(st.disk_report.as_ref()) {
+        let banner = a.cut_bottom(36.0);
+        a.cut_bottom(10.0);
+        ui.p.fill(banner, 12.0, c.good.alpha(if c.dark { 0.18 } else { 0.12 }));
+        let mut bi = banner.inset(12.0, 0.0);
+        ui.p.icon(g::CHECK, bi.cut_left(16.0), 14.0, c.good);
+        bi.cut_left(6.0);
+        let msg = tr("Freed {} ({} files)")
+            .replace("{}", &bytes(rep.freed_bytes))
+            .replacen("{}", &rep.files_removed.to_string(), 1);
+        ui.text(&super::ai::fit_line(ui, &msg, bi.w, 12.2, 700), bi, 12.2, 700, c.good);
+    }
+
+    if st.disk_cleaning {
+        ui.card(foot);
+        let mut ci = foot.inset(12.0, 6.0);
+        let lbl = if st.disk_clean_label.is_empty() { tr("Cleaning…") } else { st.disk_clean_label.as_str() };
+        let pct_s = format!("{}%", (st.disk_clean_progress.clamp(0.0, 1.0) * 100.0).round() as u32);
+        let top_c = ci.cut_top(15.0);
+        ui.text(&super::ai::fit_line(ui, lbl, top_c.w - 42.0, 11.2, 700), rect(top_c.x, top_c.y, top_c.w - 42.0, top_c.h), 11.2, 700, c.text);
+        ui.right(&pct_s, top_c, 11.2, 700, c.accent);
+        ci.cut_top(3.0);
+        let prog = if st.disk_clean_progress > 0.01 { st.disk_clean_progress } else { -1.0 };
+        ui.wavy_progress("disk:clean:wave", ci, prog, c.accent, c.track, true);
+    } else {
+        let mut frow = foot;
+        let selected_bytes: u64 = if !st.disk_targets.is_empty() {
+            st.disk_targets
+                .iter()
+                .filter(|t| st.disk_target_selected.contains(&t.id))
+                .map(|t| t.bytes)
+                .sum()
+        } else {
+            st.disk_summary
+                .as_ref()
+                .map(|s| s.categories.iter().filter(|cat| st.disk_selected.contains(&cat.kind)).map(|cat| cat.bytes).sum())
+                .unwrap_or(0)
+        };
+        let clean_lbl = if selected_bytes > 0 {
+            format!("{} {}", tr("Clean"), bytes(selected_bytes))
+        } else {
+            tr("Clean selected").to_string()
+        };
+        let has_sel = !st.disk_target_selected.is_empty() || !st.disk_selected.is_empty();
+        let set_btn = frow.cut_right(44.0);
+        frow.cut_right(8.0);
+        ui.p.fill(set_btn, 14.0, c.card);
+        ui.p.icon(g::EXTERNAL, set_btn, 17.5, c.text);
+        ui.spot(set_btn, tr("Free up space"), 14.0, Act::Url("ms-settings:storagesense".into()))
+            .tip = Some(tr("Free up space").into());
+
+        ui.p.fill(frow, 14.0, if has_sel { c.accent } else { c.track });
+        let fg = if has_sel { c.on_accent } else { c.dim };
+        let tw = ui.p.measure(&clean_lbl, 13.5, 700).ceil() + 28.0;
+        let mut btn_in = frow.center(tw.min(frow.w - 16.0), frow.h);
+        ui.p.icon(g::TRASH_FULL, btn_in.cut_left(18.0), 16.0, fg);
+        btn_in.cut_left(6.0);
+        ui.text(&clean_lbl, btn_in, 13.5, 700, fg);
+        if has_sel {
+            ui.spot(frow, &clean_lbl, 14.0, Act::DiskCleanSelected);
+        }
+    }
+
+    // Checklist header + Select all toggle.
+    let mut lh = a.cut_top(26.0);
+    let total_targets = st.disk_targets.len().max(CleanupKind::ALL.len());
+    let all_on = total_targets > 0 && st.disk_target_selected.len() >= total_targets;
+    let sa_lbl = if all_on { tr("Deselect all") } else { tr("Select all") };
+    let saw = ui.p.measure(sa_lbl, 11.2, 700).ceil() + 18.0;
+    let sa_r = lh.cut_right(saw).center(saw, 22.0);
+    ui.p.fill(sa_r, 11.0, c.card);
+    ui.center(sa_lbl, sa_r, 11.2, 700, c.accent);
+    ui.spot(sa_r, sa_lbl, 11.0, Act::DiskSelectAll(!all_on));
+    ui.text(tr("Safe to clean"), lh.inset(4.0, 0.0), 12.2, 700, c.dim);
+
+    if st.disk_loading && st.disk_targets.is_empty() && st.disk_summary.is_none() {
         ui.empty(a, g::DISK, tr("Scanning caches…"), "");
     } else {
-        ui.out.body = Some((a, CleanupKind::ALL.len() as f32 * CAT_ROW_H + 4.0));
+        ui.out.body = Some((a, (total_targets as f32 * CAT_ROW_H + 6.0).max(a.h)));
     }
 }
 
 pub fn disk_body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
+
+    if !st.disk_targets.is_empty() {
+        for t in &st.disk_targets {
+            let row = a.cut_top(CAT_ROW_H).inset(0.0, 3.0);
+            let on = st.disk_target_selected.contains(&t.id);
+            let lbl = cleanup_label(t.kind);
+            ui.card(row);
+            ui.spot(row, lbl, c.card_radius, Act::DiskToggleTarget(t.id.clone())).role = Role::Toggle(on);
+
+            let mut r = row.inset(12.0, 0.0);
+            let chk = r.cut_left(24.0).center(20.0, 20.0);
+            ui.out.sprites.push(Sprite {
+                key: format!("disk:chk:{}", t.id),
+                r: chk,
+                draw: Drawn::CheckDot { checked: on, bg: if on { c.accent } else { c.faint }, fg: c.on_accent },
+                magnify: false,
+                delay_ms: 0,
+            });
+            r.cut_left(10.0);
+            let size_txt = if t.bytes == 0 { "0 B".to_string() } else { bytes(t.bytes) };
+            let sw = ui.p.measure(&size_txt, 12.8, 700).ceil() + 8.0;
+            ui.right(&size_txt, r.cut_right(sw), 12.8, 700, if t.bytes > 0 { c.text } else { c.faint });
+            r.cut_right(8.0);
+            ui.text(&super::ai::fit_line(ui, lbl, r.w, 13.2, 700), rect(r.x, r.y + 7.0, r.w, 19.0), 13.2, 700, c.text);
+            let sub = if t.file_count == 0 {
+                tr("Empty").to_string()
+            } else {
+                lumo_core::i18n::plural(t.file_count, "item", "items")
+            };
+            ui.text(&sub, rect(r.x, r.y + 26.0, r.w, 16.0), 11.4, 500, c.dim);
+        }
+        return;
+    }
+
     for kind in CleanupKind::ALL {
         let row = a.cut_top(CAT_ROW_H).inset(0.0, 3.0);
         let on = st.disk_selected.contains(&kind);
@@ -343,8 +463,9 @@ pub fn disk_body(ui: &mut Ui) {
             .as_ref()
             .and_then(|s| s.categories.iter().find(|x| x.kind == kind))
             .map_or((0, 0), |x| (x.bytes, x.file_count));
+        let lbl = cleanup_label(kind);
         ui.card(row);
-        ui.spot(row, cleanup_label(kind), c.card_radius, Act::DiskToggle(kind)).role = Role::Toggle(on);
+        ui.spot(row, lbl, c.card_radius, Act::DiskToggle(kind)).role = Role::Toggle(on);
 
         let mut r = row.inset(12.0, 0.0);
         let chk = r.cut_left(24.0).center(20.0, 20.0);
@@ -357,15 +478,15 @@ pub fn disk_body(ui: &mut Ui) {
         });
         r.cut_left(10.0);
         let size_txt = if sz == 0 { "0 B".to_string() } else { bytes(sz) };
-        let sw = ui.p.measure(&size_txt, 13.0, 700) + 6.0;
-        ui.right(&size_txt, r.cut_right(sw), 13.0, 700, if sz > 0 { c.text } else { c.faint });
+        let sw = ui.p.measure(&size_txt, 12.8, 700).ceil() + 8.0;
+        ui.right(&size_txt, r.cut_right(sw), 12.8, 700, if sz > 0 { c.text } else { c.faint });
         r.cut_right(8.0);
-        ui.text(cleanup_label(kind), rect(r.x, r.y + 7.0, r.w, 19.0), 13.5, 700, c.text);
+        ui.text(&super::ai::fit_line(ui, lbl, r.w, 13.2, 700), rect(r.x, r.y + 7.0, r.w, 19.0), 13.2, 700, c.text);
         let sub = if count == 0 {
             tr("Empty").to_string()
         } else {
             lumo_core::i18n::plural(count, "item", "items")
         };
-        ui.text(&sub, rect(r.x, r.y + 26.0, r.w, 16.0), 11.5, 500, c.dim);
+        ui.text(&sub, rect(r.x, r.y + 26.0, r.w, 16.0), 11.4, 500, c.dim);
     }
 }

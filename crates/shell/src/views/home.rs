@@ -1744,9 +1744,9 @@ fn draw_music_mini(ui: &mut Ui) {
 }
 
 /// Revamped Smooth Tools panel: Focus hero card, Clock/Calendar/Reminders tiles,
-/// Notes & Habits cards, Calculator, Convert, Clipboard, File Shelf, Passwords & Accounts rows, and Spaces launcher card.
+/// Notes & Habits cards, Calculator, Convert, Clipboard, File Shelf, Voice Mixer, Passwords & Accounts rows, and Spaces launcher card.
 pub fn tools_size(_st: &State, ctx: Ctx) -> (f32, f32) {
-    (412.0, 744.0f32.min(ctx.h - 24.0))
+    (412.0, 790.0f32.min(ctx.h - 24.0))
 }
 
 pub fn draw_tools(ui: &mut Ui) {
@@ -1965,6 +1965,32 @@ pub fn draw_tools(ui: &mut Ui) {
         let sw = ui.p.measure(tr("File Shelf"), 14.2, 700) + 10.0;
         ui.text(tr("File Shelf"), r.cut_left(sw), 14.2, 700, c.text);
         ui.right(&shelf_hint, r, 13.0, 500, if shelf_count > 0 { c.accent } else { c.dim });
+    }
+    ui.p.fill(rect(a.x + 8.0, a.y, a.w - 16.0, 1.0), 0.0, c.line);
+    a.cut_top(1.0);
+
+    let voice_row = a.cut_top(43.0);
+    let voice_on = st.cfg.voice.enabled;
+    let voice_hint = if voice_on {
+        let preset_name = st
+            .cfg
+            .voice
+            .presets
+            .iter()
+            .find(|p| p.id == st.cfg.voice.active_preset)
+            .map_or(tr("Live"), |p| p.name.as_str());
+        format!("{} · {preset_name}", tr("Live"))
+    } else {
+        tr("Off").to_string()
+    };
+    {
+        ui.spot(voice_row, tr("Voice Mixer"), 12.0, Act::OpenVoice);
+        let mut r = voice_row.inset(8.0, 0.0);
+        ui.p.icon(g::VOICE_MIXER, r.cut_left(22.0), 18.0, if voice_on { c.good } else { c.dim });
+        r.cut_left(8.0);
+        let vw = ui.p.measure(tr("Voice Mixer"), 14.2, 700) + 10.0;
+        ui.text(tr("Voice Mixer"), r.cut_left(vw), 14.2, 700, c.text);
+        ui.right(&super::ai::fit_line(ui, &voice_hint, r.w, 12.6, 600), r, 12.6, 600, if voice_on { c.good } else { c.dim });
     }
     a.cut_top(8.0);
 

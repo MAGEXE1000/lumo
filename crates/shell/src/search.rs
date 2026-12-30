@@ -122,7 +122,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known + utility));
         }
     }
-    let commands: [(&'static str, char, Act); 22] = [
+    let commands: [(&'static str, char, Act); 24] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Accounts", g::USER_PLUS, Act::OpenAccounts(AccountsTab::Ai)),
         ("AI Hub", g::SPARKLES, Act::OpenAi),
@@ -139,6 +139,8 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Shelf", g::SHELF, Act::OpenShelf),
+        ("Voice Mixer", g::VOICE_MIXER, Act::OpenVoice),
+        ("Coda", g::VOICE_MIXER, Act::OpenVoice),
         ("Colour picker", g::PICKER, Act::ColorPicker),
         ("Task Manager", g::ACTIVITY, Act::OpenTaskManager),
         ("Tools", g::TOOLS, Act::Open(What::Tools)),

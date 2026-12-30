@@ -436,6 +436,18 @@ fn activity_island(f: &mut Flow, st: &State) {
                 s.role = Role::Toggle(call_muted);
                 s.tip = Some(tr("Sound").into());
             });
+            f.gap(if compact { 5.0 } else { 6.0 });
+            // Direct inline 1-click Coda Voice Mixer button (emerald/accent glow when live).
+            let voice_on = st.cfg.voice.enabled;
+            f.add(btn, |ui, r| {
+                let b = r.center(btn, btn);
+                let (bg, fg) = if voice_on { (c.good, ink_on(c.good)) } else { (c.track, c.text) };
+                ui.p.circle(b.cx(), b.cy(), btn / 2.0, bg);
+                ui.p.icon(g::VOICE_MIXER, b, 15.5, fg);
+                let s = ui.spot(b, tr("Voice Mixer"), btn / 2.0, Act::OpenVoice);
+                s.role = Role::Toggle(voice_on);
+                s.tip = Some(tr("Voice Mixer").into());
+            });
             f.gap(6.0);
         }
         ActivityPill::Recording => {

@@ -30,8 +30,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let rec = live.is_recording() && st.active_call().is_none();
     let switcher_h = if st.live_activities().len() >= 2 { 34.0 + 10.0 } else { 0.0 };
     let top_card = if rec { 184.0 } else { 214.0 };
+    let voice_h = if rec { 0.0 } else { 94.0 + 12.0 };
     let devs = devices_height(st, rec);
-    let h = PAD + switcher_h + 30.0 + 10.0 + top_card + 14.0 + devs + PAD;
+    let h = PAD + switcher_h + 30.0 + 10.0 + top_card + 12.0 + voice_h + devs + PAD;
     (W, h.min(ctx.h - 28.0))
 }
 
@@ -161,8 +162,59 @@ pub fn draw(ui: &mut Ui) {
         draw_action_tile(ui, cols[3], g::HANGUP, leave_lbl, (HANGUP_RED, Color::WHITE), Act::CallHangUp, None);
     }
 
-    a.cut_top(14.0);
+    a.cut_top(12.0);
+    if !rec {
+        draw_voice_quick_card(ui, a.cut_top(94.0));
+        a.cut_top(12.0);
+    }
     ui.out.body = Some((a, devices_height(st, rec)));
+}
+
+fn draw_voice_quick_card(ui: &mut Ui, r: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let on = st.cfg.voice.enabled;
+    ui.card(r);
+    let mut inner = r.inset(13.0, 10.0);
+
+    // Top row: Voice Mixer badge + label + power toggle + Open arrow.
+    let mut top = inner.cut_top(30.0);
+    let open_r = top.cut_right(28.0).center(26.0, 26.0);
+    ui.p.circle(open_r.cx(), open_r.cy(), 13.0, c.well);
+    ui.p.icon(g::RIGHT, open_r, 12.5, c.text);
+    ui.spot(open_r, tr("Voice Mixer"), 13.0, Act::OpenVoice).tip = Some(tr("Voice Mixer").into());
+    top.cut_right(6.0);
+
+    let tog_r = top.cut_right(42.0).center(40.0, 22.0);
+    ui.p.toggle_switch(tog_r, on, &c, true);
+    ui.spot(tog_r, tr("Voice Mixer"), 11.0, Act::VoiceTogglePower).role = Role::Toggle(on);
+    top.cut_right(8.0);
+
+    let icon_r = top.cut_left(26.0).center(26.0, 26.0);
+    let bcol = if on { c.good } else { c.accent };
+    ui.p.fill(icon_r, 8.0, bcol.alpha(if c.dark { 0.20 } else { 0.14 }));
+    ui.p.icon(g::VOICE_MIXER, icon_r, 14.5, bcol);
+    top.cut_left(8.0);
+    ui.text(tr("Voice Mixer"), top, 13.5, 700, c.text);
+    ui.spot(rect(r.x, r.y, tog_r.x - r.x - 4.0, 44.0), tr("Voice Mixer"), 12.0, Act::OpenVoice);
+
+    inner.cut_top(8.0);
+    // 1-click quick preset pills right inside the Call panel!
+    let prow = inner.cut_top(26.0);
+    let mut x = prow.x;
+    for preset in st.cfg.voice.presets.iter().take(4) {
+        let rem = prow.right() - x;
+        if rem < 52.0 {
+            break;
+        }
+        let sel = on && st.cfg.voice.active_preset == preset.id;
+        let short = preset.name.split_whitespace().next().unwrap_or(&preset.name);
+        let w = (ui.p.measure(short, 11.0, 700).ceil() + 18.0).min(rem).min(96.0);
+        let pill = rect(x, prow.y, w, 26.0);
+        ui.p.fill(pill, 13.0, if sel { c.accent } else { c.well });
+        ui.center(short, pill.inset(4.0, 0.0), 11.0, if sel { 700 } else { 600 }, if sel { c.on_accent } else { c.dim });
+        ui.spot(pill, &preset.name, 13.0, Act::VoiceSelectPreset(preset.id.clone())).role = Role::Radio(sel);
+        x += w + 5.0;
+    }
 }
 
 fn draw_device_section(ui: &mut Ui, a: &mut Rect, heading: &str, devices: &[Device], active_id: &str, input: bool) {

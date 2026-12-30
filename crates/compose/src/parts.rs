@@ -1385,6 +1385,207 @@ impl Drop for WavyBar {
     }
 }
 
+/// A proportional colored category slice inside `draw_storage_dot_matrix`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatrixSegment {
+    /// Share of the full storage capacity in `0.0..=1.0`.
+    pub frac: f32,
+    /// Category accent color.
+    pub color: Color,
+}
+
+#[inline]
+fn matrix_hash(col: u32, row: u32, seg: u32) -> f32 {
+    let mut x = col
+        .wrapping_mul(0x9e37_79b9)
+        ^ row.wrapping_mul(0x85eb_ca6b)
+        ^ seg.wrapping_mul(0xc2b2_ae35);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    (x & 0x00ff_ffff) as f32 / 16_777_216.0
+}
+
+/// Render a glowing dot-matrix storage division bar inside `r`:
+/// - Deep rounded obsidian (or porcelain in Light mode) capsule (`rx = 12 DIP`, hairline border).
+/// - Proportional horizontal bands separated by crisp `2 DIP` channels, each painted with a subtle
+///   color-tinted ambient glow and an 8-row grid of crisp `3×3 DIP` micro-squares (`2 DIP` gaps)
+///   with deterministic pseudo-random luminance density (bright illuminated, mid-lit, and dimmed).
+/// - Remaining free space tail rendered as faint dimmed neutral dots.
+/// - `reveal` in `0.0..=1.0` sweeps cleanly left-to-right with per-column wave easing and a subtle
+///   sparkle bloom right along the advancing illumination wave front!
+pub fn draw_storage_dot_matrix(
+    p: &crate::painter::Painter,
+    r: Rect,
+    segments: &[MatrixSegment],
+    reveal: f32,
+    dark: bool,
+) {
+    use lumo_shapes::color::rgb;
+    if r.w <= 12.0 || r.h <= 12.0 || !p.sees(r) {
+        return;
+    }
+    let rad = 12.0f32.min(r.h * 0.5).min(r.w * 0.5);
+    let shell_bg = if dark { rgb(0x06070a) } else { rgb(0xe8edf5) };
+    let shell_rim = if dark { Color::WHITE.alpha(0.085) } else { Color::BLACK.alpha(0.09) };
+    p.fill(r, rad, shell_bg);
+    p.stroke(r, rad, 1.0, shell_rim);
+
+    let inner = r.inset(6.0, 5.0);
+    if inner.w <= 6.0 || inner.h <= 6.0 {
+        return;
+    }
+
+    // Clip cleanly inside the rounded inner well so edge bands respect the capsule contour.
+    let inner_rad = (rad - 4.0).max(4.0);
+    let reveal = reveal.clamp(0.0, 1.0);
+
+    // Build proportional horizontal bands with crisp 2 DIP dark channels between categories.
+    const CHAN_GAP: f32 = 2.0;
+    const MIN_BAND_W: f32 = 7.0;
+    let valid: Vec<MatrixSegment> = segments
+        .iter()
+        .copied()
+        .filter(|s| s.frac.is_finite() && s.frac > 0.001)
+        .collect();
+    let total_used: f32 = valid.iter().map(|s| s.frac).sum::<f32>().min(1.0);
+    let total_gaps = if valid.is_empty() { 0.0 } else { valid.len() as f32 * CHAN_GAP };
+    let avail_w = (inner.w - total_gaps).max(0.0);
+
+    let mut bands: Vec<(f32, f32, Color, bool, u32)> = Vec::with_capacity(valid.len() + 1);
+    let mut cursor = inner.x;
+    let used_budget = avail_w * total_used;
+    let scale_down = if total_used > 0.001 {
+        let raw_sum: f32 = valid.iter().map(|s| (avail_w * s.frac).max(MIN_BAND_W)).sum();
+        if raw_sum > used_budget && raw_sum > 0.0 {
+            used_budget / raw_sum
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    for (i, seg) in valid.iter().enumerate() {
+        let w = ((avail_w * seg.frac).max(MIN_BAND_W) * scale_down).max(4.0);
+        let x1 = (cursor + w).min(inner.right());
+        if x1 > cursor + 1.0 {
+            bands.push((cursor, x1, seg.color, true, i as u32 + 1));
+            cursor = x1 + CHAN_GAP;
+        }
+    }
+
+    // Remaining free-space tail rendered as calm dimmed neutral dots.
+    if cursor < inner.right() - 2.0 {
+        let free_col = if dark { rgb(0x6e7382) } else { rgb(0x7c8698) };
+        bands.push((cursor, inner.right(), free_col, false, 0));
+    }
+
+    // Dot-matrix geometry: 8 rows (scales gracefully if height is compact), crisp 3x3 DIP micro-squares with 2 DIP gaps.
+    let rows = if inner.h >= 38.0 {
+        8usize
+    } else {
+        ((inner.h / 5.0).floor() as usize).clamp(3, 8)
+    };
+    let pitch_y = inner.h / rows as f32;
+    let dot_h = (pitch_y - 2.0).clamp(2.0, 3.4);
+    let dot_w = 3.0f32.min(dot_h.max(2.6));
+    let pitch_x = dot_w + 2.0; // 5.0 DIP column pitch (3 DIP square + 2 DIP gap)
+    let dot_rad = 0.75;
+
+    for (x0, x1, col, is_used, seg_id) in bands {
+        let bw = x1 - x0;
+        if bw <= 1.0 {
+            continue;
+        }
+        let band_r = rect(x0, inner.y, bw, inner.h);
+        // First & last bands adopt a subtle corner radius; interior bands stay razor-crisp rectangular channels.
+        let band_rad = if (x0 - inner.x).abs() < 1.0 && (x1 - inner.right()).abs() < 1.0 {
+            inner_rad
+        } else {
+            2.0
+        };
+
+        // Subtle ambient bottom-left color-tinted gradient glow behind used category bands
+        if is_used && reveal > 0.001 {
+            let band_center_u = (((x0 + x1) * 0.5 - inner.x) / inner.w).clamp(0.0, 1.0);
+            let glow_vis = ((reveal * 1.18 - band_center_u * 0.92) / 0.24).clamp(0.0, 1.0);
+            if glow_vis > 0.005 {
+                let top_a = (if dark { 0.08 } else { 0.06 }) * glow_vis;
+                let bot_a = (if dark { 0.26 } else { 0.17 }) * glow_vis;
+                p.fill_gradient(
+                    band_r,
+                    band_rad,
+                    &[(0.0, col.alpha(top_a)), (1.0, col.alpha(bot_a))],
+                    false,
+                );
+            }
+        }
+
+        // Paint crisp 3x3 DIP micro-squares inside this band
+        let pad_x = 1.5;
+        let usable_w = (bw - pad_x * 2.0).max(dot_w);
+        let cols = ((usable_w + 2.0) / pitch_x).floor().max(1.0) as usize;
+        let span_x = (cols as f32 - 1.0) * pitch_x + dot_w;
+        let start_x = x0 + (bw - span_x) * 0.5;
+
+        for c in 0..cols {
+            let dx = start_x + c as f32 * pitch_x;
+            let global_col = ((dx - inner.x) / pitch_x).round().max(0.0) as u32;
+            let norm_x = ((dx - inner.x) / inner.w).clamp(0.0, 1.0);
+
+            // Smooth left-to-right wave reveal with subtle leading-edge sparkle bloom
+            let wave_head = reveal * 1.16;
+            let col_t = if reveal >= 0.999 {
+                1.0
+            } else {
+                let raw = ((wave_head - norm_x) / 0.16).clamp(0.0, 1.0);
+                // Smooth cubic ease-out per column
+                1.0 - (1.0 - raw).powi(3)
+            };
+            if col_t <= 0.004 {
+                continue;
+            }
+            // Sparkle crest right behind the sweep front while animating (`0.0 < reveal < 0.999`)
+            let bloom = if reveal < 0.999 {
+                let dist = (wave_head - 0.06 - norm_x).abs();
+                (1.0 - (dist / 0.09).min(1.0)).powi(2) * 0.42
+            } else {
+                0.0
+            };
+
+            for row in 0..rows {
+                let dy = inner.y + row as f32 * pitch_y + (pitch_y - dot_h) * 0.5;
+                let h = matrix_hash(global_col, row as u32, seg_id);
+                let (alpha, boost) = if is_used {
+                    // Authentic 3-tier digital density (matches reference: bright sparks, mid-lit, faint sleepers)
+                    if h > 0.72 {
+                        (if dark { 0.98 } else { 0.94 }, 0.24)
+                    } else if h > 0.36 {
+                        (if dark { 0.46 } else { 0.40 }, 0.04)
+                    } else {
+                        (if dark { 0.15 } else { 0.12 }, 0.0)
+                    }
+                } else {
+                    // Free space tail: calm faint neutral grid dots
+                    if h > 0.68 {
+                        (if dark { 0.20 } else { 0.22 }, 0.0)
+                    } else if h > 0.32 {
+                        (if dark { 0.10 } else { 0.12 }, 0.0)
+                    } else {
+                        (if dark { 0.05 } else { 0.06 }, 0.0)
+                    }
+                };
+                let dot_col = col.mix(Color::WHITE, (boost + bloom).clamp(0.0, 0.62));
+                let final_a = (alpha * col_t + bloom * 0.28 * col_t).clamp(0.0, 1.0);
+                p.fill(rect(dx, dy, dot_w, dot_h), dot_rad, dot_col.alpha(final_a));
+            }
+        }
+    }
+}
+
 /// Zero-CPU GPU-composited Do Not Disturb Moon button with smooth interior crescent fill/empty
 /// animation and gentle tilt + bounce — **ZERO white background circle**.
 ///
@@ -2336,8 +2537,77 @@ mod tests {
         dots.set_active(false).unwrap();
         assert!(!dots.is_active());
 
+        // Glowing Dot-Matrix Storage Division Bar renders crisp non-empty pixels across Dark & Light
+        // and across mid-reveal (`0.65`) and full (`1.0`) sweep states.
+        let segs = [
+            MatrixSegment { frac: 0.22, color: lumo_shapes::color::rgb(0x3b82f6) },
+            MatrixSegment { frac: 0.20, color: lumo_shapes::color::rgb(0x06b6d4) },
+            MatrixSegment { frac: 0.18, color: lumo_shapes::color::rgb(0x9ca3af) },
+            MatrixSegment { frac: 0.12, color: lumo_shapes::color::rgb(0x22c55e) },
+            MatrixSegment { frac: 0.08, color: lumo_shapes::color::rgb(0xf97316) },
+            MatrixSegment { frac: 0.06, color: lumo_shapes::color::rgb(0xef4444) },
+            MatrixSegment { frac: 0.04, color: lumo_shapes::color::rgb(0xeab308) },
+            MatrixSegment { frac: 0.03, color: lumo_shapes::color::rgb(0xa855f7) },
+        ];
+        for (dark, rev) in [(true, 0.65f32), (true, 1.0), (false, 0.65), (false, 1.0)] {
+            let px_dm = gfx.offscreen(440, 68, 1.5, |p| {
+                draw_storage_dot_matrix(p, rect(6.0, 6.0, 280.0, 34.0), &segs, rev, dark);
+            }).unwrap();
+            assert!(
+                px_dm.as_chunks::<4>().0.iter().any(|b| b[3] > 20),
+                "draw_storage_dot_matrix empty for dark={dark} reveal={rev}"
+            );
+        }
+
+        // Optional preview PNG export when `LUMO_DOT_MATRIX_OUT` is set for visual inspection.
+        if let Ok(out_path) = std::env::var("LUMO_DOT_MATRIX_OUT") {
+            let scale = 1.5f32;
+            let (wd, hd) = (460.0f32, 310.0f32);
+            let (pw, ph) = ((wd * scale).round() as u32, (hd * scale).round() as u32);
+            let bgra = gfx.offscreen(pw, ph, scale, |p| {
+                let ts = |col: Color| TextStyle { size: 11.5, weight: 600, align: crate::Align::Left, color: col, wrap: false };
+                // Dark half
+                p.fill(rect(0.0, 0.0, wd, 155.0), 0.0, lumo_shapes::color::rgb(0x0b0d12));
+                p.text("Dark — Reveal 0.65 (animated sweep + bloom)", rect(18.0, 12.0, 420.0, 16.0), ts(Color::WHITE.alpha(0.76)));
+                draw_storage_dot_matrix(p, rect(18.0, 32.0, 424.0, 46.0), &segs, 0.65, true);
+                p.text("Dark — Reveal 1.00 (full breakdown)", rect(18.0, 84.0, 420.0, 16.0), ts(Color::WHITE.alpha(0.76)));
+                draw_storage_dot_matrix(p, rect(18.0, 102.0, 424.0, 46.0), &segs, 1.0, true);
+
+                // Light half
+                p.fill(rect(0.0, 155.0, wd, 155.0), 0.0, lumo_shapes::color::rgb(0xf2f5fa));
+                p.text("Light — Reveal 0.65 (animated sweep + bloom)", rect(18.0, 166.0, 420.0, 16.0), ts(Color::BLACK.alpha(0.72)));
+                draw_storage_dot_matrix(p, rect(18.0, 186.0, 424.0, 46.0), &segs, 0.65, false);
+                p.text("Light — Reveal 1.00 (full breakdown)", rect(18.0, 238.0, 420.0, 16.0), ts(Color::BLACK.alpha(0.72)));
+                draw_storage_dot_matrix(p, rect(18.0, 256.0, 424.0, 46.0), &segs, 1.0, false);
+            }).unwrap();
+            unsafe {
+                use windows::Win32::Foundation::GENERIC_WRITE;
+                use windows::Win32::Graphics::Imaging::*;
+                use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+                let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                let bmp = f.CreateBitmapFromMemory(pw, ph, &GUID_WICPixelFormat32bppPBGRA, pw * 4, &bgra).unwrap();
+                let conv = f.CreateFormatConverter().unwrap();
+                conv.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).unwrap();
+                let s = f.CreateStream().unwrap();
+                s.InitializeFromFilename(&HSTRING::from(out_path.as_str()), GENERIC_WRITE.0).unwrap();
+                let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+                enc.Initialize(&s, WICBitmapEncoderNoCache).unwrap();
+                let mut fr = None;
+                enc.CreateNewFrame(&mut fr, std::ptr::null_mut()).unwrap();
+                let fr = fr.unwrap();
+                fr.Initialize(None).unwrap();
+                fr.SetSize(pw, ph).unwrap();
+                let mut fmt = GUID_WICPixelFormat32bppBGRA;
+                fr.SetPixelFormat(&mut fmt).unwrap();
+                let src: IWICBitmapSource = conv.cast().unwrap();
+                fr.WriteSource(&src, std::ptr::null()).unwrap();
+                fr.Commit().unwrap();
+                enc.Commit().unwrap();
+            }
+        }
+
         // EVERY rounded Coolicons vector icon in the entire catalog renders crisp non-empty pixels.
-        assert!(crate::icons::ALL_GLYPHS.len() >= 199);
+        assert!(crate::icons::ALL_GLYPHS.len() >= 203);
         for &ch in crate::icons::ALL_GLYPHS {
             let px = gfx.offscreen(32, 32, 1.0, |p| {
                 assert!(crate::icons::draw(p, ch, rect(0.0, 0.0, 32.0, 32.0), 20.0, Color::WHITE), "glyph U+{:04X}", ch as u32);

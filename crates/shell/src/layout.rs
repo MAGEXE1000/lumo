@@ -3,7 +3,7 @@ use crate::state::State;
 use crate::ui::Ctx;
 use crate::views::bar;
 use lumo_compose::painter::Shared;
-use lumo_core::config::{Edge, Island, NotifyAnchor};
+use lumo_core::config::{Edge, FloatEdge, Island, LiveFloatPos, NotifyAnchor};
 use lumo_core::layout::{fit_apps, grow, row, Item, Placed};
 use lumo_core::{rect, Rect};
 use std::cmp::Ordering;
@@ -236,6 +236,33 @@ pub fn clamp_rect(ctx: Ctx, r: Rect, offset: (f32, f32)) -> Rect {
     let x = (r.x + offset.0).clamp(MARGIN, (ctx.w - r.w - MARGIN).max(MARGIN)).round();
     let y = (r.y + offset.1).clamp(MARGIN, (ctx.h - r.h - MARGIN).max(MARGIN)).round();
     rect(x, y, r.w, r.h)
+}
+
+/// Position a solo floating Live Activity pill (`Side::Live`) on the magnetic top/bottom grid.
+/// `pos.slot` spans `-4..=4` (`0` = dead center, `-4` = left margin, `+4` = right margin).
+pub fn live_float_rect(ctx: Ctx, pos: LiveFloatPos, w: f32, h: f32) -> Rect {
+    const PAD: f32 = 14.0;
+    let w = w.min((ctx.w - 2.0 * PAD).max(1.0));
+    let h = h.min((ctx.h - 2.0 * PAD).max(1.0));
+    let slot = pos.slot.clamp(LiveFloatPos::SLOT_MIN, LiveFloatPos::SLOT_MAX) as f32;
+    let frac = (slot + 4.0) / 8.0; // -4 -> 0.0 (left), 0 -> 0.5 (center), +4 -> 1.0 (right)
+    let span = (ctx.w - 2.0 * PAD - w).max(0.0);
+    let x = (PAD + span * frac).round();
+    let y = match pos.edge {
+        FloatEdge::Bottom => (ctx.h - MARGIN - h).round(),
+        FloatEdge::Top => MARGIN.round(),
+    };
+    rect(x, y.clamp(MARGIN, (ctx.h - h - MARGIN).max(MARGIN)), w, h)
+}
+
+/// Snap a desktop cursor `(x, y)` in interface units to the nearest magnetic `(FloatEdge, slot in -4..=4)`.
+pub fn nearest_live_pos(ctx: Ctx, x: f32, y: f32) -> LiveFloatPos {
+    const PAD: f32 = 14.0;
+    let edge = if y < ctx.h * 0.5 { FloatEdge::Top } else { FloatEdge::Bottom };
+    let span = (ctx.w - 2.0 * PAD).max(1.0);
+    let frac = ((x - PAD) / span).clamp(0.0, 1.0);
+    let slot = ((frac * 8.0).round() as i8 - 4).clamp(LiveFloatPos::SLOT_MIN, LiveFloatPos::SLOT_MAX);
+    LiveFloatPos { edge, slot }
 }
 
 /// Place a standalone notification or screenshot toast card at the user's chosen screen anchor.
@@ -505,5 +532,25 @@ mod tests {
         let hidden = toast(&st, ctx, sz, false, None, None);
         let visible = toast(&st, ctx, sz, true, bar_box, None);
         assert!(hidden.bottom() > visible.bottom());
+    }
+
+    #[test]
+    fn live_float_rect_centers_by_default_and_snaps_top_bottom_grid() {
+        let (ctx, _) = screen(1920.0, 1080.0);
+        let center = live_float_rect(ctx, LiveFloatPos::default(), 180.0, 44.0);
+        assert!((center.cx() - 960.0).abs() <= 1.0, "default slot 0 must be dead center: {center:?}");
+        assert_eq!(center.bottom(), 1080.0 - MARGIN);
+
+        let top_left = live_float_rect(ctx, LiveFloatPos { edge: FloatEdge::Top, slot: -4 }, 180.0, 44.0);
+        assert_eq!(top_left.x, 14.0);
+        assert_eq!(top_left.y, MARGIN);
+
+        let top_right = live_float_rect(ctx, LiveFloatPos { edge: FloatEdge::Top, slot: 4 }, 180.0, 44.0);
+        assert_eq!(top_right.right(), 1920.0 - 14.0);
+        assert_eq!(top_right.y, MARGIN);
+
+        assert_eq!(nearest_live_pos(ctx, 960.0, 1000.0), LiveFloatPos { edge: FloatEdge::Bottom, slot: 0 });
+        assert_eq!(nearest_live_pos(ctx, 20.0, 80.0), LiveFloatPos { edge: FloatEdge::Top, slot: -4 });
+        assert_eq!(nearest_live_pos(ctx, 1900.0, 80.0), LiveFloatPos { edge: FloatEdge::Top, slot: 4 });
     }
 }

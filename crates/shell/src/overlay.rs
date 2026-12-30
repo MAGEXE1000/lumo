@@ -59,12 +59,24 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// Returns `None` if the user has hidden that island from `bar.order`, so the panel automatically
 /// opens cleanly as a floating popover instead of vanishing.
 pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
-    let has = |i: Island| st.cfg.bar.order.contains(&i) || (i == Island::Activity && st.has_activity_pill());
+    let has = |i: Island| {
+        st.cfg.bar.order.contains(&i)
+            || (i == Island::Activity && st.has_activity_pill())
+            || (i == Island::Ai && st.has_ai_island())
+    };
+    // Preserve the owning island when navigating in-place into sub-panels (`Vault`, `Accounts`, `Shelf`, `Voice`)
+    // so the card morphs seamlessly on the SAME island without jumping across the bar!
+    if let Some(anchor) = st.panel_anchor {
+        if matches!(w, What::Vault | What::Accounts | What::Shelf | What::Voice) && has(anchor) {
+            return Some(anchor);
+        }
+    }
     let candidate = match w {
         // Start morphs cleanly up out of the main center pill (Video 1), falling back to Apps only if Pill is hidden.
         What::Start => Some(if has(Island::Pill) { Island::Pill } else { Island::Apps }),
         What::Home | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Code | What::Clips | What::Shelf | What::Vault | What::Shot | What::Update | What::Changelog => Some(Island::Pill),
-        What::Ai => Some(if has(Island::Ai) || st.has_ai_island() { Island::Ai } else { Island::Pill }),
+        What::Voice => Some(if st.active_live().is_some() && st.has_activity_pill() { Island::Activity } else { Island::Pill }),
+        What::Ai => Some(if has(Island::Ai) { Island::Ai } else { Island::Pill }),
         What::Call => Some(if st.has_activity_pill() { Island::Activity } else { Island::Pill }),
         What::Music => Some(if st.activity_pill() == Some(ActivityPill::Media) { Island::Activity } else { Island::Pill }),
         What::Notifications => Some(if has(Island::Clock) { Island::Clock } else { Island::Pill }),
@@ -76,16 +88,22 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
     }?;
     has(candidate).then_some(candidate)
 }
-pub fn in_the_middle(w: &What) -> bool {
-    matches!(w, What::Settings(_) | What::Accounts | What::Welcome(_) | What::Switcher | What::Uninstall)
+pub fn in_the_middle(st: &State, w: &What) -> bool {
+    match w {
+        What::Accounts => st.panel_anchor.is_none(),
+        What::Settings(_) | What::Welcome(_) | What::Switcher | What::Uninstall => true,
+        _ => false,
+    }
 }
 
 /// How much of the bar a screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Here,
-    /// Only the pill, because it has something to say.
+    /// Only the pill (plus Activity if `keep_live`), because the pill has news.
     Pill,
+    /// ONLY the floating Live Activity island (`keep_live_visible == true`, NO main Pill!).
+    Live,
     /// Nothing of it, but there is a panel in the middle of the screen.
     Panel,
     /// Nothing at all, and the window is gone too.
@@ -103,12 +121,15 @@ pub struct Scene {
     pub used: bool,
     pub middle: bool,
     pub news: bool,
+    /// Floating Live Activity stays visible solo while the rest of the bar is stowed.
+    pub live: bool,
 }
 impl Side {
     pub fn of(s: Scene) -> Side {
         match s {
             _ if !s.away || s.revealed || s.used => Side::Here,
             _ if s.news => Side::Pill,
+            _ if s.live => Side::Live,
             _ if s.middle => Side::Panel,
             _ => Side::Gone,
         }
@@ -117,6 +138,7 @@ impl Side {
         match self {
             Side::Here => true,
             Side::Pill => i == Island::Pill || (keep_live && i == Island::Activity),
+            Side::Live => i == Island::Activity,
             Side::Panel | Side::Gone => false,
         }
     }
@@ -131,6 +153,8 @@ pub struct Shown {
     pub picker: Option<Panel>,
     /// An island under the pointer while it is being dragged, and the pointer's place.
     pub held: Option<(Island, f32)>,
+    /// Live cursor position `(x, y)` in interface units while dragging the solo floating Live Activity pill.
+    pub live_drag: Option<(f32, f32)>,
     pub cargo: Option<Cargo>,
     /// True while the user is actively dragging an open panel/menu (moves 1:1 with zero spring jitter).
     pub dragging_panel: bool,
@@ -466,6 +490,19 @@ impl Overlay {
                     p.1.x = ((self.ctx.w - p.1.w) / 2.0).round();
                 }
             }
+            // Solo floating Live Activity (`Side::Live`, bar auto-hidden with `keep_live_visible`):
+            // position on the magnetic top/bottom grid (centered by default!), or 1:1 under cursor while dragging.
+            if self.side == Side::Live && grown.is_none_or(|(owner, _)| owner != Island::Activity) {
+                if let Some(p) = places.iter_mut().find(|p| p.0 == Island::Activity) {
+                    if let Some((dx, dy)) = shown.live_drag {
+                        let x = (dx - p.1.w * 0.5).clamp(layout::MARGIN, (self.ctx.w - p.1.w - layout::MARGIN).max(layout::MARGIN));
+                        let y = (dy - p.1.h * 0.5).clamp(layout::MARGIN, (self.ctx.h - p.1.h - layout::MARGIN).max(layout::MARGIN));
+                        p.1 = rect(x.round(), y.round(), p.1.w, p.1.h);
+                    } else {
+                        p.1 = layout::live_float_rect(self.ctx, st.cfg.bar.live_pos, p.1.w, p.1.h);
+                    }
+                }
+            }
             if let Some((i, x)) = shown.held {
                 if let Some(p) = places.iter_mut().find(|p| p.0 == i) {
                     p.1.x = x - p.1.w / 2.0;
@@ -498,7 +535,9 @@ impl Overlay {
                             self.bar.push((*i, s));
                             continue;
                         }
-                        let held = shown.held.is_some_and(|h| h.0 == *i) || is_dragged_panel;
+                        let held = shown.held.is_some_and(|h| h.0 == *i)
+                            || (*i == Island::Activity && shown.live_drag.is_some())
+                            || is_dragged_panel;
                         let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                         let closes = !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
                         let pill_morph = matches!(*i, Island::Pill | Island::Activity)
@@ -615,12 +654,12 @@ impl Overlay {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 
         // What floats: at most one popover, one sheet, one menu, one tooltip.
-        let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
+        let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(st, &p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             let base = match &p.what {
-                w if in_the_middle(w) => layout::middle(cx.ctx, s),
+                w if in_the_middle(st, w) => layout::middle(cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 14.0 } else { 8.0 }),
@@ -1600,9 +1639,25 @@ mod tests {
         assert_eq!(Side::of(Scene { revealed: true, ..away }), Side::Here);
         assert_eq!(Side::of(Scene { used: true, news: true, ..away }), Side::Here);
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
+        assert_eq!(Side::of(Scene { live: true, ..away }), Side::Live);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill, false) && !Side::Pill.shows(Island::Apps, false) && !Side::Pill.shows(Island::Activity, false));
         assert!(Side::Pill.shows(Island::Activity, true));
+        // Solo floating Live Activity (`Side::Live`) shows ONLY `Island::Activity` and hides `Pill`/`Apps`/`Clock`/`Status`/`Ai`!
+        assert!(Side::Live.shows(Island::Activity, true));
+        for hidden in [Island::Pill, Island::Apps, Island::Clock, Island::Status, Island::Ai] {
+            assert!(!Side::Live.shows(hidden, true), "Side::Live must hide {hidden:?}");
+        }
+        // In-place `panel_anchor` preserves the owning island for subpanels (`Vault`, `Accounts`, `Shelf`, `Voice`).
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        assert!(in_the_middle(&st, &What::Accounts));
+        st.panel_anchor = Some(Island::Pill);
+        assert!(!in_the_middle(&st, &What::Accounts));
+        assert_eq!(panel_owner(&st, &What::Accounts), Some(Island::Pill));
+        assert_eq!(panel_owner(&st, &What::Vault), Some(Island::Pill));
+        assert_eq!(panel_owner(&st, &What::Voice), Some(Island::Pill));
+        assert_eq!(panel_owner(&st, &What::Shelf), Some(Island::Pill));
     }
     #[test]
     fn carrier_sink_settle_never_hides_bar_mid_slide() {

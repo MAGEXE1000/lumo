@@ -42,6 +42,14 @@ pub enum Msg {
     StartupApps(Vec<os::startup::StartupApp>),
     DiskSummary(os::disk::DiskSummary),
     DiskCleaned(os::disk::CleanupReport),
+    /// Complete fast storage breakdown + 9 cleanup targets + summary scanned off the UI thread.
+    DiskBreakdown(os::disk::DiskBreakdown, Vec<os::disk::CleanupTarget>, os::disk::DiskSummary),
+    /// Live cleanup progress callback `(fraction 0.0..=1.0, label)`.
+    DiskCleanProgress(f32, String),
+    /// Granular target-based disk cleanup finished.
+    DiskCleanFinished(os::disk::CleanupReport),
+    /// Enumerated WASAPI capture/render/virtual devices + active routable audio apps for Coda Voice Mixer.
+    VoiceDevices(Vec<os::voice::AudioDevice>, Vec<os::voice::RoutableApp>),
     NightLight(bool),
     /// Off-UI-thread count of visible user apps currently open on a monitor (`What::Spaces`).
     OpenAppsCount(usize),
@@ -228,6 +236,47 @@ pub fn disk_clean(link: &Link, kinds: Vec<os::disk::CleanupKind>) {
         let report = os::disk::clean_disk(&kinds);
         link.send(Msg::DiskCleaned(report));
         link.send(Msg::DiskSummary(os::disk::disk_summary()));
+    });
+}
+
+/// Fast parallel `C:\` storage breakdown + complete 9-target cleanup scan off the UI thread.
+pub fn disk_scan_all(link: &Link, force: bool) {
+    let link = link.clone();
+    thread("disk-scan-all", move || {
+        if force {
+            os::disk::invalidate_breakdown_cache();
+        }
+        let breakdown = os::disk::scan_disk_breakdown();
+        let targets = os::disk::scan_cleanup_targets();
+        let summary = os::disk::disk_summary();
+        link.send(Msg::DiskBreakdown(breakdown, targets, summary));
+    });
+}
+
+/// Clean selected cleanup target IDs with live progress callbacks off the UI thread.
+pub fn disk_clean_targets(link: &Link, ids: Vec<String>) {
+    let link = link.clone();
+    thread("disk-clean-targets", move || {
+        let prog_link = link.clone();
+        let report = os::disk::run_cleanup(&ids, |frac, label| {
+            prog_link.send(Msg::DiskCleanProgress(frac, label.to_string()));
+        });
+        link.send(Msg::DiskCleanFinished(report));
+        os::disk::invalidate_breakdown_cache();
+        let breakdown = os::disk::scan_disk_breakdown();
+        let targets = os::disk::scan_cleanup_targets();
+        let summary = os::disk::disk_summary();
+        link.send(Msg::DiskBreakdown(breakdown, targets, summary));
+    });
+}
+
+/// Enumerate WASAPI capture/render/virtual devices and active routable audio apps off the UI thread.
+pub fn voice_devices(link: &Link) {
+    let link = link.clone();
+    thread("voice-devices", move || {
+        let devices = os::voice::enumerate_devices();
+        let apps = os::voice::enumerate_routable_apps();
+        link.send(Msg::VoiceDevices(devices, apps));
     });
 }
 

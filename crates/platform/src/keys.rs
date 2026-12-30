@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     /// The Windows key on its own.
     Win,
@@ -39,6 +39,28 @@ pub enum Key {
     Mute,
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
+    /// User-configurable 2-key or 3-key global shortcut (`action_id` from `set_custom_bindings`).
+    Custom(u8),
+    /// Shortcut capture result emitted while `CAPTURING` is `true` (`(mod_mask, vk)`).
+    Captured(u8, u16),
+}
+
+/// Modifier bitmask used by customizable 2-key / 3-key shortcuts (`MOD_CTRL`, `MOD_ALT`, `MOD_SHIFT`, `MOD_WIN`).
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_ALT: u8 = 2;
+pub const MOD_SHIFT: u8 = 4;
+pub const MOD_WIN: u8 = 8;
+
+/// Built-in custom action IDs (callers may use these or any `u8` ID with `set_custom_bindings`).
+pub mod custom_action {
+    pub const MUTE_MIC: u8 = 1;
+    pub const DEAFEN: u8 = 2;
+    pub const MUTE_SYSTEM: u8 = 3;
+    pub const VOICE_TOGGLE: u8 = 4;
+    pub const VOICE_NEXT_PRESET: u8 = 5;
+    pub const OPEN_VOICE: u8 = 6;
+    pub const OPEN_VAULT: u8 = 7;
+    pub const OPEN_SHELF: u8 = 8;
 }
 
 /// Handle standalone Win while leaving Win combinations to Windows.
@@ -50,6 +72,132 @@ pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
+/// Set by the shell while a user is recording a new shortcut in Settings -> Shortcuts.
+/// Captures the next 2-key/3-key chord cleanly into `Key::Captured(mod_mask, vk)` without firing actions.
+pub static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// Set by the shell while a fullscreen game is active so the hook avoids injecting `SendInput`
+/// `0xE8` probe packets on bare `VK_LWIN` down (preventing DXGI/Vulkan exclusive-fullscreen glitches).
+pub static IN_GAME: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free atomic table of up to 16 customizable global shortcuts.
+/// Each slot packs: `0` when empty, or `1 | ((action_id as u32) << 1) | ((mod_mask as u32) << 9) | ((vk as u32) << 16)`.
+const MAX_CUSTOM_BINDINGS: usize = 16;
+static CUSTOM_SLOTS: [AtomicU32; MAX_CUSTOM_BINDINGS] = [
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+];
+static CUSTOM_COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn pack_binding(action_id: u8, mod_mask: u8, vk: u16) -> u32 {
+    if mod_mask == 0 || vk == 0 {
+        return 0;
+    }
+    1 | (u32::from(action_id) << 1) | (u32::from(mod_mask & 0x0f) << 9) | (u32::from(vk) << 16)
+}
+
+fn unpack_binding(word: u32) -> Option<(u8, u8, u16)> {
+    if word & 1 == 0 {
+        return None;
+    }
+    let action_id = ((word >> 1) & 0xff) as u8;
+    let mod_mask = ((word >> 9) & 0x0f) as u8;
+    let vk = (word >> 16) as u16;
+    (mod_mask != 0 && vk != 0).then_some((action_id, mod_mask, vk))
+}
+
+/// Atomically update the active customizable global shortcut table (`(action_id, mod_mask, vk)`).
+/// Takes effect instantaneously on the `WH_KEYBOARD_LL` hook thread with zero locks or allocations.
+pub fn set_custom_bindings(bindings: &[(u8, u8, u16)]) {
+    let mut active = 0u32;
+    for (slot, slot_atom) in CUSTOM_SLOTS.iter().enumerate() {
+        let word = bindings
+            .get(slot)
+            .map_or(0, |&(action_id, mod_mask, vk)| pack_binding(action_id, mod_mask, vk));
+        if word != 0 {
+            active += 1;
+        }
+        slot_atom.store(word, Relaxed);
+    }
+    CUSTOM_COUNT.store(active, Relaxed);
+}
+
+/// True when at least one custom global shortcut is registered.
+pub fn has_custom_bindings() -> bool {
+    CUSTOM_COUNT.load(Relaxed) > 0
+}
+
+fn load_custom_bindings() -> [(u8, u8, u16); MAX_CUSTOM_BINDINGS] {
+    let mut out = [(0u8, 0u8, 0u16); MAX_CUSTOM_BINDINGS];
+    for (i, slot) in CUSTOM_SLOTS.iter().enumerate() {
+        if let Some(b) = unpack_binding(slot.load(Relaxed)) {
+            out[i] = b;
+        }
+    }
+    out
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        VIRTUAL_KEY(vk),
+        VK_LWIN | VK_RWIN | VK_LMENU | VK_RMENU | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_LCONTROL | VK_RCONTROL | VK_CONTROL
+    )
+}
+
+/// Human-readable label for a `(mod_mask, vk)` shortcut (e.g. `"Ctrl+F9"`, `"Alt+M"`).
+pub fn format_shortcut(mod_mask: u8, vk: u16) -> String {
+    if mod_mask == 0 || vk == 0 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if mod_mask & MOD_CTRL != 0 {
+        parts.push("Ctrl".into());
+    }
+    if mod_mask & MOD_ALT != 0 {
+        parts.push("Alt".into());
+    }
+    if mod_mask & MOD_SHIFT != 0 {
+        parts.push("Shift".into());
+    }
+    if mod_mask & MOD_WIN != 0 {
+        parts.push("Win".into());
+    }
+    let key_name = match vk {
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x20 => "Space".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x08 => "Backspace".into(),
+        0x2E => "Del".into(),
+        0x2D => "Ins".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x26 => "Up".into(),
+        0x28 => "Down".into(),
+        0x25 => "Left".into(),
+        0x27 => "Right".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        other => format!("Key{other:02X}"),
+    };
+    parts.push(key_name);
+    parts.join("+")
+}
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +272,8 @@ struct On {
     clips: bool,
     notes: bool,
     switching: bool,
+    capturing: bool,
+    custom: [(u8, u8, u16); MAX_CUSTOM_BINDINGS],
     /// Windows refuses the keys we would slip in. Some games see to that, even while they are minimised. Then the only
     /// way to keep its Start menu closed is not to tell it about Win at all.
     deaf: bool,
@@ -250,6 +400,52 @@ impl Machine {
             }
             _ => {}
         }
+        // Build active modifier bitmask once for Shortcut Capture and customizable 2/3-key shortcuts.
+        let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        let mod_mask = (if ctrl { MOD_CTRL } else { 0 })
+            | (if self.alt { MOD_ALT } else { 0 })
+            | (if self.shift { MOD_SHIFT } else { 0 })
+            | (if self.win { MOD_WIN } else { 0 });
+
+        // Shortcut Capture Mode: capture any 2-key / 3-key chord cleanly without firing actions.
+        if on.capturing && !is_modifier_vk(vk) {
+            if v == VK_ESCAPE && mod_mask == 0 {
+                return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Captured(0, 0)) };
+            }
+            if mod_mask != 0 {
+                if self.win {
+                    self.kept = true;
+                }
+                if self.alt {
+                    self.alt_kept = true;
+                }
+                return Verdict {
+                    swallow: true,
+                    mask: (self.win || self.alt) && down && !was,
+                    key: (down && !was).then_some(Key::Captured(mod_mask, vk)),
+                };
+            }
+        }
+
+        // User-configurable 2-key / 3-key global shortcuts (lock-free table, works in games too!).
+        if mod_mask != 0 && !is_modifier_vk(vk) && !on.switching {
+            for &(action_id, want_mod, want_vk) in &on.custom {
+                if want_mod != 0 && want_vk == vk && want_mod == mod_mask {
+                    if self.win {
+                        self.kept = true;
+                    }
+                    if self.alt {
+                        self.alt_kept = true;
+                    }
+                    return Verdict {
+                        swallow: true,
+                        mask: (self.win || self.alt) && down && !was,
+                        key: (down && !was).then_some(Key::Custom(action_id)),
+                    };
+                }
+            }
+        }
+
         if on.volume && !self.win {
             let k = match v {
                 VK_VOLUME_UP => Some(Key::VolumeUp),
@@ -436,6 +632,8 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let injected = k.flags.contains(LLKHF_INJECTED);
                 let win_only = WIN_ONLY.load(Relaxed);
                 let win = WIN.load(Relaxed);
+                let in_game = IN_GAME.load(Relaxed);
+                let is_win_vk = matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN);
                 let on = On {
                     win_only,
                     win,
@@ -444,10 +642,13 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     notes: NOTES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
-                    // Tried out before it matters: once Windows has seen Win it is too late.
-                    // Check UIPI elevation too because `SendInput` silently drops input against
-                    // higher-integrity / anti-cheat foreground windows while still returning 2.
-                    deaf: (win || win_only) && down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && (foreground_elevated() || !mask_key()),
+                    capturing: CAPTURING.load(Relaxed),
+                    custom: if CUSTOM_COUNT.load(Relaxed) > 0 { load_custom_bindings() } else { [(0, 0, 0); MAX_CUSTOM_BINDINGS] },
+                    // While a fullscreen game is active, avoid calling `mask_key()` (`SendInput`) on
+                    // `VK_LWIN` down (which can disrupt exclusive-fullscreen DXGI/Vulkan games or
+                    // anti-cheat); treat elevated/game foreground windows as `deaf = true` so we
+                    // swallow bare `VK_LWIN` cleanly without injecting synthetic input!
+                    deaf: (win || win_only) && down && is_win_vk && (in_game || foreground_elevated() || !mask_key()),
                 };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
@@ -529,7 +730,19 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, notes: true, switching: false, deaf: false };
+    const EMPTY_CUSTOM: [(u8, u8, u16); MAX_CUSTOM_BINDINGS] = [(0, 0, 0); MAX_CUSTOM_BINDINGS];
+    const ALL: On = On {
+        win_only: false,
+        win: true,
+        alt_tab: true,
+        volume: true,
+        clips: true,
+        notes: true,
+        switching: false,
+        capturing: false,
+        custom: EMPTY_CUSTOM,
+        deaf: false,
+    };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -552,7 +765,7 @@ mod tests {
     }
     #[test]
     fn game_mode_keeps_win_combinations_native() {
-        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: false };
+        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: false };
         for win in [LWIN, VK_RWIN.0] {
             let press = [(win, true), (win, false)];
             assert_eq!(run(&mut Machine::default(), &on, &press)[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
@@ -601,7 +814,7 @@ mod tests {
     #[test]
     fn game_switcher_works_with_or_without_start() {
         for win_only in [false, true] {
-            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, deaf: false };
+            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: false };
             let mut m = Machine::default();
             let start = run(&mut m, &on, &[(ALT, true), (TAB, true)]);
             assert_eq!(start[1], Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
@@ -862,7 +1075,7 @@ mod tests {
         // on Win press #1 (game foreground -> deaf=true) and closes on Win press #2 (Lumo input
         // foreground -> deaf=false), never leaking a bare Win press to Windows native Start.
         let mut m = Machine::default();
-        let in_game = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: true };
+        let in_game = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: true };
         let in_lumo = On { deaf: false, ..in_game };
         let open = run(&mut m, &in_game, &[(LWIN, true), (LWIN, false)]);
         assert!(open[0].swallow && open[1].swallow);
@@ -886,5 +1099,43 @@ mod tests {
                 assert!(!process_higher_integrity(pid), "explorer pid {pid} should not appear higher integrity than self ({my_rid:#x})");
             }
         }
+    }
+
+    #[test]
+    fn custom_two_key_and_three_key_shortcuts_and_capture_mode() {
+        const CTRL: u16 = VK_LCONTROL.0;
+        const F9: u16 = VK_F9.0;
+        const M: u16 = 0x4D;
+
+        let mut custom = EMPTY_CUSTOM;
+        custom[0] = (custom_action::MUTE_MIC, MOD_CTRL, F9);
+        custom[1] = (custom_action::VOICE_TOGGLE, MOD_ALT, M);
+        let on = On { custom, ..ALL };
+
+        // 2-key Ctrl+F9 fires Key::Custom(MUTE_MIC) once without repeat.
+        let v = run(&mut Machine::default(), &on, &[(CTRL, true), (F9, true), (F9, true), (F9, false), (CTRL, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Custom(custom_action::MUTE_MIC)) });
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: None });
+        assert!(v[3].swallow);
+
+        // 2-key Alt+M fires Key::Custom(VOICE_TOGGLE) and masks Alt menu activation on Alt release!
+        let v = run(&mut Machine::default(), &on, &[(ALT, true), (M, true), (M, false), (ALT, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::Custom(custom_action::VOICE_TOGGLE)) });
+        assert!(v[3].mask);
+
+        // Atomic table update helper round-trips cleanly.
+        set_custom_bindings(&[(custom_action::OPEN_VAULT, MOD_CTRL | MOD_SHIFT, 0x50)]);
+        assert!(has_custom_bindings());
+        let loaded = load_custom_bindings();
+        assert_eq!(loaded[0], (custom_action::OPEN_VAULT, MOD_CTRL | MOD_SHIFT, 0x50));
+        set_custom_bindings(&[]);
+        assert!(!has_custom_bindings());
+
+        // Capture mode records 2-key chord cleanly without firing existing custom shortcuts.
+        let cap = On { capturing: true, custom, ..ALL };
+        let v = run(&mut Machine::default(), &cap, &[(CTRL, true), (F9, true), (F9, false), (CTRL, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Captured(MOD_CTRL, F9)) });
+        assert_eq!(format_shortcut(MOD_CTRL, F9), "Ctrl+F9");
+        assert_eq!(format_shortcut(MOD_CTRL | MOD_SHIFT, M), "Ctrl+Shift+M");
     }
 }

@@ -202,7 +202,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
             }
-            WM_SYSCOMMAND | WM_CLOSE => return LRESULT(0),
+            WM_SYSCOMMAND => return LRESULT(0),
+            WM_CLOSE => {
+                // Synchronously restore the Windows taskbar before signaling clean exit so Task Manager
+                // "End task" never escalates to TerminateProcess or leaves the taskbar hidden!
+                lumo_platform::taskbar::restore();
+                push(Ev::Call(Call::Quit));
+                return LRESULT(0);
+            }
             WM_IME_SETCONTEXT => {
                 // We draw the composition string inline; keep only the candidate list window.
                 let flags = l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);

@@ -201,6 +201,223 @@ fn conv_activity_mtime(path: &Path) -> i64 {
     conv_mtime
 }
 
+/// Tail-read recent entries from Antigravity workspace `transcript.jsonl` files written within the
+/// rolling 5-hour window (`18_000 s`) to compute real 5h token burn, active step count, and active
+/// model name — reading ONLY sanctioned workspace transcript logs (zero ports, zero CSRF tokens).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalTranscriptStats {
+    pub steps_5h: u32,
+    pub approx_tokens_5h: u64,
+    pub active_model: String,
+    pub oldest_in_window: i64,
+}
+
+fn parse_rfc3339_utc_secs(ts: &str) -> Option<i64> {
+    let s = ts.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn parse_transcript_tail_bytes(bytes: &[u8], now_secs: i64, stats: &mut LocalTranscriptStats) {
+    const WINDOW_5H: i64 = 5 * 3600;
+    let cutoff = now_secs.saturating_sub(WINDOW_5H);
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') || !l.ends_with('}') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        let ts = v
+            .get("created_at")
+            .or_else(|| v.get("timestamp"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_rfc3339_utc_secs)
+            .unwrap_or(now_secs);
+        if ts < cutoff {
+            continue;
+        }
+        if stats.oldest_in_window == 0 || ts < stats.oldest_in_window {
+            stats.oldest_in_window = ts;
+        }
+        let src = v.get("source").and_then(serde_json::Value::as_str).unwrap_or("");
+        let role = v.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        if src.eq_ignore_ascii_case("MODEL") || role.eq_ignore_ascii_case("assistant") {
+            stats.steps_5h = stats.steps_5h.saturating_add(1);
+        }
+        // Prefer explicit token counters if present in the JSON line; otherwise estimate cleanly (~1 token / 4 chars).
+        let explicit_tokens = v
+            .get("usage")
+            .or_else(|| v.get("message").and_then(|m| m.get("usage")))
+            .map(|u| {
+                let inp = u.get("input_tokens").or_else(|| u.get("prompt_tokens")).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let out = u.get("output_tokens").or_else(|| u.get("completion_tokens")).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let cache = u.get("cache_read_input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                inp + out + (cache / 4)
+            })
+            .unwrap_or(0);
+        if explicit_tokens > 0 {
+            stats.approx_tokens_5h = stats.approx_tokens_5h.saturating_add(explicit_tokens);
+        } else if let Some(content) = v.get("content").and_then(serde_json::Value::as_str) {
+            stats.approx_tokens_5h = stats.approx_tokens_5h.saturating_add((content.len() as u64).div_ceil(4));
+        }
+        if let Some(model) = v
+            .get("model")
+            .or_else(|| v.get("message").and_then(|m| m.get("model")))
+            .and_then(serde_json::Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+        {
+            stats.active_model = model.trim().to_string();
+        }
+    }
+}
+
+fn read_file_tail(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len > max_bytes {
+        f.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Scan recent Antigravity workspace `transcript.jsonl` tails (written within 5 hours) to build a
+/// real local 5-hour session activity & token usage `Plan`.
+pub fn scan_antigravity_local_plan(brain: &Path, now_secs: i64) -> Option<Plan> {
+    const WINDOW_5H: i64 = 5 * 3600;
+    const SOFT_5H_BUDGET_TOKENS: f32 = 250_000.0;
+    let cutoff = now_secs.saturating_sub(WINDOW_5H);
+    let rd = std::fs::read_dir(brain).ok()?;
+    let mut recent: Vec<(i64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let log = p.join(r".system_generated\logs\transcript.jsonl");
+            let ts = mtime_secs(&log)?;
+            (ts >= cutoff).then_some((ts, log))
+        })
+        .collect();
+    recent.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    recent.truncate(6);
+    if recent.is_empty() {
+        return None;
+    }
+    let mut stats = LocalTranscriptStats::default();
+    for (_, path) in &recent {
+        if let Some(tail) = read_file_tail(path, 160 << 10) {
+            parse_transcript_tail_bytes(&tail, now_secs, &mut stats);
+        }
+    }
+    if stats.steps_5h == 0 && stats.approx_tokens_5h == 0 {
+        return None;
+    }
+    let pct = ((stats.approx_tokens_5h as f32 / SOFT_5H_BUDGET_TOKENS) * 100.0).clamp(1.0, 100.0);
+    let resets_at = if stats.oldest_in_window > 0 {
+        stats.oldest_in_window + WINDOW_5H
+    } else {
+        now_secs + WINDOW_5H
+    };
+    let tok_k = (stats.approx_tokens_5h as f32 / 1000.0).round() as u64;
+    let label = if !stats.active_model.is_empty() {
+        format!("5h · {}k tok · {} turns ({})", tok_k, stats.steps_5h, stats.active_model)
+    } else {
+        format!("5h · {}k tok · {} turns", tok_k, stats.steps_5h)
+    };
+    Some(Plan {
+        id: "antigravity".into(),
+        name: "Antigravity".into(),
+        maker: "Antigravity".into(),
+        windows: vec![usage::Window {
+            label,
+            used: pct,
+            resets_at,
+            length: WINDOW_5H,
+        }],
+        seen: now_secs,
+        spare: 0,
+    })
+}
+
+/// Fallback local 5-hour token burn from `~/.claude/projects/**/*.jsonl` when Claude Code has no
+/// explicit statusline `claude.json` or desktop `plan-usage-history.json` yet.
+fn scan_claude_transcript_plan(proj_dir: &Path, now_secs: i64) -> Option<Plan> {
+    const WINDOW_5H: i64 = 5 * 3600;
+    const SOFT_CLAUDE_5H_TOKENS: f32 = 200_000.0;
+    let cutoff = now_secs.saturating_sub(WINDOW_5H);
+    let mut files: Vec<(i64, PathBuf)> = Vec::new();
+    for dir in std::fs::read_dir(proj_dir).into_iter().flatten().flatten().take(16) {
+        if !dir.path().is_dir() {
+            continue;
+        }
+        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten().take(12) {
+            let p = f.path();
+            if p.extension().is_some_and(|e| e == "jsonl") {
+                if let Some(ts) = mtime_secs(&p) {
+                    if ts >= cutoff {
+                        files.push((ts, p));
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    files.truncate(6);
+    if files.is_empty() {
+        return None;
+    }
+    let mut stats = LocalTranscriptStats::default();
+    for (_, path) in &files {
+        if let Some(tail) = read_file_tail(path, 160 << 10) {
+            parse_transcript_tail_bytes(&tail, now_secs, &mut stats);
+        }
+    }
+    if stats.steps_5h == 0 && stats.approx_tokens_5h == 0 {
+        return None;
+    }
+    let pct = ((stats.approx_tokens_5h as f32 / SOFT_CLAUDE_5H_TOKENS) * 100.0).clamp(1.0, 100.0);
+    let resets_at = if stats.oldest_in_window > 0 {
+        stats.oldest_in_window + WINDOW_5H
+    } else {
+        now_secs + WINDOW_5H
+    };
+    let tok_k = (stats.approx_tokens_5h as f32 / 1000.0).round() as u64;
+    Some(Plan {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        maker: "Claude".into(),
+        windows: vec![usage::Window {
+            label: format!("5h · {}k tok · {} turns", tok_k, stats.steps_5h),
+            used: pct,
+            resets_at,
+            length: WINDOW_5H,
+        }],
+        seen: now_secs,
+        spare: 0,
+    })
+}
+
 /// Inspect ONLY file modification timestamps (zero file contents read!) inside Antigravity's
 /// `brain\` directory to detect whether an agent turn is actively streaming/writing right now.
 fn scan_antigravity_activity(brain: &Path, now_secs: i64) -> (i64, u32) {
@@ -346,6 +563,13 @@ fn scan_claude_activity_and_plan(now_secs: i64, read_plans: bool) -> (bool, i64,
                 }
             }
         }
+        if plans.is_empty() {
+            if let Some(proj_dir) = claude_projects_dir().filter(|p| p.is_dir()) {
+                if let Some(local_plan) = scan_claude_transcript_plan(&proj_dir, now_secs) {
+                    plans.push(local_plan);
+                }
+            }
+        }
         usage::merge(plans).into_iter().next()
     } else {
         None
@@ -426,7 +650,8 @@ pub fn poll_status() -> AiStatus {
     let ag_plan = custom_plans
         .iter()
         .find(|p| p.id.to_ascii_lowercase().contains("antigravity") || p.name.eq_ignore_ascii_case("Antigravity"))
-        .cloned();
+        .cloned()
+        .or_else(|| ag_brain.as_deref().and_then(|b| scan_antigravity_local_plan(b, now)));
     if let Some(p) = &ag_plan {
         plans.push(p.clone());
     }
@@ -574,6 +799,17 @@ mod tests {
         let now = crate::util::now();
         let (latest, active) = scan_antigravity_activity(&brain, now);
         assert!(latest > 0 && active == 1, "latest={latest} active={active}");
+
+        // Verify local 5h Antigravity transcript token & turn parser works cleanly.
+        let sample_log = concat!(
+            "{\"step_index\":1,\"source\":\"MODEL\",\"created_at\":\"2026-12-30T07:00:00Z\",\"model\":\"gemini-4\",\"usage\":{\"input_tokens\":12000,\"output_tokens\":3000}}\n",
+            "{\"step_index\":2,\"source\":\"MODEL\",\"created_at\":\"2026-12-30T07:05:00Z\",\"content\":\"Hello world response body\"}\n"
+        );
+        let mut stats = LocalTranscriptStats::default();
+        parse_transcript_tail_bytes(sample_log.as_bytes(), parse_rfc3339_utc_secs("2026-12-30T07:10:00Z").unwrap(), &mut stats);
+        assert_eq!(stats.steps_5h, 2);
+        assert!(stats.approx_tokens_5h >= 15_000);
+        assert_eq!(stats.active_model, "gemini-4");
 
         let plans = read_custom_limits(&limits);
         assert_eq!(plans.len(), 1);

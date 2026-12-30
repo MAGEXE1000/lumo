@@ -32,9 +32,17 @@ pub fn draw(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
     ui.out.entrance = Some(Entrance::card(0));
 
-    // Header: Shelf icon badge + bold title + count pill + right-aligned Clear button.
+    // Header: optional `<` Back + Shelf icon badge + bold title + count pill + right-aligned Clear button.
     let mut head = a.cut_top(HEAD_H);
     a.cut_top(12.0);
+
+    if st.can_go_back() {
+        let back = head.cut_left(32.0).center(30.0, 30.0);
+        ui.p.circle(back.cx(), back.cy(), 15.0, c.card);
+        ui.p.icon(g::LEFT, back, 15.0, c.text);
+        ui.spot(back, tr("Back"), 15.0, Act::PanelBack).tip = Some(tr("Back").into());
+        head.cut_left(8.0);
+    }
 
     let icon_badge = head.cut_left(32.0).center(32.0, 32.0);
     ui.p.fill(icon_badge, 10.0, c.accent.alpha(if c.dark { 0.20 } else { 0.14 }));

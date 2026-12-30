@@ -3,7 +3,7 @@
 use crate::state::*;
 #[allow(unused_imports)]
 pub use lumo_compose::{
-    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, Brand, Entrance, MailBrand,
+    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, draw_storage_dot_matrix, Brand, Entrance, MailBrand, MatrixSegment,
 };
 use lumo_compose::{Align, Bitmap, Painter, TextStyle, Thumb};
 use lumo_core::color::{rgb, Color, Palette};
@@ -200,6 +200,12 @@ pub mod g {
     pub const KEY_ICON: char = cg::KEY;
     pub const EYE_OFF: char = cg::EYE_OFF;
     pub const PLUS: char = cg::PLUS;
+    // Rounded Coolicons v5 v13 glyphs (Coda Voice Mixer).
+    pub const VOICE_MIXER: char = cg::VOICE_MIXER;
+    pub const EQUALIZER: char = cg::EQUALIZER;
+    pub const EFFECTS_WAND: char = cg::EFFECTS_WAND;
+    pub const HEADPHONES_OFF: char = cg::HEADPHONES_OFF;
+    pub const HEADPHONES_MONITOR: char = cg::HEADPHONES_MONITOR;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1708,6 +1714,20 @@ fn slider_sprite_key(slide: &Slide) -> String {
         Slide::BarGap => "sld:bg".into(),
         Slide::IconSize => "sld:is".into(),
         Slide::Magnify => "sld:mag".into(),
+        Slide::VoiceInputGain => "sld:v:in".into(),
+        Slide::VoiceMonitorGain => "sld:v:mon".into(),
+        Slide::VoiceRoutedAppGain => "sld:v:app".into(),
+        Slide::VoiceGateThresh => "sld:v:gate".into(),
+        Slide::VoiceDenoise => "sld:v:dn".into(),
+        Slide::VoiceDeesser => "sld:v:ds".into(),
+        Slide::VoiceCompThresh => "sld:v:ct".into(),
+        Slide::VoiceCompRatio => "sld:v:cr".into(),
+        Slide::VoiceCompMakeup => "sld:v:cm".into(),
+        Slide::VoiceEqLow => "sld:v:eql".into(),
+        Slide::VoiceEqMid => "sld:v:eqm".into(),
+        Slide::VoiceEqHigh => "sld:v:eqh".into(),
+        Slide::VoiceFxMix => "sld:v:fxm".into(),
+        Slide::VoicePitch => "sld:v:pit".into(),
     }
 }
 
@@ -1717,6 +1737,9 @@ fn toggle_sprite_key(label: &str, act: &Act) -> String {
     match act {
         Act::ToggleStartup(id) => format!("tog:startup:{id}"),
         Act::DiskToggle(kind) => format!("tog:disk:{kind:?}"),
+        Act::DiskToggleTarget(id) => format!("tog:diskt:{id}"),
+        Act::VoiceTogglePower => "tog:voice_pwr".into(),
+        Act::VoiceToggleMonitor => "tog:voice_mon".into(),
         Act::UninstallToggleForce => "tog:uninst_force".into(),
         Act::UninstallToggleRecycle => "tog:uninst_recycle".into(),
         Act::UninstallToggleRemnant(idx) => format!("tog:uninst_rem:{idx}"),

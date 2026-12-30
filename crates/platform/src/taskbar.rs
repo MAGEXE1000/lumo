@@ -125,10 +125,29 @@ pub fn finish(time: Duration) -> bool {
 
 /// It is being given back, so nobody may hide it again.
 static RETURNED: AtomicBool = AtomicBool::new(false);
+/// True while we moved Explorer's taskbars to a 0x0 HRGN / transparent bottom layer instead of
+/// `SW_HIDE`, so that even if `lumo.exe` is hard-killed (`TerminateProcess`), Explorer's taskbar
+/// remains `WS_VISIBLE` and `ABS_AUTOHIDE` (hovering the edge or pressing Win immediately brings
+/// it back instead of leaving the Windows taskbar permanently vanished!).
+static SOFT_HIDE_ONLY: AtomicBool = AtomicBool::new(true);
+
+/// Control whether `taskbar::hide()` uses the kill-safe non-`SW_HIDE` strategy (default `true`).
+pub fn set_kill_safe_hide(on: bool) {
+    SOFT_HIDE_ONLY.store(on, SeqCst);
+}
 
 pub fn hidden() -> bool {
     note().exists()
 }
+
+/// Hide Explorer's taskbar safely:
+/// 1. Persists the original `ABM_GETSTATE` to `taskbar.txt` BEFORE making any change.
+/// 2. Switches Explorer's taskbar to `ABS_AUTOHIDE` (so Windows naturally tucks it off-screen and
+///    NEVER leaves `Shell_TrayWnd` permanently `SW_HIDE` if `lumo.exe` is hard-killed via
+///    `TerminateProcess`!).
+/// 3. Moves `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` to the bottom of Z-order (`HWND_BOTTOM`,
+///    `SWP_NOACTIVATE`) without calling `ShowWindow(SW_HIDE)`, so hovering the bottom edge or
+///    pressing the Windows key immediately recovers Explorer's taskbar even after a hard kill!
 pub fn hide() {
     ask(|| {
         let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
@@ -136,26 +155,43 @@ pub fn hide() {
             return;
         }
         RETURNED.store(false, SeqCst);
-        // Out of sight first: that needs no answer.
-        cover();
         set_state(ABS_AUTOHIDE);
         cover();
     });
 }
-/// Hide what Explorer has shown again.
+
+/// Keep Explorer's taskbar cleanly tucked behind Lumo WITHOUT ever issuing `SW_HIDE` (unless
+/// kill-safe mode is explicitly disabled).
+///
+/// Using `HWND_BOTTOM | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE` + `ABS_AUTOHIDE` guarantees:
+/// - While Lumo runs, Lumo's `HWND_TOPMOST` bar sits cleanly over the edge and captures mouse input.
+/// - If `lumo.exe` is hard-killed (`TerminateProcess` / `taskkill /F`), Explorer's taskbar is STILL
+///   `WS_VISIBLE` and `ABS_AUTOHIDE`, so touching the bottom edge or pressing `Win` brings it right
+///   back immediately — NEVER permanently vanished!
 pub fn cover() {
     if RETURNED.load(SeqCst) || !hidden() {
         return;
     }
+    let kill_safe = SOFT_HIDE_ONLY.load(SeqCst);
     for h in explorer_bars() {
         unsafe {
-            if IsWindowVisible(h).as_bool() {
-                // Not waiting: if Explorer hangs, the bar must not hang with it.
+            if kill_safe {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+                );
+            } else if IsWindowVisible(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_HIDE);
             }
         }
     }
 }
+
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {
     cover();
@@ -166,19 +202,22 @@ pub fn cover_again() {
         }
     });
 }
-/// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
+
+/// Put everything back, without waiting for Explorer longer than that.
 pub fn give_back(time: Duration) {
     ask(restore);
     if !time.is_zero() {
         finish(time);
     }
 }
-/// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
+
+/// Synchronously restore Explorer's taskbar right on the calling thread (used on `WM_CLOSE` /
+/// `WM_ENDSESSION` / panic / `atexit` so Task Manager End Task NEVER leaves Explorer hidden or
+/// stuck in auto-hide).
 pub fn restore() {
     let Ok(t) = std::fs::read_to_string(note()) else { return };
     let bars = explorer_bars();
     if bars.is_empty() {
-        // Explorer is not running; it will start with a visible taskbar and the note stays for later.
         return;
     }
     RETURNED.store(true, SeqCst);
@@ -186,14 +225,21 @@ pub fn restore() {
         for h in &bars {
             unsafe {
                 let _ = ShowWindowAsync(*h, SW_SHOWNA);
+                let _ = SetWindowPos(
+                    *h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+                );
             }
         }
     };
     show();
     set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP));
-    // Not before Explorer has answered. If it never does, there still is something for the guard to go by.
     let _ = std::fs::remove_file(note());
-    // Another copy that is still running may have hidden it in the meantime.
     show();
 }
 

@@ -191,6 +191,25 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             seed_demo_ai_accounts(st);
             return Some(vec![]);
         }
+        "bar-live-float" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            st.cfg.ai.show_island = false;
+            st.cfg.alerts.keep_live_visible = true;
+            st.cfg.bar.order = vec![Island::Activity];
+            st.live_call = Some(demo_call());
+            return Some(vec![]);
+        }
+        "voice" => {
+            seed_demo_voice(st, false);
+            What::Voice
+        }
+        "voice-effects" => {
+            seed_demo_voice(st, true);
+            What::Voice
+        }
         "ai" => {
             seed_demo_ai_accounts(st);
             What::Ai
@@ -322,10 +341,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.convert_to = lumo_core::convert::Unit::Mi;
             What::Convert
         }
-        "disk" => What::Disk,
+        "disk" => {
+            seed_demo_disk(st);
+            What::Disk
+        }
         "call" => {
             st.live_call = Some(demo_call());
             st.call_levels = os::audio::CallLevels { you: 0.62, others: 0.44, mic_muted: false, call_muted: false };
+            seed_demo_voice(st, false);
             What::Call
         }
         "recording" => {
@@ -1951,4 +1974,74 @@ fn seed_demo_vault(st: &mut State, unlocked: bool) {
     } else {
         Vec::new()
     };
+}
+
+fn seed_demo_voice(st: &mut State, effects_tab: bool) {
+    st.cfg.voice.enabled = true;
+    st.cfg.voice.active_preset = if effects_tab { "fun-radio".into() } else { "clean-studio".into() };
+    let _ = st.cfg.voice.select_preset(&st.cfg.voice.active_preset.clone());
+    st.cfg.voice.input_device = "mic:shure-mv7".into();
+    st.cfg.voice.virtual_output = "virt:vb-cable".into();
+    st.cfg.voice.monitor_device = "out:sony-wh1000".into();
+    st.cfg.voice.monitor_on = true;
+    st.cfg.voice.monitor_gain = 0.72;
+    st.cfg.voice.input_gain = 1.08;
+    st.cfg.voice.routed_app = Some("Spotify.exe".into());
+    st.cfg.voice.routed_app_gain = 0.68;
+    st.voice.section = if effects_tab { VoiceTab::Effects } else { VoiceTab::Clean };
+    st.voice.meters = os::voice::VoiceMeters {
+        in_db: -18.4,
+        out_db: -13.8,
+        gr_db: -3.2,
+        gate_open: true,
+        running: true,
+        routed_app_active: true,
+    };
+    st.voice.devices = vec![
+        os::voice::AudioDevice { id: "mic:shure-mv7".into(), name: "Shure MV7 USB Mic".into(), is_input: true, is_default: true, is_virtual: false },
+        os::voice::AudioDevice { id: "mic:headset".into(), name: "HyperX Cloud Mic".into(), is_input: true, is_default: false, is_virtual: false },
+        os::voice::AudioDevice { id: "virt:vb-cable".into(), name: "CABLE Input (VB-Audio Virtual Cable)".into(), is_input: false, is_default: false, is_virtual: true },
+        os::voice::AudioDevice { id: "out:sony-wh1000".into(), name: "Sony WH-1000XM5".into(), is_input: false, is_default: true, is_virtual: false },
+    ];
+    st.voice.routable_apps = vec![
+        os::voice::RoutableApp { pid: 4120, exe: "Spotify.exe".into(), name: "Spotify".into(), active: true },
+        os::voice::RoutableApp { pid: 5210, exe: "brave.exe".into(), name: "Brave".into(), active: true },
+        os::voice::RoutableApp { pid: 6330, exe: "Discord.exe".into(), name: "Discord".into(), active: false },
+    ];
+}
+
+fn seed_demo_disk(st: &mut State) {
+    use os::disk::{CleanupKind, CleanupTarget, DiskBreakdown, StorageCategoryKind as K, StorageDivision};
+    const GB: u64 = 1024 * 1024 * 1024;
+    const MB: u64 = 1024 * 1024;
+    st.disk_reveal.set(1.0);
+    st.disk_breakdown = Some(DiskBreakdown {
+        drive_label: "C:\\".into(),
+        total_bytes: 953 * GB,
+        used_bytes: 657 * GB,
+        free_bytes: 296 * GB,
+        divisions: vec![
+            StorageDivision { kind: K::Apps, label: K::Apps.label().into(), bytes: 188 * GB, color_hex: K::Apps.color_hex() },
+            StorageDivision { kind: K::MediaGames, label: K::MediaGames.label().into(), bytes: 214 * GB, color_hex: K::MediaGames.color_hex() },
+            StorageDivision { kind: K::System, label: K::System.label().into(), bytes: 112 * GB, color_hex: K::System.color_hex() },
+            StorageDivision { kind: K::DownloadsDocs, label: K::DownloadsDocs.label().into(), bytes: 86 * GB, color_hex: K::DownloadsDocs.color_hex() },
+            StorageDivision { kind: K::CachesTemp, label: K::CachesTemp.label().into(), bytes: 18 * GB, color_hex: K::CachesTemp.color_hex() },
+            StorageDivision { kind: K::RecycleBin, label: K::RecycleBin.label().into(), bytes: 4 * GB, color_hex: K::RecycleBin.color_hex() },
+            StorageDivision { kind: K::Other, label: K::Other.label().into(), bytes: 35 * GB, color_hex: K::Other.color_hex() },
+            StorageDivision { kind: K::Free, label: K::Free.label().into(), bytes: 296 * GB, color_hex: K::Free.color_hex() },
+        ],
+    });
+    st.disk_targets = vec![
+        CleanupTarget { id: CleanupKind::UserTemp.id().into(), kind: CleanupKind::UserTemp, label: CleanupKind::UserTemp.label().into(), bytes: 642 * MB, file_count: 318, default_checked: true },
+        CleanupTarget { id: CleanupKind::WindowsTemp.id().into(), kind: CleanupKind::WindowsTemp, label: CleanupKind::WindowsTemp.label().into(), bytes: 215 * MB, file_count: 94, default_checked: true },
+        CleanupTarget { id: CleanupKind::RecycleBin.id().into(), kind: CleanupKind::RecycleBin, label: CleanupKind::RecycleBin.label().into(), bytes: 1_420 * MB, file_count: 26, default_checked: true },
+        CleanupTarget { id: CleanupKind::BrowserCaches.id().into(), kind: CleanupKind::BrowserCaches, label: CleanupKind::BrowserCaches.label().into(), bytes: 890 * MB, file_count: 1420, default_checked: true },
+        CleanupTarget { id: CleanupKind::ShaderCache.id().into(), kind: CleanupKind::ShaderCache, label: CleanupKind::ShaderCache.label().into(), bytes: 412 * MB, file_count: 68, default_checked: true },
+        CleanupTarget { id: CleanupKind::ThumbnailCache.id().into(), kind: CleanupKind::ThumbnailCache, label: CleanupKind::ThumbnailCache.label().into(), bytes: 118 * MB, file_count: 22, default_checked: true },
+        CleanupTarget { id: CleanupKind::CrashDumps.id().into(), kind: CleanupKind::CrashDumps, label: CleanupKind::CrashDumps.label().into(), bytes: 284 * MB, file_count: 7, default_checked: true },
+        CleanupTarget { id: CleanupKind::DeliveryOpt.id().into(), kind: CleanupKind::DeliveryOpt, label: CleanupKind::DeliveryOpt.label().into(), bytes: 530 * MB, file_count: 19, default_checked: true },
+        CleanupTarget { id: CleanupKind::OldInstallers.id().into(), kind: CleanupKind::OldInstallers, label: CleanupKind::OldInstallers.label().into(), bytes: 1_960 * MB, file_count: 11, default_checked: false },
+    ];
+    st.disk_target_selected = st.disk_targets.iter().filter(|t| t.default_checked).map(|t| t.id.clone()).collect();
+    st.disk_selected = st.disk_targets.iter().filter(|t| t.default_checked).map(|t| t.kind).collect();
 }

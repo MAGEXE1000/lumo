@@ -635,6 +635,52 @@ fn rows(l: &mut List, p: Page) {
                 cfg.general.clips_key,
                 |c| c.general.clips_key ^= true,
             );
+            l.section(tr("Quick commands"));
+            for &cmd in ShortcutCmd::ALL {
+                let capturing = st.capturing_shortcut == Some(cmd);
+                let b = cfg.keys.commands.get(cmd);
+                let lbl = tr(cmd.label());
+                let sub = if capturing {
+                    tr("Press any 2-key combo (Esc to cancel)")
+                } else {
+                    tr("Click shortcut to rebind")
+                };
+                if let Some(mut q) = l.row(lbl, sub, 224.0) {
+                    let c = l.ui.c;
+                    if b.is_enabled() && !capturing {
+                        let clr = q.cut_right(26.0).center(24.0, 24.0);
+                        l.ui.p.circle(clr.cx(), clr.cy(), 12.0, c.well);
+                        l.ui.p.icon(g::CLOSE, clr, 11.5, c.dim);
+                        l.ui.spot(clr, tr("Clear"), 12.0, Act::ShortcutClear(cmd)).tip = Some(tr("Clear").into());
+                        q.cut_right(6.0);
+                    }
+                    let pill_txt = if capturing {
+                        tr("Press keys…").to_string()
+                    } else if b.is_enabled() {
+                        lumo_platform::keys::format_shortcut(b.mods, b.vk)
+                    } else {
+                        tr("Not set").to_string()
+                    };
+                    let pw = (l.ui.p.measure(&pill_txt, 12.0, 700).ceil() + 24.0).clamp(84.0, 176.0);
+                    let pill = q.cut_right(pw).center(pw, 28.0);
+                    let (bg, fg) = if capturing {
+                        (c.accent, c.on_accent)
+                    } else if b.is_enabled() {
+                        (c.track, c.text)
+                    } else {
+                        (c.well, c.faint)
+                    };
+                    l.ui.p.fill(pill, 10.0, bg);
+                    if capturing {
+                        l.ui.p.stroke(pill, 10.0, 1.4, c.accent);
+                    }
+                    l.ui.center(&pill_txt, pill.inset(6.0, 0.0), 12.0, 700, fg);
+                    let act = if capturing { Act::ShortcutCancelCapture } else { Act::ShortcutStartCapture(cmd) };
+                    l.ui.spot(pill, &pill_txt, 10.0, act);
+                }
+            }
+            l.button(tr("Reset defaults"), tr("Restore default 2-key Ctrl shortcuts"), tr("Reset"), Act::ShortcutResetAll);
+
             l.section(tr("All shortcuts"));
             for (k, t) in [
                 ("Win", tr("Start and search")),

@@ -90,6 +90,12 @@ pub mod glyph {
     pub const KEY: char = '\u{E8D7}';
     pub const EYE_OFF: char = '\u{ED1A}';
     pub const PLUS: char = '\u{E710}';
+    // Lumo v0.7.0 Coda / VoxMix Voice Mixer Coolicons v5 additions
+    pub const VOICE_MIXER: char = '\u{F248}';
+    pub const EQUALIZER: char = '\u{F249}';
+    pub const EFFECTS_WAND: char = '\u{F24A}';
+    pub const HEADPHONES_OFF: char = '\u{F24B}';
+    pub const HEADPHONES_MONITOR: char = '\u{E7F6}';
 }
 
 /// Supported email providers for crisp multi-color vector brand emblems (`draw_provider_badge`).
@@ -781,6 +787,22 @@ const CI_USER_PLUS: &[Op] = &[
 const CI_UNLOCK: &[Op] = &[
     Op::Stroke("M4 13C4 10.79086 5.79086 9 8 9H16C18.20914 9 20 10.79086 20 13V17C20 19.20914 18.20914 21 16 21H8C5.79086 21 4 19.20914 4 17ZM11 15C11 15.55228 11.44772 16 12 16C12.55228 16 13 15.55228 13 15C13 14.44772 12.55228 14 12 14C11.44772 14 11 14.44772 11 15ZM8 9V7C8 4.79086 9.79086 3 12 3C13.42906 3 14.74957 3.7624 15.4641 5"),
 ];
+/// Official Coolicons v5 `line/round/waveform.svg` (Voice Mixer live audio waveform)
+const CI_VOICE_MIXER: &[Op] = &[
+    Op::Stroke("M4 10V14M8 6V18M12 3V21M16 7V17M20 10V14"),
+];
+/// Official Coolicons v5 `line/round/equalizer.svg` (3-band EQ / DSP mixer channels)
+const CI_EQUALIZER: &[Op] = &[
+    Op::Stroke("M6 3V11M6 15V21M12 3V5M12 9V21M18 3V9M18 13V21M4 15H8M10 9H14M16 13H20"),
+];
+/// Official Coolicons v5 `line/round/magic-wand.svg` (Voice FX / fun studio effects)
+const CI_EFFECTS_WAND: &[Op] = &[
+    Op::Stroke("M3 21L13 11M17 3C17 6.75 17.25 7 21 7C17.25 7 17 7.25 17 11C17 7.25 16.75 7 13 7C16.75 7 17 6.75 17 3ZM6 4V8M4 6H8M18 16V20M16 18H20"),
+];
+/// Official Coolicons v5 `line/round/headphones-off.svg` (Monitor / sidetone off)
+const CI_HEADPHONES_OFF: &[Op] = &[
+    Op::Stroke("M5 12C5 8.13401 8.13401 5 12 5C14.18767 5 16.14095 6.00356 17.42458 7.57542M6 19H5C3.89543 19 3 18.10457 3 17V14C3 12.89543 3.89543 12 5 12H6C7.10457 12 8 12.89543 8 14V17M19 12C20.10457 12 21 12.89543 21 14V17C21 18.10457 20.10457 19 19 19H18C16.89543 19 16 18.10457 16 17V15M3 22L22 3"),
+];
 
 /// All glyphs supported natively by Coolicons vector rendering (verified by `parts.rs` pixel tests).
 pub const ALL_GLYPHS: &[char] = &[
@@ -993,6 +1015,11 @@ pub const ALL_GLYPHS: &[char] = &[
     glyph::SHIELD_CHECK,
     glyph::USER_PLUS,
     glyph::UNLOCK,
+    // Lumo v0.7.0 Coda / VoxMix Voice Mixer Coolicons v5 additions
+    glyph::VOICE_MIXER,
+    glyph::EQUALIZER,
+    glyph::EFFECTS_WAND,
+    glyph::HEADPHONES_OFF,
 ];
 
 /// Draw a rounded Coolicons 24×24 vector icon centred in `a`. Returns `true` if handled.
@@ -1198,6 +1225,11 @@ pub fn draw(p: &Painter, glyph: char, a: Rect, size: f32, col: Color) -> bool {
         glyph::SHIELD_CHECK => render_ops(p, CI_SHIELD_CHECK, ox, oy, u, sw, col),
         glyph::USER_PLUS => render_ops(p, CI_USER_PLUS, ox, oy, u, sw, col),
         glyph::UNLOCK => render_ops(p, CI_UNLOCK, ox, oy, u, sw, col),
+        // Lumo v0.7.0 Coda / VoxMix Voice Mixer Coolicons v5 additions
+        glyph::VOICE_MIXER => render_ops(p, CI_VOICE_MIXER, ox, oy, u, sw, col),
+        glyph::EQUALIZER => render_ops(p, CI_EQUALIZER, ox, oy, u, sw, col),
+        glyph::EFFECTS_WAND => render_ops(p, CI_EFFECTS_WAND, ox, oy, u, sw, col),
+        glyph::HEADPHONES_OFF => render_ops(p, CI_HEADPHONES_OFF, ox, oy, u, sw, col),
         _ => return false,
     }
     true

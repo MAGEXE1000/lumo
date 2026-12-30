@@ -105,6 +105,10 @@ pub enum Tick {
     VaultAutoLock,
     /// Clears the brief vault "Copied" confirmation hint and updates live TOTP countdown ONLY while `What::Vault` is open & unlocked.
     VaultTotp,
+    /// Polls Coda Voice Mixer atomic meters at 30Hz ONLY while `What::Voice` is open (0% idle CPU).
+    VoiceMeters,
+    /// Smooth 60Hz dot-matrix storage division sweep ONLY while `What::Disk` is revealing (0% idle CPU).
+    DiskReveal,
 }
 
 struct TrayMenu {
@@ -517,6 +521,9 @@ impl App {
             a.prev_min_anim = wins::set_system_minimize_anim(false);
         }
         a.tidy();
+        if !run.hands_off && a.st.cfg.voice.enabled {
+            a.start_voice_engine();
+        }
         if a.st.stash.forget_codes() {
             a.unsaved.stash = true;
             a.after(Tick::Save, 1000);
@@ -1160,6 +1167,26 @@ impl App {
                     self.later(Tick::VaultTotp, 1000);
                 }
             }
+            Tick::VoiceMeters => {
+                if self.panel() == Some(&What::Voice) {
+                    self.st.voice.meters = self
+                        .st
+                        .voice
+                        .engine
+                        .as_ref()
+                        .map_or_else(os::voice::VoiceMeters::default, |e| e.meters());
+                    self.dirty |= topic::SOUND | topic::VIEW;
+                    self.later(Tick::VoiceMeters, 33);
+                }
+            }
+            Tick::DiskReveal => {
+                if self.panel() == Some(&What::Disk) {
+                    self.dirty |= topic::VIEW;
+                    if !self.st.disk_reveal.settled(Instant::now()) {
+                        self.later(Tick::DiskReveal, 16);
+                    }
+                }
+            }
         }
     }
 
@@ -1248,10 +1275,16 @@ impl App {
                 for s in &mut self.screens {
                     s.forget_strip();
                 }
-                self.reserve();
+                if !self.game && !wins::game_running() {
+                    self.reserve();
+                }
                 self.after(Tick::Cover, 1500);
             }
             Ev::Strip => {
+                // Never fire ABM_SETPOS / SPI_SETWORKAREA during fullscreen games or covered screens.
+                if !self.covered.is_empty() || self.game || wins::game_running() {
+                    return;
+                }
                 for s in &mut self.screens {
                     s.check_strip(&self.st);
                 }
@@ -1286,9 +1319,16 @@ impl App {
         }
         if ACTIVATED.contains(&code) {
             self.activated();
+            let game_active = self.game || wins::game_running();
+            let fs_mon = wins::fullscreen(h);
             for s in &self.screens {
-                // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                // NEVER fight HWND_TOPMOST against an active/fullscreen game or covered monitor,
+                // and let a tray app's own popup appear over Quick settings.
+                if !game_active
+                    && !self.covered.contains(&s.m.id)
+                    && fs_mon != Some(s.m.id)
+                    && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input)
+                {
                     s.raise();
                 }
             }
@@ -1572,9 +1612,52 @@ impl App {
                 self.dirty |= topic::STATS | topic::VIEW;
             }
             Msg::DiskCleaned(report) => {
-                st.disk_report = Some(report);
+                st.disk_report = Some(report.clone());
+                st.disk_clean_result = Some(report);
                 st.disk_cleaning = false;
                 self.dirty |= topic::STATS | topic::VIEW;
+            }
+            Msg::DiskBreakdown(breakdown, targets, summary) => {
+                let first_targets = st.disk_targets.is_empty();
+                st.disk_breakdown = Some(breakdown);
+                st.disk_summary = Some(summary);
+                if first_targets {
+                    st.disk_target_selected = targets
+                        .iter()
+                        .filter(|t| t.default_checked)
+                        .map(|t| t.id.clone())
+                        .collect();
+                    st.disk_selected = targets
+                        .iter()
+                        .filter(|t| t.default_checked)
+                        .map(|t| t.kind)
+                        .collect();
+                }
+                st.disk_targets = targets;
+                st.disk_loading = false;
+                let need_reveal = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Disk) && st.disk_reveal.target() < 0.99;
+                if need_reveal {
+                    self.animate_disk_reveal();
+                }
+                self.dirty |= topic::STATS | topic::VIEW;
+            }
+            Msg::DiskCleanProgress(frac, label) => {
+                st.disk_clean_progress = frac.clamp(0.0, 1.0);
+                st.disk_clean_label = label;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::DiskCleanFinished(report) => {
+                st.disk_clean_result = Some(report.clone());
+                st.disk_report = Some(report);
+                st.disk_cleaning = false;
+                st.disk_clean_progress = 1.0;
+                st.disk_clean_label.clear();
+                self.dirty |= topic::STATS | topic::VIEW;
+            }
+            Msg::VoiceDevices(devices, apps) => {
+                st.voice.devices = devices;
+                st.voice.routable_apps = apps;
+                self.dirty |= topic::VIEW;
             }
             Msg::NightLight(on) => {
                 if st.night_light != on {
@@ -2280,6 +2363,12 @@ impl App {
     }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
+        // Never destroy/recreate DirectComposition windows or fire ABM_SETPOS mid-game
+        // when a fullscreen title switches display modes; defer cleanly until the game exits.
+        if self.game || wins::game_running() {
+            self.after(Tick::Display, 1500);
+            return;
+        }
         let same = {
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
@@ -2295,8 +2384,10 @@ impl App {
                     s.check_thumbs();
                 }
             }
-            for s in &mut self.screens {
-                s.check_strip(&self.st);
+            if self.covered.is_empty() {
+                for s in &mut self.screens {
+                    s.check_strip(&self.st);
+                }
             }
             return;
         }
@@ -2337,8 +2428,15 @@ impl App {
             self.volume_shown();
         }
     }
+    pub fn sync_custom_shortcuts(&self) {
+        let bindings = self.st.cfg.keys.commands.to_platform_bindings();
+        keys::set_custom_bindings(&bindings);
+        self.take_keys();
+    }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
+        let bindings = self.st.cfg.keys.commands.to_platform_bindings();
+        keys::set_custom_bindings(&bindings);
         let on = !self.run.trial && !self.game;
         let win_only = !self.run.trial && self.game && !self.native_overlay && g.win_key;
         keys::WIN_ONLY.store(win_only, Relaxed);
@@ -2350,7 +2448,8 @@ impl App {
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+        let custom = !self.run.trial && (keys::has_custom_bindings() || keys::CAPTURING.load(Relaxed));
+        if win_only || alt_tab || custom || on && (g.win_key || g.media_keys || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2376,6 +2475,9 @@ impl App {
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
+        if !self.covered.is_empty() || self.game || wins::game_running() {
+            return;
+        }
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
         let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
@@ -2540,8 +2642,13 @@ impl App {
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
-        let mut covered: Vec<isize> = vec![];
+        let mut fs_monitors: Vec<(isize, bool)> = vec![];
         self.reached.clear();
+        let is_game_hwnd = |hwnd: isize| {
+            let exe = self.st.wins.iter().find(|w| w.hwnd == hwnd).map(|w| w.exe.to_lowercase()).unwrap_or_default();
+            exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe)
+        };
+        let game_running = wins::game_running();
         for s in &self.screens {
             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
             if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
@@ -2549,15 +2656,18 @@ impl App {
             }
             // What is in front on that screen decides, not only what has the keyboard.
             let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
-            if [Some(front), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
-                covered.push(s.m.id);
+            if let Some(h) = [Some(front), top].into_iter().flatten().find(|h| wins::fullscreen(*h) == Some(s.m.id)) {
+                fs_monitors.push((s.m.id, is_game_hwnd(h) || game_running));
             }
         }
-        let front_is_game = !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
-            wins::fullscreen(front).is_some() && known || wins::game_running()
-        };
+        let front_is_game = !fs_monitors.is_empty() && (wins::fullscreen(front).is_some() && is_game_hwnd(front) || game_running);
+        // ALWAYS inform `keys.rs` when a game is active regardless of `step_aside` so the
+        // keyboard hook NEVER injects SendInput(0xE8) into exclusive-fullscreen games!
+        keys::IN_GAME.store(front_is_game || game_running, Relaxed);
+        let covered: Vec<isize> = fs_monitors
+            .into_iter()
+            .filter_map(|(mon, is_game)| screen_covered_for_step_aside(self.st.cfg.games.step_aside, true, is_game).then_some(mon))
+            .collect();
         let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
         let want_game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
         // 150 ms debounce before entering fullscreen/game auto-hide so brief focus transitions
@@ -2586,10 +2696,10 @@ impl App {
             self.native_overlay = game && front_is_shell_overlay;
             if game {
                 self.close(false);
-                self.take_keys();
-            } else {
-                self.take_over();
             }
+            // Only toggle keyboard hooks (NEVER `take_over()` -> `taskbar::hide`/`ABM_SETPOS`!)
+            // so launcher->splash->game focus blips never disrupt exclusive-fullscreen swapchains.
+            self.take_keys();
             for s in &self.screens {
                 s.vanish(game);
             }
@@ -2632,21 +2742,23 @@ impl App {
             }
             let s = &self.screens[n];
             let grace = !full && self.grace_until.is_some_and(|(m, until)| m == id && until > now);
-            let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
+            let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&self.st, &p.what));
             let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
             // A screenshot preview can float above the pill while the other islands stay hidden.
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
-            let pointed = s.side == Side::Pill
+            let pointed = matches!(s.side, Side::Pill | Side::Live)
                 && matches!(self.hover, Some((w, Slot::Bar(i), _)) if w == s.input && (i == Island::Pill || (keep_live && i == Island::Activity)));
             let standalone_toast = !full && self.st.standalone_toast().is_some() && self.shown.toast_monitor.unwrap_or(self.st.main) == id;
+            let live_float = !full && keep_live && self.st.active_live().is_some();
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id) || grace,
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || standalone_toast || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed || shot || self.news(full),
+                news: (pointed && s.side == Side::Pill) || shot || self.news(full),
+                live: live_float || self.shown.live_drag.is_some(),
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
@@ -2660,7 +2772,7 @@ impl App {
     }
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     /// Screenshots route to standalone `Slot::Toast` (never hijacking Pill 2).
-    /// Live calls/recordings stay hidden WITH the bar by default unless `alerts.keep_live_visible` is on.
+    /// Solo floating Live Activity (`keep_live_visible`) is routed to `Side::Live` so ONLY `Island::Activity` shows!
     fn news(&self, full: bool) -> bool {
         let (st, now) = (&self.st, Instant::now());
         let has_pill = st.cfg.bar.order.contains(&Island::Pill);
@@ -2669,11 +2781,10 @@ impl App {
         let code = has_pill && st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let in_pill = has_pill && st.cfg.alerts.anchor == NotifyAnchor::InPill;
         let toast = in_pill && st.toast.as_ref().is_some_and(|t| t.shot_id.is_none() && t.active(now));
-        let live = st.cfg.alerts.keep_live_visible && st.active_live().is_some();
         let app_vol = has_pill && st.app_vol_osd.as_ref().is_some_and(|o| o.until > now);
         let undo = has_pill && st.undo.as_ref().is_some_and(|u| u.active(now));
         let shelf_drag = has_pill && st.drag_over_shelf;
-        (has_pill && (app_vol || st.volume_until.is_some_and(|t| t > now) || st.brightness_level().is_some())) || !full && (toast || code || live || undo || shelf_drag)
+        (has_pill && (app_vol || st.volume_until.is_some_and(|t| t > now) || st.brightness_level().is_some())) || !full && (toast || code || undo || shelf_drag)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -2752,6 +2863,11 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        self.open_with_history(what, monitor, from, true);
+    }
+
+    /// Open a panel with explicit control over whether to push the previous panel onto `st.panel_back`.
+    pub fn open_with_history(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, push_history: bool) {
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
@@ -2760,6 +2876,32 @@ impl App {
             Some(p) => p.monitor,
             None => self.here(),
         });
+        // Preserve the owning island & back-stack when navigating into sub-panels from an already open bar panel!
+        if push_history {
+            if let Some(prev) = self.shown.panel.as_ref().filter(|p| p.monitor == monitor && p.what != what) {
+                let prev_owner = self.st.panel_anchor.or_else(|| crate::overlay::panel_owner(&self.st, &prev.what));
+                let is_anchored_sub = matches!(what, What::Vault | What::Accounts | What::Shelf | What::Voice);
+                let is_same_island_sub = is_anchored_sub
+                    || matches!(
+                        what,
+                        What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Clips | What::Mail
+                    );
+                if let Some(owner) = prev_owner.filter(|_| is_same_island_sub) {
+                    if is_anchored_sub {
+                        self.st.panel_anchor = Some(owner);
+                    }
+                    if self.st.panel_back.last() != Some(&prev.what) {
+                        self.st.panel_back.push(prev.what.clone());
+                    }
+                } else {
+                    self.st.panel_anchor = None;
+                    self.st.panel_back.clear();
+                }
+            } else if self.shown.panel.is_none() {
+                self.st.panel_anchor = None;
+                self.st.panel_back.clear();
+            }
+        }
         let island = crate::overlay::panel_owner(&self.st, &what).unwrap_or(match &what {
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
@@ -2885,10 +3027,26 @@ impl App {
             }
             What::Disk => {
                 self.st.disk_report = None;
-                if self.st.disk_summary.is_none() || !self.st.disk_loading {
+                self.st.disk_clean_result = None;
+                self.st.disk_clean_progress = 0.0;
+                self.st.disk_clean_label.clear();
+                self.animate_disk_reveal();
+                if self.st.disk_breakdown.is_none() || !self.st.disk_loading {
                     self.st.disk_loading = true;
-                    jobs::disk_summary(&self.link);
+                    jobs::disk_scan_all(&self.link, false);
                 }
+            }
+            What::Voice => {
+                self.st.voice.error = None;
+                self.st.voice.creating_preset = false;
+                jobs::voice_devices(&self.link);
+                self.st.voice.meters = self
+                    .st
+                    .voice
+                    .engine
+                    .as_ref()
+                    .map_or_else(os::voice::VoiceMeters::default, |e| e.meters());
+                self.later(Tick::VoiceMeters, 33);
             }
             What::Spaces => {
                 if self.st.apps.is_empty() {
@@ -3101,6 +3259,15 @@ impl App {
         }
         self.st.drafts.remove(&Field::MailPassword);
         self.st.drafts.remove(&Field::SettingsSearch);
+        self.st.drafts.remove(&Field::VoicePresetName);
+        self.st.voice.creating_preset = false;
+        self.st.panel_anchor = None;
+        self.st.panel_back.clear();
+        if self.st.capturing_shortcut.take().is_some() {
+            keys::CAPTURING.store(false, Relaxed);
+        }
+        self.cancel(Tick::VoiceMeters);
+        self.cancel(Tick::DiskReveal);
         self.shown.dragging_panel = false;
         // Graceful dwell window after closing any panel so auto-hide NEVER collapses the bar instantly!
         self.grace_until = Some((p.monitor, Instant::now() + Duration::from_millis(850)));
@@ -3556,7 +3723,7 @@ impl App {
         }
         self.dirty |= topic::UPDATE | topic::VIEW;
     }
-    /// A word about a version; a click on it shows more.
+    /// A word about a version; a click on it shows more (toast at user's `NotifyAnchor` + Notification Center entry!).
     fn say_update(&mut self, title: &str, body: &str) {
         self.say(title, body);
         if let Some(t) = &mut self.st.toast {
@@ -3564,6 +3731,21 @@ impl App {
             t.duration += Duration::from_secs(6);
             t.until += Duration::from_secs(6);
         }
+        // Also surface the update inside Notification Center so clicking it later still opens What's New & Update!
+        const UPDATE_NOTE_ID: u32 = 0x7FFF_0001;
+        let note = notify::Note {
+            id: UPDATE_NOTE_ID,
+            app: lumo_core::APP.into(),
+            aumid: "lumo:update".into(),
+            title: title.into(),
+            body: body.into(),
+            at: util::now(),
+            face: None,
+            link: None,
+        };
+        self.st.notes.retain(|n| n.id != UPDATE_NOTE_ID && n.aumid != "lumo:update");
+        self.st.notes.insert(0, note);
+        self.dirty |= topic::NOTES;
     }
     pub fn look_for_update(&mut self) {
         if !self.st.update.busy() {
@@ -3604,7 +3786,10 @@ impl App {
             if looking {
                 return;
             }
-            self.say_update(&tr("Lumo {} is here").replace("{}", &v.to_string()), tr("Click to see what is new"));
+            self.say_update(
+                &tr("Lumo {} is available").replace("{}", &v.to_string()),
+                tr("Click to review What's New and update"),
+            );
         }
     }
     /// A timer goes on in the next copy.
@@ -3932,6 +4117,7 @@ impl App {
         }
         audio::stop_listening();
         audio::stop_call_levels();
+        self.stop_voice_engine();
         power::stop_brightness_watch();
         keys::stop();
         tray::stop();
@@ -4795,6 +4981,87 @@ impl App {
         self.dirty |= topic::VIEW;
     }
 
+    /// Build the current WASAPI/DSP routing config for `lumo_platform::voice::VoiceEngine`.
+    pub fn build_voice_route(&self) -> os::voice::VoiceRouteConfig {
+        let v = &self.st.cfg.voice;
+        os::voice::VoiceRouteConfig {
+            input_device_id: v.input_device.clone(),
+            virtual_output_id: v.virtual_output.clone(),
+            monitor_device_id: v.monitor_device.clone(),
+            monitor_on: v.monitor_on,
+            monitor_gain: v.monitor_gain,
+            routed_app_exe: v.routed_app.clone(),
+            routed_app_gain: v.routed_app_gain,
+            dsp: os::voice::VoiceDspParams::from_core(&v.dsp, v.input_gain),
+        }
+    }
+
+    /// Lazy-allocate and start the Coda Voice Mixer audio engine (zero threads when disabled!).
+    pub fn start_voice_engine(&mut self) {
+        let route = self.build_voice_route();
+        let eng = self.st.voice.engine.get_or_insert_with(os::voice::VoiceEngine::new);
+        eng.start(route);
+        self.st.voice.error = None;
+        self.st.voice.meters = eng.meters();
+        self.dirty |= topic::SOUND | topic::VIEW;
+    }
+
+    /// Stop and drop the Coda Voice Mixer audio engine, reclaiming all DSP buffers & working set.
+    pub fn stop_voice_engine(&mut self) {
+        if let Some(mut eng) = self.st.voice.engine.take() {
+            eng.stop();
+        }
+        self.st.voice.meters = os::voice::VoiceMeters::default();
+        self.dirty |= topic::SOUND | topic::VIEW;
+    }
+
+    /// Restart `VoiceEngine` when routing endpoints (mic / virtual out / monitor out / routed app) change.
+    pub fn restart_voice_if_running(&mut self) {
+        if self.st.cfg.voice.enabled {
+            self.stop_voice_engine();
+            self.start_voice_engine();
+        }
+    }
+
+    /// Push live DSP/gain parameters lock-free into a running `VoiceEngine` (zero glitches mid-call!).
+    pub fn push_voice_live(&mut self) {
+        let v = &self.st.cfg.voice;
+        if let Some(eng) = self.st.voice.engine.as_ref() {
+            let dsp = os::voice::VoiceDspParams::from_core(&v.dsp, v.input_gain);
+            eng.update_live(dsp, v.monitor_on, v.monitor_gain, v.routed_app_gain);
+        }
+        self.dirty |= topic::SOUND | topic::VIEW;
+    }
+
+    /// Mutate live Voice Mixer DSP settings, mark `custom_overrides = true`, push live, and debounce-save.
+    pub fn edit_voice_dsp(&mut self, f: impl FnOnce(&mut lumo_core::config::VoiceDspSettings)) {
+        f(&mut self.st.cfg.voice.dsp);
+        self.st.cfg.voice.dsp.repair();
+        self.st.cfg.voice.custom_overrides = true;
+        self.push_voice_live();
+        self.save_voice_debounced();
+    }
+
+    /// Schedule a debounced `config.toml` write after a Voice Mixer knob tweak.
+    pub fn save_voice_debounced(&mut self) {
+        self.unsaved.config = true;
+        self.after(Tick::Save, 450);
+    }
+
+    /// Sweep the glowing Dot-Matrix Storage Division Bar smoothly from `0.0 -> 1.0`.
+    pub fn animate_disk_reveal(&mut self) {
+        let now = Instant::now();
+        if self.motion.reduced {
+            self.st.disk_reveal.set(1.0);
+            self.cancel(Tick::DiskReveal);
+        } else {
+            self.st.disk_reveal.set(0.0);
+            self.st.disk_reveal.go(now, 1.0, self.motion.panel());
+            self.later(Tick::DiskReveal, 16);
+        }
+        self.dirty |= topic::VIEW;
+    }
+
     /// Arm the 4.5-second Undo toast (`Pill::Undo` + `Ctrl+Z`).
     /// If a previous clipboard Undo toast held deferred image deletions, clean up those orphaned
     /// stash pictures immediately before replacing it.
@@ -4912,6 +5179,13 @@ fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: 
     enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
 }
 
+/// Whether a fullscreen monitor counts as `covered` (hiding the bar via `Side::Gone` / `keep_off`).
+/// When `step_aside == false` and the fullscreen window is a game, return `false` so Lumo's bar stays
+/// calmly visible without toggling `keep_off`, fighting Z-order, or tearing down `Strip`!
+fn screen_covered_for_step_aside(step_aside: bool, fullscreen_on_screen: bool, is_game: bool) -> bool {
+    fullscreen_on_screen && (step_aside || !is_game)
+}
+
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
@@ -4991,12 +5265,12 @@ mod tests {
     fn grace_window_prevents_instant_autohide_collapse_after_closing_panel() {
         // When a panel closes while auto-hide is active, `grace` acts as `revealed = true` so the bar
         // stays visible instead of snapping to `Side::Gone` on the very same frame.
-        let closing_with_grace = Scene { away: true, revealed: true, used: false, middle: false, news: false };
+        let closing_with_grace = Scene { away: true, revealed: true, used: false, middle: false, news: false, live: false };
         assert_eq!(Side::of(closing_with_grace), Side::Here);
-        let after_grace_pointer_left = Scene { away: true, revealed: false, used: false, middle: false, news: false };
+        let after_grace_pointer_left = Scene { away: true, revealed: false, used: false, middle: false, news: false, live: false };
         assert_eq!(Side::of(after_grace_pointer_left), Side::Gone);
         // Standalone toast remains visible via `Side::Panel` even while bar is auto-hidden.
-        let hidden_bar_with_toast = Scene { away: true, revealed: false, used: false, middle: true, news: false };
+        let hidden_bar_with_toast = Scene { away: true, revealed: false, used: false, middle: true, news: false, live: false };
         assert_eq!(Side::of(hidden_bar_with_toast), Side::Panel);
     }
 
@@ -5005,15 +5279,21 @@ mod tests {
         // Opening Start over a fullscreen game transitions `Side::Gone -> Side::Here` (`used = true`),
         // and closing Start via Windows logo or Win key immediately transitions back to `Side::Gone`
         // (`used = false`, `revealed = false` because `full = true` disables grace).
-        let game_idle = Scene { away: true, revealed: false, used: false, middle: false, news: false };
+        let game_idle = Scene { away: true, revealed: false, used: false, middle: false, news: false, live: false };
         assert_eq!(Side::of(game_idle), Side::Gone);
-        let game_start_open = Scene { away: true, revealed: false, used: true, middle: false, news: false };
+        let game_start_open = Scene { away: true, revealed: false, used: true, middle: false, news: false, live: false };
         assert_eq!(Side::of(game_start_open), Side::Here);
-        let game_start_closed = Scene { away: true, revealed: false, used: false, middle: false, news: false };
+        let game_start_closed = Scene { away: true, revealed: false, used: false, middle: false, news: false, live: false };
         assert_eq!(Side::of(game_start_closed), Side::Gone);
         // Toggle decision while game is active: Win key opens Start when closed, closes Start when open!
         assert_eq!(crate::input::answer(None, &What::Start, 1, true), crate::input::Answer::Open);
         assert_eq!(crate::input::answer(Some((&What::Start, 1)), &What::Start, 1, true), crate::input::Answer::Close);
+        // When `step_aside == false`, a detected game NEVER marks the monitor as `covered`,
+        // while non-game fullscreen videos still cover cleanly and `step_aside == true` covers games.
+        assert!(!screen_covered_for_step_aside(false, true, true));
+        assert!(screen_covered_for_step_aside(false, true, false));
+        assert!(screen_covered_for_step_aside(true, true, true));
+        assert!(!screen_covered_for_step_aside(true, false, true));
     }
 
     #[test]

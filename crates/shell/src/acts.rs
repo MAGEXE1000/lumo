@@ -503,6 +503,9 @@ impl App {
             Act::DiskToggle(kind) => {
                 if !self.st.disk_selected.remove(&kind) {
                     self.st.disk_selected.insert(kind);
+                    self.st.disk_target_selected.insert(kind.id().to_string());
+                } else {
+                    self.st.disk_target_selected.remove(kind.id());
                 }
                 self.dirty |= topic::VIEW;
             }
@@ -511,9 +514,81 @@ impl App {
                     let kinds: Vec<_> = self.st.disk_selected.iter().copied().collect();
                     self.st.disk_cleaning = true;
                     self.st.disk_report = None;
+                    self.st.disk_clean_result = None;
                     crate::jobs::disk_clean(&self.link, kinds);
                     self.dirty |= topic::VIEW;
                 }
+            }
+            Act::DiskToggleTarget(id) => {
+                if !self.st.disk_target_selected.remove(&id) {
+                    self.st.disk_target_selected.insert(id.clone());
+                    if let Some(kind) = lumo_platform::disk::CleanupKind::from_id(&id) {
+                        self.st.disk_selected.insert(kind);
+                    }
+                } else if let Some(kind) = lumo_platform::disk::CleanupKind::from_id(&id) {
+                    self.st.disk_selected.remove(&kind);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::DiskSelectAll(all) => {
+                if all {
+                    self.st.disk_target_selected = if self.st.disk_targets.is_empty() {
+                        lumo_platform::disk::CleanupKind::ALL.into_iter().map(|k| k.id().to_string()).collect()
+                    } else {
+                        self.st.disk_targets.iter().map(|t| t.id.clone()).collect()
+                    };
+                    self.st.disk_selected = lumo_platform::disk::CleanupKind::ALL.into_iter().collect();
+                } else {
+                    self.st.disk_target_selected.clear();
+                    self.st.disk_selected.clear();
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::DiskCleanSelected => {
+                if !self.st.disk_cleaning && !self.st.disk_target_selected.is_empty() {
+                    let ids: Vec<String> = self.st.disk_target_selected.iter().cloned().collect();
+                    self.st.disk_cleaning = true;
+                    self.st.disk_clean_progress = 0.0;
+                    self.st.disk_clean_label = tr("Cleaning…").into();
+                    self.st.disk_clean_result = None;
+                    self.st.disk_report = None;
+                    crate::jobs::disk_clean_targets(&self.link, ids);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::DiskRescan => {
+                if !self.st.disk_loading {
+                    self.st.disk_loading = true;
+                    self.st.disk_clean_result = None;
+                    self.animate_disk_reveal();
+                    crate::jobs::disk_scan_all(&self.link, true);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::ShortcutStartCapture(cmd) => {
+                self.st.capturing_shortcut = Some(cmd);
+                lumo_platform::keys::CAPTURING.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.sync_custom_shortcuts();
+                self.dirty |= topic::VIEW;
+            }
+            Act::ShortcutCancelCapture => {
+                self.st.capturing_shortcut = None;
+                lumo_platform::keys::CAPTURING.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ShortcutClear(cmd) => {
+                if self.st.capturing_shortcut == Some(cmd) {
+                    self.st.capturing_shortcut = None;
+                    lumo_platform::keys::CAPTURING.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.set(|c| c.keys.commands.set(cmd, lumo_core::config::KeyBinding::disabled()));
+                self.sync_custom_shortcuts();
+            }
+            Act::ShortcutResetAll => {
+                self.st.capturing_shortcut = None;
+                lumo_platform::keys::CAPTURING.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.set(|c| c.keys.commands.reset_all());
+                self.sync_custom_shortcuts();
             }
             Act::BrightnessStep(delta) => {
                 let target_mon = self
@@ -2186,6 +2261,11 @@ impl App {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
                 self.dismiss(id);
                 if let Some(n) = note {
+                    // 1b. Lumo Update notification: jump directly into What's New & Update!
+                    if id == 0x7FFF_0001 || n.aumid == "lumo:update" {
+                        self.open(What::Update, Some(at.monitor), None);
+                        return;
+                    }
                     // 2. Smooth Mail notification: jump straight into Smooth Mail to that exact message.
                     if let Some(m) = self.st.mail.messages.iter().find(|m| {
                         n.app.eq_ignore_ascii_case("Mail")
@@ -2480,6 +2560,124 @@ impl App {
                 if self.panel() == Some(&What::Changelog) {
                     self.close(true);
                 }
+            }
+            Act::PanelBack => {
+                if let Some(prev) = self.st.panel_back.pop() {
+                    if self.st.panel_back.is_empty() && !matches!(prev, What::Vault | What::Accounts | What::Shelf | What::Voice) {
+                        self.st.panel_anchor = None;
+                    }
+                    self.open_with_history(prev, Some(at.monitor), None, false);
+                } else {
+                    self.close(true);
+                }
+            }
+            Act::OpenVoice => {
+                let target = What::Voice;
+                if self.is_open(&target, at.monitor) {
+                    self.close(true);
+                } else {
+                    self.open(target, Some(at.monitor), None);
+                }
+            }
+            Act::VoiceTogglePower => {
+                let next = !self.st.cfg.voice.enabled;
+                self.st.cfg.voice.enabled = next;
+                if next {
+                    self.start_voice_engine();
+                } else {
+                    self.stop_voice_engine();
+                }
+                self.save_voice_debounced();
+            }
+            Act::VoiceSelectPreset(id) => {
+                if self.st.cfg.voice.select_preset(&id) {
+                    self.push_voice_live();
+                    self.save_voice_debounced();
+                }
+            }
+            Act::VoiceSavePresetStart => {
+                self.st.voice.creating_preset = true;
+                self.st.drafts.insert(Field::VoicePresetName, TextBox::default());
+                self.set_field(Some(Field::VoicePresetName));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::VoiceSavePresetSubmit => {
+                let name = self.st.draft(Field::VoicePresetName).trim().to_string();
+                if !name.is_empty() {
+                    self.st.cfg.voice.save_custom_preset(&name);
+                    self.save_voice_debounced();
+                }
+                self.st.voice.creating_preset = false;
+                self.st.drafts.remove(&Field::VoicePresetName);
+                self.set_field(None);
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::VoiceSavePresetCancel => {
+                self.st.voice.creating_preset = false;
+                self.st.drafts.remove(&Field::VoicePresetName);
+                self.set_field(None);
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::VoiceDeletePreset(id) => {
+                if self.st.cfg.voice.delete_custom_preset(&id) {
+                    self.push_voice_live();
+                    self.save_voice_debounced();
+                }
+            }
+            Act::VoiceSetTab(tab) => {
+                self.st.voice.section = tab;
+                self.dirty |= topic::VIEW;
+            }
+            Act::VoiceSetDsp(f) => {
+                self.edit_voice_dsp(|d| f(d));
+            }
+            Act::VoiceToggleMonitor => {
+                self.st.cfg.voice.monitor_on ^= true;
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSetMonitorGain(g) => {
+                self.st.cfg.voice.monitor_gain = g.clamp(0.0, 2.0);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSetInputGain(g) => {
+                self.st.cfg.voice.input_gain = g.clamp(0.0, 2.0);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSelectInput(id) => {
+                self.st.cfg.voice.input_device = id;
+                self.restart_voice_if_running();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSelectVirtualOut(id) => {
+                self.st.cfg.voice.virtual_output = id;
+                self.restart_voice_if_running();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSelectMonitorOut(id) => {
+                self.st.cfg.voice.monitor_device = id;
+                self.restart_voice_if_running();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSelectRoutedApp(exe) => {
+                self.st.cfg.voice.routed_app = exe.filter(|s| !s.trim().is_empty());
+                self.restart_voice_if_running();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSetRoutedAppGain(g) => {
+                self.st.cfg.voice.routed_app_gain = g.clamp(0.0, 1.5);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceRefreshDevices => {
+                crate::jobs::voice_devices(&self.link);
+            }
+            Act::VoiceInstallVirtualCable => {
+                util::thread("vb-cable-setup", || {
+                    let _ = lumo_platform::voice::open_virtual_cable_setup();
+                });
             }
             Act::ColorPicker => {
                 self.close(false);
@@ -2958,6 +3156,10 @@ impl App {
                 }
             }
             Field::VaultSearch => self.set_field(None),
+            Field::VoicePresetName => {
+                let at = self.keyboard();
+                self.act(Act::VoiceSavePresetSubmit, at);
+            }
             Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch => self.set_field(None),
         }
     }

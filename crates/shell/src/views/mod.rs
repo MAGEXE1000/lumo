@@ -19,6 +19,7 @@ pub mod tools;
 pub mod uninstall;
 pub mod update;
 pub mod vault;
+pub mod voice;
 pub mod welcome;
 pub mod widgets;
 
@@ -83,6 +84,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Ai => tr("AI Hub").into(),
         What::Vault => tr("Passwords").into(),
         What::Accounts => tr("Accounts").into(),
+        What::Voice => tr("Voice Mixer").into(),
         What::Shot => tr("Screenshot").into(),
         What::Uninstall => tr("Uninstall").into(),
         What::Update => tr("New version").into(),
@@ -139,6 +141,7 @@ pub fn topics(w: &What) -> u32 {
         What::Ai => LIMITS | ICONS | EDIT | VIEW | CLOCK,
         What::Vault => ICONS | EDIT | VIEW | CLOCK,
         What::Accounts => LIMITS | MAIL | ICONS | EDIT | VIEW,
+        What::Voice => SOUND | EDIT | VIEW,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Uninstall => VIEW | APPS | ICONS,
         What::Update | What::Changelog => UPDATE | VIEW,
@@ -253,6 +256,7 @@ pub fn key(st: &State, w: &What) -> Key {
             format!("{}:{:?}", st.vault.active_account.as_deref().unwrap_or(""), st.vault.adding),
         ),
         What::Accounts => ("accounts".into(), format!("{:?}", st.accounts_tab)),
+        What::Voice => ("voice".into(), format!("{:?}:{}", st.voice.section, st.voice.creating_preset as u8)),
         What::Quick(Quick::Main) => (
             "quick-main".into(),
             if st.mixer { "mixer".into() } else { format!("tiles:{}", st.quick_page) },
@@ -312,6 +316,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Ai => ai::size(st, ctx),
         What::Vault => vault::size(st, ctx),
         What::Accounts => accounts::size(st, ctx),
+        What::Voice => voice::size(st, ctx),
         What::Shot => clips::shot_size(st),
         What::Uninstall => uninstall::size(st, ctx),
         What::Update => update::size(st, sh, ctx),
@@ -383,6 +388,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Ai => ai::draw(ui),
         What::Vault => vault::draw(ui),
         What::Accounts => accounts::draw(ui),
+        What::Voice => voice::draw(ui),
         What::Shot => clips::shot(ui),
         What::Uninstall => uninstall::draw(ui),
         What::Update => update::draw(ui),
@@ -424,6 +430,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Ai => ai::body(ui),
         What::Vault => vault::body(ui),
         What::Accounts => accounts::body(ui),
+        What::Voice => voice::body(ui),
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Uninstall => uninstall::body(ui),

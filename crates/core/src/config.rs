@@ -522,6 +522,602 @@ impl Island {
     }
 }
 
+/// Screen edge where the floating Live Activity pill snaps when the bar auto-hides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FloatEdge {
+    #[default]
+    Bottom,
+    Top,
+}
+
+/// Persistent magnetic grid position for the floating Live Activity pill (`slot` in `-4..=4`, `0` = dead center).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveFloatPos {
+    pub edge: FloatEdge,
+    /// Horizontal magnetic grid slot in `-4..=4` (`0` = dead center, default!).
+    pub slot: i8,
+}
+
+impl Default for LiveFloatPos {
+    fn default() -> Self {
+        Self { edge: FloatEdge::Bottom, slot: 0 }
+    }
+}
+
+impl LiveFloatPos {
+    pub const SLOT_MIN: i8 = -4;
+    pub const SLOT_MAX: i8 = 4;
+}
+
+choice!(
+    /// Fun voice effect mode in the Coda Voice Mixer (`Studio` = clean natural voice).
+    VoiceFx { Studio, Radio, Deep, Chipmunk, Robot, Megaphone, Cave }
+);
+
+impl VoiceFx {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            VoiceFx::Studio => "Studio",
+            VoiceFx::Radio => "Radio",
+            VoiceFx::Deep => "Deep",
+            VoiceFx::Chipmunk => "Chipmunk",
+            VoiceFx::Robot => "Robot",
+            VoiceFx::Megaphone => "Megaphone",
+            VoiceFx::Cave => "Cave",
+        }
+    }
+}
+
+/// Full real-time DSP parameter snapshot for the Coda Voice Mixer (persisted in presets & live overrides).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceDspSettings {
+    /// High-pass rumble filter (`85 Hz`) enabled.
+    pub high_pass: bool,
+    /// High-pass cutoff frequency in Hz (`40.0..=240.0`, default `85.0`).
+    pub high_pass_hz: f32,
+    /// Noise gate enabled.
+    pub gate_on: bool,
+    /// Noise gate open threshold in dBFS (`-80.0..=-10.0`, default `-48.0`).
+    pub gate_threshold_db: f32,
+    /// AI / spectral noise reduction enabled.
+    pub denoise_on: bool,
+    /// Noise reduction strength (`0.0..=1.0`, default `0.72`).
+    pub denoise_strength: f32,
+    /// Sibilance de-esser enabled.
+    pub deesser_on: bool,
+    /// De-esser reduction amount (`0.0..=1.0`, default `0.42`).
+    pub deesser_amount: f32,
+    /// Vocal compressor enabled.
+    pub compressor_on: bool,
+    /// Compressor threshold in dBFS (`-40.0..=0.0`, default `-18.0`).
+    pub compressor_threshold_db: f32,
+    /// Compressor ratio (`1.0..=12.0`, default `3.2`).
+    pub compressor_ratio: f32,
+    /// Compressor makeup gain in dB (`0.0..=18.0`, default `3.5`).
+    pub compressor_makeup_db: f32,
+    /// 3-band voice EQ enabled.
+    pub eq_on: bool,
+    /// Low-shelf bass / warmth gain in dB (`-12.0..=12.0`, default `1.5`).
+    pub eq_low_db: f32,
+    /// Mid presence / mud control in dB (`-12.0..=12.0`, default `-1.5`).
+    pub eq_mid_db: f32,
+    /// High-shelf air / clarity gain in dB (`-12.0..=12.0`, default `2.0`).
+    pub eq_high_db: f32,
+    /// Active fun voice effect (`Studio` = clean, or `Radio`/`Deep`/`Chipmunk`/`Robot`/`Megaphone`/`Cave`).
+    pub fx: VoiceFx,
+    /// Wet mix of the active fun voice effect (`0.0..=1.0`, default `0.85`).
+    pub fx_mix: f32,
+    /// Pitch shift in semitones (`-12.0..=12.0`, default `0.0`).
+    pub pitch_semitones: f32,
+    /// Master output limiter ceiling in dBFS (`-6.0..=-0.1`, default `-0.8`).
+    pub limiter_ceiling_db: f32,
+}
+
+impl Default for VoiceDspSettings {
+    fn default() -> Self {
+        Self::clean_studio()
+    }
+}
+
+impl VoiceDspSettings {
+    pub fn clean_studio() -> Self {
+        Self {
+            high_pass: true,
+            high_pass_hz: 85.0,
+            gate_on: true,
+            gate_threshold_db: -48.0,
+            denoise_on: true,
+            denoise_strength: 0.72,
+            deesser_on: true,
+            deesser_amount: 0.42,
+            compressor_on: true,
+            compressor_threshold_db: -18.0,
+            compressor_ratio: 3.2,
+            compressor_makeup_db: 3.5,
+            eq_on: true,
+            eq_low_db: 1.5,
+            eq_mid_db: -1.5,
+            eq_high_db: 2.0,
+            fx: VoiceFx::Studio,
+            fx_mix: 0.85,
+            pitch_semitones: 0.0,
+            limiter_ceiling_db: -0.8,
+        }
+    }
+
+    pub fn broadcast_warm() -> Self {
+        Self {
+            high_pass: true,
+            high_pass_hz: 75.0,
+            gate_on: true,
+            gate_threshold_db: -46.0,
+            denoise_on: true,
+            denoise_strength: 0.65,
+            deesser_on: true,
+            deesser_amount: 0.50,
+            compressor_on: true,
+            compressor_threshold_db: -21.0,
+            compressor_ratio: 4.2,
+            compressor_makeup_db: 5.0,
+            eq_on: true,
+            eq_low_db: 4.0,
+            eq_mid_db: -2.0,
+            eq_high_db: 2.5,
+            fx: VoiceFx::Studio,
+            fx_mix: 0.85,
+            pitch_semitones: 0.0,
+            limiter_ceiling_db: -0.6,
+        }
+    }
+
+    pub fn gaming_clear() -> Self {
+        Self {
+            high_pass: true,
+            high_pass_hz: 105.0,
+            gate_on: true,
+            gate_threshold_db: -40.0,
+            denoise_on: true,
+            denoise_strength: 0.90,
+            deesser_on: true,
+            deesser_amount: 0.45,
+            compressor_on: true,
+            compressor_threshold_db: -19.0,
+            compressor_ratio: 3.8,
+            compressor_makeup_db: 4.0,
+            eq_on: true,
+            eq_low_db: -1.0,
+            eq_mid_db: 1.5,
+            eq_high_db: 3.0,
+            fx: VoiceFx::Studio,
+            fx_mix: 0.85,
+            pitch_semitones: 0.0,
+            limiter_ceiling_db: -0.8,
+        }
+    }
+
+    pub fn fun_radio() -> Self {
+        Self {
+            high_pass: true,
+            high_pass_hz: 160.0,
+            gate_on: true,
+            gate_threshold_db: -42.0,
+            denoise_on: true,
+            denoise_strength: 0.60,
+            deesser_on: false,
+            deesser_amount: 0.30,
+            compressor_on: true,
+            compressor_threshold_db: -22.0,
+            compressor_ratio: 5.0,
+            compressor_makeup_db: 4.5,
+            eq_on: true,
+            eq_low_db: -4.0,
+            eq_mid_db: 4.5,
+            eq_high_db: -2.0,
+            fx: VoiceFx::Radio,
+            fx_mix: 0.92,
+            pitch_semitones: 0.0,
+            limiter_ceiling_db: -0.8,
+        }
+    }
+
+    pub fn repair(&mut self) {
+        let clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        self.high_pass_hz = clamp(self.high_pass_hz, 40.0, 240.0, 85.0);
+        self.gate_threshold_db = clamp(self.gate_threshold_db, -80.0, -10.0, -48.0);
+        self.denoise_strength = clamp(self.denoise_strength, 0.0, 1.0, 0.72);
+        self.deesser_amount = clamp(self.deesser_amount, 0.0, 1.0, 0.42);
+        self.compressor_threshold_db = clamp(self.compressor_threshold_db, -40.0, 0.0, -18.0);
+        self.compressor_ratio = clamp(self.compressor_ratio, 1.0, 12.0, 3.2);
+        self.compressor_makeup_db = clamp(self.compressor_makeup_db, 0.0, 18.0, 3.5);
+        self.eq_low_db = clamp(self.eq_low_db, -12.0, 12.0, 1.5);
+        self.eq_mid_db = clamp(self.eq_mid_db, -12.0, 12.0, -1.5);
+        self.eq_high_db = clamp(self.eq_high_db, -12.0, 12.0, 2.0);
+        self.fx_mix = clamp(self.fx_mix, 0.0, 1.0, 0.85);
+        self.pitch_semitones = clamp(self.pitch_semitones, -12.0, 12.0, 0.0);
+        self.limiter_ceiling_db = clamp(self.limiter_ceiling_db, -6.0, -0.1, -0.8);
+    }
+}
+
+/// One named Voice Mixer preset (built-in curated starter or user-created custom preset).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoicePreset {
+    pub id: String,
+    pub name: String,
+    /// True for user-created custom presets that can be renamed or deleted.
+    pub custom: bool,
+    pub dsp: VoiceDspSettings,
+}
+
+impl Default for VoicePreset {
+    fn default() -> Self {
+        Self {
+            id: "clean-studio".into(),
+            name: "Clean Studio".into(),
+            custom: false,
+            dsp: VoiceDspSettings::clean_studio(),
+        }
+    }
+}
+
+impl VoicePreset {
+    /// Four curated starter presets shipped out of the box.
+    pub fn defaults() -> Vec<VoicePreset> {
+        vec![
+            VoicePreset { id: "clean-studio".into(), name: "Clean Studio".into(), custom: false, dsp: VoiceDspSettings::clean_studio() },
+            VoicePreset { id: "broadcast-warm".into(), name: "Broadcast Warm".into(), custom: false, dsp: VoiceDspSettings::broadcast_warm() },
+            VoicePreset { id: "gaming-clear".into(), name: "Gaming Clear".into(), custom: false, dsp: VoiceDspSettings::gaming_clear() },
+            VoicePreset { id: "fun-radio".into(), name: "Fun Radio".into(), custom: false, dsp: VoiceDspSettings::fun_radio() },
+        ]
+    }
+}
+
+/// Native Coda / VoxMix Voice Mixer configuration (`[voice]` section in `config.toml`).
+/// `enabled` defaults to `false` so zero audio threads or DSP buffers are allocated while idle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceMixerConfig {
+    pub enabled: bool,
+    /// Active preset ID remembered across restarts.
+    pub active_preset: String,
+    /// Curated starter presets plus user-created custom presets.
+    pub presets: Vec<VoicePreset>,
+    /// Selected WASAPI capture (microphone) endpoint ID (empty = system default capture).
+    pub input_device: String,
+    /// Selected virtual audio output endpoint ID (e.g. VB-Cable / Coda Virtual Output).
+    pub virtual_output: String,
+    /// Selected monitor (speakers/headphones) render endpoint ID (empty = system default render).
+    pub monitor_device: String,
+    /// Live sidetone monitor enabled.
+    pub monitor_on: bool,
+    /// Monitor sidetone gain (`0.0..=2.0`, default `0.75`).
+    pub monitor_gain: f32,
+    /// Microphone input gain (`0.0..=2.0`, default `1.0`).
+    pub input_gain: f32,
+    /// Single-app audio routing: optional running audio app key/exe name mixed into virtual output.
+    pub routed_app: Option<String>,
+    /// Routed app mix gain (`0.0..=1.5`, default `0.80`).
+    pub routed_app_gain: f32,
+    /// Live edited DSP parameters persisted automatically across restarts.
+    pub dsp: VoiceDspSettings,
+    /// True when `dsp` has live overrides differing from the active preset baseline.
+    pub custom_overrides: bool,
+}
+
+impl Default for VoiceMixerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active_preset: "clean-studio".into(),
+            presets: VoicePreset::defaults(),
+            input_device: String::new(),
+            virtual_output: String::new(),
+            monitor_device: String::new(),
+            monitor_on: false,
+            monitor_gain: 0.75,
+            input_gain: 1.0,
+            routed_app: None,
+            routed_app_gain: 0.80,
+            dsp: VoiceDspSettings::clean_studio(),
+            custom_overrides: false,
+        }
+    }
+}
+
+impl VoiceMixerConfig {
+    /// Switch to preset `id`, loading its DSP settings and clearing `custom_overrides`.
+    pub fn select_preset(&mut self, id: &str) -> bool {
+        let Some(p) = self.presets.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        self.active_preset = p.id.clone();
+        self.dsp = p.dsp;
+        self.custom_overrides = false;
+        true
+    }
+
+    /// Save the current live `dsp` settings as a named custom preset (updating in place if name matches).
+    pub fn save_custom_preset(&mut self, name: &str) -> String {
+        let clean = name.trim();
+        let label = if clean.is_empty() { "Custom Preset" } else { clean };
+        if let Some(existing) = self.presets.iter_mut().find(|p| p.custom && p.name.eq_ignore_ascii_case(label)) {
+            existing.dsp = self.dsp;
+            self.active_preset = existing.id.clone();
+            self.custom_overrides = false;
+            return existing.id.clone();
+        }
+        let slug: String = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        let base = slug.trim_matches('-');
+        let base = if base.is_empty() { "preset" } else { base };
+        let mut id = format!("custom:{base}");
+        let mut n = 2usize;
+        while self.presets.iter().any(|p| p.id == id) {
+            id = format!("custom:{base}-{n}");
+            n += 1;
+        }
+        self.presets.push(VoicePreset {
+            id: id.clone(),
+            name: label.to_string(),
+            custom: true,
+            dsp: self.dsp,
+        });
+        self.active_preset = id.clone();
+        self.custom_overrides = false;
+        id
+    }
+
+    /// Delete a user-created custom preset (starter presets cannot be deleted).
+    pub fn delete_custom_preset(&mut self, id: &str) -> bool {
+        let before = self.presets.len();
+        self.presets.retain(|p| !(p.custom && p.id == id));
+        if self.presets.len() == before {
+            return false;
+        }
+        if self.active_preset == id {
+            if let Some(first) = self.presets.first() {
+                self.active_preset = first.id.clone();
+                self.dsp = first.dsp;
+                self.custom_overrides = false;
+            }
+        }
+        true
+    }
+
+    /// Reset live `dsp` back to the active preset baseline.
+    pub fn reset_active_preset(&mut self) {
+        if let Some(p) = self.presets.iter().find(|p| p.id == self.active_preset) {
+            self.dsp = p.dsp;
+            self.custom_overrides = false;
+        }
+    }
+
+    pub fn repair(&mut self) {
+        if self.presets.is_empty() {
+            self.presets = VoicePreset::defaults();
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (idx, p) in self.presets.iter_mut().enumerate() {
+            if p.id.trim().is_empty() {
+                p.id = format!("preset-{}", idx + 1);
+            }
+            if p.name.trim().is_empty() {
+                p.name = p.id.clone();
+            }
+            p.dsp.repair();
+        }
+        self.presets.retain(|p| seen.insert(p.id.clone()));
+        if !self.presets.iter().any(|p| p.id == self.active_preset) {
+            self.active_preset = self.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "clean-studio".into());
+        }
+        self.monitor_gain = if self.monitor_gain.is_finite() { self.monitor_gain.clamp(0.0, 2.0) } else { 0.75 };
+        self.input_gain = if self.input_gain.is_finite() { self.input_gain.clamp(0.0, 2.0) } else { 1.0 };
+        self.routed_app_gain = if self.routed_app_gain.is_finite() { self.routed_app_gain.clamp(0.0, 1.5) } else { 0.80 };
+        if self.routed_app.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.routed_app = None;
+        }
+        self.dsp.repair();
+    }
+}
+
+/// Modifier bitmask constants matching `lumo_platform::keys::{MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_WIN}`.
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_ALT: u8 = 2;
+pub const MOD_SHIFT: u8 = 4;
+pub const MOD_WIN: u8 = 8;
+
+/// One customizable global keyboard shortcut (`mods` bitmask + Win32 virtual key; `vk == 0` = disabled/unbound).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyBinding {
+    pub mods: u8,
+    pub vk: u16,
+}
+
+impl KeyBinding {
+    pub const fn new(mods: u8, vk: u16) -> Self {
+        Self { mods, vk }
+    }
+    pub const fn disabled() -> Self {
+        Self { mods: 0, vk: 0 }
+    }
+    pub const fn is_enabled(self) -> bool {
+        self.vk != 0
+    }
+    pub fn repair(&mut self) {
+        self.mods &= MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN;
+        if self.vk == 0 {
+            self.mods = 0;
+        }
+    }
+}
+
+/// Customizable 2-key/3-key global Lumo shortcut commands (action IDs match `lumo_platform::keys::custom_action::*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutCmd {
+    MuteMic,
+    Deafen,
+    MuteSystem,
+    VoiceToggle,
+    VoiceNextPreset,
+    OpenVoice,
+    OpenVault,
+    OpenShelf,
+}
+
+impl ShortcutCmd {
+    pub const ALL: &'static [ShortcutCmd] = &[
+        ShortcutCmd::MuteMic,
+        ShortcutCmd::Deafen,
+        ShortcutCmd::MuteSystem,
+        ShortcutCmd::VoiceToggle,
+        ShortcutCmd::VoiceNextPreset,
+        ShortcutCmd::OpenVoice,
+        ShortcutCmd::OpenVault,
+        ShortcutCmd::OpenShelf,
+    ];
+    pub const fn action_id(self) -> u8 {
+        match self {
+            ShortcutCmd::MuteMic => 1,
+            ShortcutCmd::Deafen => 2,
+            ShortcutCmd::MuteSystem => 3,
+            ShortcutCmd::VoiceToggle => 4,
+            ShortcutCmd::VoiceNextPreset => 5,
+            ShortcutCmd::OpenVoice => 6,
+            ShortcutCmd::OpenVault => 7,
+            ShortcutCmd::OpenShelf => 8,
+        }
+    }
+    pub const fn from_action_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(ShortcutCmd::MuteMic),
+            2 => Some(ShortcutCmd::Deafen),
+            3 => Some(ShortcutCmd::MuteSystem),
+            4 => Some(ShortcutCmd::VoiceToggle),
+            5 => Some(ShortcutCmd::VoiceNextPreset),
+            6 => Some(ShortcutCmd::OpenVoice),
+            7 => Some(ShortcutCmd::OpenVault),
+            8 => Some(ShortcutCmd::OpenShelf),
+            _ => None,
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            ShortcutCmd::MuteMic => "Mute microphone",
+            ShortcutCmd::Deafen => "Deafen call / audio",
+            ShortcutCmd::MuteSystem => "Mute system sound",
+            ShortcutCmd::VoiceToggle => "Toggle Voice Mixer",
+            ShortcutCmd::VoiceNextPreset => "Next Voice Mixer preset",
+            ShortcutCmd::OpenVoice => "Open Voice Mixer",
+            ShortcutCmd::OpenVault => "Open Passwords vault",
+            ShortcutCmd::OpenShelf => "Open File Shelf",
+        }
+    }
+    pub const fn default_binding(self) -> KeyBinding {
+        match self {
+            ShortcutCmd::MuteMic => KeyBinding::new(MOD_CTRL, 0x78),         // Ctrl+F9
+            ShortcutCmd::Deafen => KeyBinding::new(MOD_CTRL, 0x79),          // Ctrl+F10
+            ShortcutCmd::MuteSystem => KeyBinding::new(MOD_CTRL, 0x77),      // Ctrl+F8
+            ShortcutCmd::VoiceToggle => KeyBinding::new(MOD_CTRL, 0x7A),     // Ctrl+F11
+            ShortcutCmd::VoiceNextPreset => KeyBinding::new(MOD_CTRL, 0x7B), // Ctrl+F12
+            ShortcutCmd::OpenVoice => KeyBinding::new(MOD_CTRL, 0x76),       // Ctrl+F7
+            ShortcutCmd::OpenVault => KeyBinding::new(MOD_CTRL, 0x75),       // Ctrl+F6
+            ShortcutCmd::OpenShelf => KeyBinding::new(MOD_CTRL, 0x74),       // Ctrl+F5
+        }
+    }
+}
+
+/// Persisted customizable 2-key/3-key global shortcut bindings (`[keys.commands]` in `config.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomShortcuts {
+    pub mute_mic: KeyBinding,
+    pub deafen: KeyBinding,
+    pub mute_system: KeyBinding,
+    pub voice_toggle: KeyBinding,
+    pub voice_next_preset: KeyBinding,
+    pub open_voice: KeyBinding,
+    pub open_vault: KeyBinding,
+    pub open_shelf: KeyBinding,
+}
+
+impl Default for CustomShortcuts {
+    fn default() -> Self {
+        Self {
+            mute_mic: ShortcutCmd::MuteMic.default_binding(),
+            deafen: ShortcutCmd::Deafen.default_binding(),
+            mute_system: ShortcutCmd::MuteSystem.default_binding(),
+            voice_toggle: ShortcutCmd::VoiceToggle.default_binding(),
+            voice_next_preset: ShortcutCmd::VoiceNextPreset.default_binding(),
+            open_voice: ShortcutCmd::OpenVoice.default_binding(),
+            open_vault: ShortcutCmd::OpenVault.default_binding(),
+            open_shelf: ShortcutCmd::OpenShelf.default_binding(),
+        }
+    }
+}
+
+impl CustomShortcuts {
+    pub fn get(&self, cmd: ShortcutCmd) -> KeyBinding {
+        match cmd {
+            ShortcutCmd::MuteMic => self.mute_mic,
+            ShortcutCmd::Deafen => self.deafen,
+            ShortcutCmd::MuteSystem => self.mute_system,
+            ShortcutCmd::VoiceToggle => self.voice_toggle,
+            ShortcutCmd::VoiceNextPreset => self.voice_next_preset,
+            ShortcutCmd::OpenVoice => self.open_voice,
+            ShortcutCmd::OpenVault => self.open_vault,
+            ShortcutCmd::OpenShelf => self.open_shelf,
+        }
+    }
+    pub fn set(&mut self, cmd: ShortcutCmd, mut binding: KeyBinding) {
+        binding.repair();
+        match cmd {
+            ShortcutCmd::MuteMic => self.mute_mic = binding,
+            ShortcutCmd::Deafen => self.deafen = binding,
+            ShortcutCmd::MuteSystem => self.mute_system = binding,
+            ShortcutCmd::VoiceToggle => self.voice_toggle = binding,
+            ShortcutCmd::VoiceNextPreset => self.voice_next_preset = binding,
+            ShortcutCmd::OpenVoice => self.open_voice = binding,
+            ShortcutCmd::OpenVault => self.open_vault = binding,
+            ShortcutCmd::OpenShelf => self.open_shelf = binding,
+        }
+    }
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+    pub fn repair(&mut self) {
+        for cmd in ShortcutCmd::ALL {
+            let mut b = self.get(*cmd);
+            b.repair();
+            self.set(*cmd, b);
+        }
+    }
+    /// Export enabled bindings as `(action_id, mod_mask, vk)` tuples for `lumo_platform::keys::set_custom_bindings`.
+    pub fn to_platform_bindings(&self) -> Vec<(u8, u8, u16)> {
+        ShortcutCmd::ALL
+            .iter()
+            .filter_map(|cmd| {
+                let b = self.get(*cmd);
+                b.is_enabled().then_some((cmd.action_id(), b.mods, b.vk))
+            })
+            .collect()
+    }
+}
+
+/// Global keyboard shortcuts section (`[keys]` in `config.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeysConfig {
+    pub commands: CustomShortcuts,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -538,6 +1134,8 @@ pub struct Config {
     pub vault: VaultConfig,
     pub mail: MailConfig,
     pub spaces: SpacesCfg,
+    pub voice: VoiceMixerConfig,
+    pub keys: KeysConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -683,6 +1281,8 @@ pub struct Bar {
     pub start_groups: Vec<AppGroup>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    /// Persistent magnetic grid position (`Bottom`/`Top`, slot `-4..=4`, default `Bottom`/`0`) for floating Live Activity.
+    pub live_pos: LiveFloatPos,
 }
 
 impl Bar {
@@ -1099,6 +1699,7 @@ impl Default for Bar {
             start_pins: None,
             start_groups: vec![],
             tray_pins: vec![],
+            live_pos: LiveFloatPos::default(),
         }
     }
 }
@@ -1266,6 +1867,8 @@ impl Config {
             vault: section(&t, "vault"),
             mail: section(&t, "mail"),
             spaces: section(&t, "spaces"),
+            voice: section(&t, "voice"),
+            keys: section(&t, "keys"),
         };
         c.repair();
         c
@@ -1292,6 +1895,9 @@ impl Config {
         self.bar.gap = if self.bar.gap.is_finite() { self.bar.gap.clamp(Bar::GAP_MIN, Bar::GAP_MAX).round() } else { 8.0 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         self.bar.magnify_scale = if self.bar.magnify_scale.is_finite() { self.bar.magnify_scale.clamp(Bar::MAGNIFY_MIN, Bar::MAGNIFY_MAX) } else { 1.07 };
+        self.bar.live_pos.slot = self.bar.live_pos.slot.clamp(LiveFloatPos::SLOT_MIN, LiveFloatPos::SLOT_MAX);
+        self.voice.repair();
+        self.keys.commands.repair();
         if !matches!(self.look.accent.as_str(), "" | "windows" | "wallpaper") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
@@ -1738,5 +2344,90 @@ sources = ["https://example.com/quota.json"]
         let clamped = Config::parse("[vault]\nlock_minutes = 0\nclear_clipboard_secs = 999\n");
         assert_eq!(clamped.vault.lock_minutes, 1);
         assert_eq!(clamped.vault.clear_clipboard_secs, 120);
+    }
+
+    #[test]
+    fn live_float_pos_and_voice_mixer_config_round_trip_and_repair() {
+        // 1. Defaults: floating live pill centered at Bottom (slot 0); Voice Mixer OFF with 4 curated presets.
+        let mut c = Config::default();
+        assert_eq!(c.bar.live_pos, LiveFloatPos { edge: FloatEdge::Bottom, slot: 0 });
+        assert!(!c.voice.enabled);
+        assert_eq!(c.voice.active_preset, "clean-studio");
+        assert_eq!(c.voice.presets.len(), 4);
+        assert_eq!(c.voice.routed_app, None);
+
+        // 2. Customize floating live pill + Voice Mixer devices, routed app, live tweaks, and custom preset.
+        c.bar.live_pos = LiveFloatPos { edge: FloatEdge::Top, slot: -3 };
+        c.voice.enabled = true;
+        c.voice.input_device = "mic-usb-01".into();
+        c.voice.virtual_output = "vb-cable-in".into();
+        c.voice.monitor_device = "headphones-01".into();
+        c.voice.monitor_on = true;
+        c.voice.monitor_gain = 0.85;
+        c.voice.input_gain = 1.15;
+        c.voice.routed_app = Some("spotify.exe".into());
+        c.voice.routed_app_gain = 0.65;
+        assert!(c.voice.select_preset("broadcast-warm"));
+        assert_eq!(c.voice.dsp.eq_low_db, 4.0);
+        c.voice.dsp.fx = VoiceFx::Deep;
+        c.voice.dsp.pitch_semitones = -3.5;
+        c.voice.custom_overrides = true;
+        let custom_id = c.voice.save_custom_preset("Late Night Pod");
+        assert!(!c.voice.custom_overrides);
+        assert_eq!(c.voice.active_preset, custom_id);
+        assert_eq!(c.voice.presets.len(), 5);
+        // Live edit after saving persists `custom_overrides` & exact DSP values across TOML round-trip.
+        c.voice.dsp.eq_high_db = 5.5;
+        c.voice.custom_overrides = true;
+
+        let rt = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(rt.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: -3 });
+        assert_eq!(rt.voice, c.voice);
+
+        // Deleting a starter preset is ignored; deleting a custom preset succeeds and falls back cleanly.
+        let mut d = rt.clone();
+        assert!(!d.voice.delete_custom_preset("clean-studio"));
+        assert!(d.voice.delete_custom_preset(&custom_id));
+        assert_eq!(d.voice.presets.len(), 4);
+        assert_eq!(d.voice.active_preset, "clean-studio");
+
+        // 3. Out-of-range values are clamped cleanly by `Config::repair()`.
+        let repaired = Config::parse(
+            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain = -5.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -40.0\nlimiter_ceiling_db = 2.0\n",
+        );
+        assert_eq!(repaired.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: 4 });
+        assert_eq!(repaired.voice.presets.len(), 4);
+        assert_eq!(repaired.voice.active_preset, "clean-studio");
+        assert_eq!(repaired.voice.monitor_gain, 2.0);
+        assert_eq!(repaired.voice.input_gain, 0.0);
+        assert_eq!(repaired.voice.routed_app, None);
+        assert_eq!(repaired.voice.routed_app_gain, 1.5);
+        assert_eq!(repaired.voice.dsp.high_pass_hz, 240.0);
+        assert_eq!(repaired.voice.dsp.gate_threshold_db, -80.0);
+        assert_eq!(repaired.voice.dsp.denoise_strength, 1.0);
+        assert_eq!(repaired.voice.dsp.compressor_ratio, 12.0);
+        assert_eq!(repaired.voice.dsp.pitch_semitones, -12.0);
+        assert_eq!(repaired.voice.dsp.limiter_ceiling_db, -0.1);
+    }
+
+    #[test]
+    fn custom_two_key_shortcuts_round_trip_and_repair() {
+        let mut c = Config::default();
+        assert_eq!(c.keys.commands.get(ShortcutCmd::MuteMic), KeyBinding::new(MOD_CTRL, 0x78));
+        assert_eq!(c.keys.commands.get(ShortcutCmd::Deafen), KeyBinding::new(MOD_CTRL, 0x79));
+        assert_eq!(c.keys.commands.to_platform_bindings().len(), ShortcutCmd::ALL.len());
+
+        // Rebind MuteMic to Ctrl+M, clear OpenShelf, and round-trip via TOML.
+        c.keys.commands.set(ShortcutCmd::MuteMic, KeyBinding::new(MOD_CTRL, b'M' as u16));
+        c.keys.commands.set(ShortcutCmd::OpenShelf, KeyBinding::disabled());
+        let rt = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(rt.keys.commands.get(ShortcutCmd::MuteMic), KeyBinding::new(MOD_CTRL, b'M' as u16));
+        assert!(!rt.keys.commands.get(ShortcutCmd::OpenShelf).is_enabled());
+        assert_eq!(rt.keys.commands.to_platform_bindings().len(), ShortcutCmd::ALL.len() - 1);
+
+        // Out-of-range modifier bits and disabled bindings are sanitized cleanly.
+        let repaired = Config::parse("[keys.commands]\nmute_mic = { mods = 255, vk = 77 }\ndeafen = { mods = 7, vk = 0 }\n");
+        assert_eq!(repaired.keys.commands.get(ShortcutCmd::MuteMic), KeyBinding::new(0x0F, 77));
+        assert_eq!(repaired.keys.commands.get(ShortcutCmd::Deafen), KeyBinding::disabled());
     }
 }

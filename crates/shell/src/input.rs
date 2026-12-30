@@ -46,6 +46,8 @@ pub enum Grab {
         from_group: Option<String>,
     },
     Island(Island),
+    /// Solo floating Live Activity pill (`Side::Live`) being dragged to a top/bottom magnetic grid slot.
+    LiveFloat,
     /// A window hanging on the pointer by its picture.
     Window,
     /// An open panel or menu being smoothly dragged by its header/empty chrome.
@@ -172,6 +174,16 @@ impl App {
                         self.grab = Grab::StartApp { slot, app_id: key.clone(), from_group: from_group.clone() };
                         self.drag_start_app(n, slot, key, from_group, x, y);
                     }
+                    (Slot::Bar(Island::Activity), None) if far > ISLAND_DRAG && self.shown.panel.is_none() && self.screens[n].side == Side::Live => {
+                        let place = *place;
+                        self.hide_tip();
+                        self.squeeze(n, Slot::Bar(Island::Activity), false);
+                        self.feel(n, Slot::Bar(Island::Activity), place, None);
+                        self.grab = Grab::LiveFloat;
+                        self.shown.live_drag = Some((x, y));
+                        self.st.live_snap_preview = Some(crate::layout::nearest_live_pos(self.screens[n].ctx, x, y));
+                        self.dirty |= topic::VIEW;
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
@@ -213,6 +225,11 @@ impl App {
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x);
+            }
+            Grab::LiveFloat => {
+                self.shown.live_drag = Some((x, y));
+                self.st.live_snap_preview = Some(crate::layout::nearest_live_pos(self.screens[n].ctx, x, y));
+                self.dirty |= topic::VIEW;
             }
             Grab::Panel { win, slot, start_x, start_y, orig, moved } => {
                 if *win != h {
@@ -647,6 +664,11 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::LiveFloat => {
+                self.shown.live_drag = None;
+                let snap = self.st.live_snap_preview.take().unwrap_or_else(|| crate::layout::nearest_live_pos(self.screens[n].ctx, x, y));
+                self.set(|c| c.bar.live_pos = snap);
+            }
             Grab::Panel { moved, .. } => {
                 self.shown.dragging_panel = false;
                 if !moved {
@@ -685,6 +707,11 @@ impl App {
             }
             Grab::Island(..) => {
                 self.shown.held = None;
+                self.dirty |= topic::VIEW;
+            }
+            Grab::LiveFloat => {
+                self.shown.live_drag = None;
+                self.st.live_snap_preview = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Panel { .. } => {
@@ -738,6 +765,32 @@ impl App {
             Slide::BarGap => self.set(|c| c.bar.gap = (Bar::GAP_MIN + (Bar::GAP_MAX - Bar::GAP_MIN) * v).round()),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
             Slide::Magnify => self.set(|c| c.bar.magnify_scale = ((Bar::MAGNIFY_MIN + (Bar::MAGNIFY_MAX - Bar::MAGNIFY_MIN) * v) * 50.0).round() / 50.0),
+            Slide::VoiceInputGain => {
+                self.st.cfg.voice.input_gain = (v * 2.0).clamp(0.0, 2.0);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Slide::VoiceMonitorGain => {
+                self.st.cfg.voice.monitor_gain = (v * 2.0).clamp(0.0, 2.0);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Slide::VoiceRoutedAppGain => {
+                self.st.cfg.voice.routed_app_gain = (v * 1.5).clamp(0.0, 1.5);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Slide::VoiceGateThresh => self.edit_voice_dsp(|d| d.gate_threshold_db = -80.0 + v * 70.0),
+            Slide::VoiceDenoise => self.edit_voice_dsp(|d| d.denoise_strength = v),
+            Slide::VoiceDeesser => self.edit_voice_dsp(|d| d.deesser_amount = v),
+            Slide::VoiceCompThresh => self.edit_voice_dsp(|d| d.compressor_threshold_db = -40.0 + v * 40.0),
+            Slide::VoiceCompRatio => self.edit_voice_dsp(|d| d.compressor_ratio = 1.0 + v * 11.0),
+            Slide::VoiceCompMakeup => self.edit_voice_dsp(|d| d.compressor_makeup_db = v * 18.0),
+            Slide::VoiceEqLow => self.edit_voice_dsp(|d| d.eq_low_db = -12.0 + v * 24.0),
+            Slide::VoiceEqMid => self.edit_voice_dsp(|d| d.eq_mid_db = -12.0 + v * 24.0),
+            Slide::VoiceEqHigh => self.edit_voice_dsp(|d| d.eq_high_db = -12.0 + v * 24.0),
+            Slide::VoiceFxMix => self.edit_voice_dsp(|d| d.fx_mix = v),
+            Slide::VoicePitch => self.edit_voice_dsp(|d| d.pitch_semitones = -12.0 + v * 24.0),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -1659,6 +1712,65 @@ impl App {
                 self.end_switch(to.is_none());
                 if let Some(h) = to {
                     wins::activate(h);
+                }
+            }
+            Key::Custom(action_id) => {
+                use lumo_core::config::ShortcutCmd as C;
+                let at = At { monitor: self.here(), ..self.keyboard() };
+                match C::from_action_id(action_id) {
+                    Some(C::MuteMic) => {
+                        self.act(Act::ToggleMicMute, at);
+                        let msg = if self.st.sound.mic_muted { tr("Mic muted") } else { tr("Mic unmuted") };
+                        self.say(msg, "");
+                    }
+                    Some(C::Deafen) => {
+                        if self.st.active_call().is_some() {
+                            self.act(Act::ToggleCallMute, at);
+                            let msg = if self.st.sound.call_muted { tr("Deafened") } else { tr("Undeafened") };
+                            self.say(msg, "");
+                        } else {
+                            let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                            self.st.sound.muted ^= true;
+                            let msg = if self.st.sound.muted { tr("Deafened") } else { tr("Undeafened") };
+                            self.say(msg, "");
+                            self.volume_shown();
+                        }
+                    }
+                    Some(C::MuteSystem) => {
+                        let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                        self.st.sound.muted ^= true;
+                        self.volume_shown();
+                    }
+                    Some(C::VoiceToggle) => {
+                        self.act(Act::VoiceTogglePower, at);
+                        let msg = if self.st.cfg.voice.enabled { tr("Voice Mixer on") } else { tr("Voice Mixer off") };
+                        self.say(msg, "");
+                    }
+                    Some(C::VoiceNextPreset) => {
+                        let presets = &self.st.cfg.voice.presets;
+                        if !presets.is_empty() {
+                            let cur = presets.iter().position(|p| p.id == self.st.cfg.voice.active_preset).unwrap_or(0);
+                            let next = &presets[(cur + 1) % presets.len()];
+                            let (id, name) = (next.id.clone(), next.name.clone());
+                            self.act(Act::VoiceSelectPreset(id), at);
+                            self.say(&format!("{}: {name}", tr("Preset")), "");
+                        }
+                    }
+                    Some(C::OpenVoice) => toggle(self, What::Voice, false),
+                    Some(C::OpenVault) => toggle(self, What::Vault, false),
+                    Some(C::OpenShelf) => toggle(self, What::Shelf, false),
+                    None => {}
+                }
+            }
+            Key::Captured(mods, vk) => {
+                keys::CAPTURING.store(false, Relaxed);
+                if let Some(cmd) = self.st.capturing_shortcut.take() {
+                    if vk != 0 {
+                        let binding = lumo_core::config::KeyBinding::new(mods, vk);
+                        self.set(|c| c.keys.commands.set(cmd, binding));
+                        self.sync_custom_shortcuts();
+                    }
+                    self.dirty |= topic::VIEW;
                 }
             }
         }

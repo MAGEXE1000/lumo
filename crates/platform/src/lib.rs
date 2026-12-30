@@ -28,6 +28,7 @@ pub mod tray;
 pub mod uninstall;
 pub mod util;
 pub mod vault;
+pub mod voice;
 pub mod wallpaper;
 pub mod weather;
 pub mod web;
