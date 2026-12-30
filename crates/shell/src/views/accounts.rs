@@ -26,6 +26,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Header: Connected accounts title + compact 3-tab segmented switcher (AI / Passwords / Mail).
     let mut head = a.cut_top(38.0);
+    ui.section_break(a.y + 7.0);
     a.cut_top(14.0);
 
     let tabs: Vec<(String, bool, Act)> = vec![
@@ -189,6 +190,7 @@ fn draw_ai_tab(ui: &mut Ui) {
             };
             ui.text(&fit_line(ui, &sub, r.w, 11.4, 500), rect(r.x, r.y + 21.0, r.w, 16.0), 11.4, 500, c.dim);
         }
+        ui.section_break(a.y + 5.0);
         a.cut_top(10.0);
     }
 
@@ -383,6 +385,7 @@ fn draw_passwords_tab(ui: &mut Ui) {
             };
             ui.text(&fit_line(ui, &sub, r.w, 11.4, 500), rect(r.x, r.y + 21.0, r.w, 16.0), 11.4, 500, c.dim);
         }
+        ui.section_break(a.y + 5.0);
         a.cut_top(10.0);
     }
 
@@ -551,6 +554,7 @@ fn draw_mail_tab(ui: &mut Ui) {
             ui.text(&fit_line(ui, &title, r.w, 13.6, 700), rect(r.x, r.y + 2.0, r.w, 19.0), 13.6, 700, c.text);
             ui.text(&fit_line(ui, &acc.email, r.w, 11.4, 500), rect(r.x, r.y + 21.0, r.w, 16.0), 11.4, 500, c.dim);
         }
+        ui.section_break(a.y + 5.0);
         a.cut_top(10.0);
     }
 

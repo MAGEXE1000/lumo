@@ -90,6 +90,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Multi-account proportional filter pills (`All` + each Bitwarden / Proton Pass account with original icon).
     draw_account_pills(ui, &mut a);
+    ui.section_break(a.y - 5.0);
 
     // Feedback banner (copied secret hint or error).
     if let Some((hint, until)) = &st.vault.copied_hint {
@@ -116,6 +117,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Unlocked state: crisp search bar + scrollable credential rows.
     let search_r = a.cut_top(38.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     ui.field(search_r, Field::VaultSearch, tr("Search passwords"), Some(g::SEARCH), 13.5);
 

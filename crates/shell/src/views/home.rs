@@ -91,6 +91,7 @@ pub fn draw(ui: &mut Ui) {
     // + 4 strictly identical 34×34 DIP circular buttons (`Tools`, `File Shelf`, `Clipboard`, `Mail`).
     // Notifications live strictly on the Clock/Notifications island (zero duplicate bell here!).
     let mut top_row = a.cut_top(46.0);
+    ui.section_break(a.y + 7.0);
     a.cut_top(14.0);
 
     let btn_size = 34.0;
@@ -181,11 +182,13 @@ pub fn draw(ui: &mut Ui) {
 
     if let Some(live) = st.active_live().cloned() {
         live_call_strip(ui, a.cut_top(62.0), &live);
+        ui.section_break(a.y + 6.0);
         a.cut_top(12.0);
     }
 
     if h.media && st.track.is_some() {
         media_card(ui, a.cut_top(108.0));
+        ui.section_break(a.y + 6.0);
         a.cut_top(12.0);
     }
 
@@ -221,6 +224,7 @@ pub fn draw(ui: &mut Ui) {
     } else {
         if h.timer || h.todo {
             let row = a.cut_top(206.0);
+            ui.section_break(a.y + 6.0);
             a.cut_top(12.0);
             let share = st.home_timer_share();
             let timer_open = st.timer_presets_open || st.timer_expanded || st.home_focus == HomeFocus::Timer || share > 0.53;
@@ -250,6 +254,7 @@ pub fn draw(ui: &mut Ui) {
             }
         }
         telemetry_row(ui, a.cut_top(74.0));
+        ui.section_break(a.y + 6.0);
         a.cut_top(12.0);
     }
 
@@ -1743,6 +1748,7 @@ pub fn draw_tools(ui: &mut Ui) {
 
     // Header: circular `<` back button + bold "Tools".
     let mut head = a.cut_top(34.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     let back = head.cut_left(32.0).center(32.0, 32.0);
     ui.p.circle(back.cx(), back.cy(), 16.0, c.card);
@@ -1753,6 +1759,7 @@ pub fn draw_tools(ui: &mut Ui) {
 
     // Row 1: Calm Focus card (`25:00 ready` + amber ring).
     let focus_card = a.cut_top(90.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     ui.card(focus_card);
     let (frac, secs, status, focus_act, running_now) = match &st.timer {
@@ -1798,6 +1805,7 @@ pub fn draw_tools(ui: &mut Ui) {
     };
 
     let row3 = a.cut_top(80.0).columns(3, 9.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     let tiles3: [(char, Color, &str, &str, Act); 3] = [
         (g::ALARM, rgb(0xf59e0b), tr("Clock"), &clock_sub, Act::Open(What::Home)),
@@ -1815,6 +1823,7 @@ pub fn draw_tools(ui: &mut Ui) {
 
     // Row 3: 2 editorial cards — Notes (46%) and Habits (54%).
     let mid = a.cut_top(126.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     let gap = 10.0;
     let notes_w = ((mid.w - gap) * 0.46).round();

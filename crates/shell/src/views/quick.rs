@@ -336,6 +336,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     ui.out.entrance = Some(Entrance::card(0));
     // Always reserve the bottom footer first so Look | Settings is mathematically impossible to clip.
     let foot = a.cut_bottom(38.0);
+    ui.section_break(a.bottom() - 3.0);
     a.cut_bottom(6.0);
     match ui.st.cfg.look.panel_look {
         PanelLook::Smooth => main_smooth(ui, &mut a),
@@ -352,6 +353,7 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
     let (st, c) = (ui.st, ui.c);
     // Top status header: strictly NON-clickable battery % + Charging/On battery + pill indicator.
     let mut top = a.cut_top(34.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     if let Some(b) = &st.battery {
         let pct_col = if b.charging {
@@ -377,6 +379,7 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
     a.cut_top(8.0);
     let (bg, bt, bs, bon, ba, bm) = bt_info(st);
     conn_row(ui, a.cut_top(56.0), bg, bt, &bs, bon, c.accent, ba, bm);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 
     // Clean 2×4 quick-toggle grid OR smoothly-resized Volume Mixer when st.mixer is active.
@@ -385,6 +388,7 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
     let sliders_need = if has_bright { 46.0 + 8.0 + 46.0 + 8.0 } else { 46.0 + 8.0 };
     let mid_h = mid_block_height(st).min((a.h - sliders_need - 10.0).max(96.0));
     tiles_or_mixer(ui, a.cut_top(mid_h));
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
     // Thick white-fill capsule sliders (46 DIP) with trailing rounded action buttons.

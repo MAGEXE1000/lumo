@@ -579,10 +579,10 @@ pub fn card_enter(v: &Visual, rise_px: f32, from_scale: f32, spring: Option<Spri
 
 /// Staggered 120Hz DirectComposition GPU cascade bounce for one horizontal content band (`i = 0, 1, 2, ...`)
 /// inside an opening panel or menu (0 extra RAM, 0% idle CPU, skipped when `reduced == true`):
-/// - Delay: `(band_index * 26).min(140)` ms
-/// - `Offset.Y`: `base_y_px + 14 DIP -> base_y_px` via silky bouncy spring (`omega = 22.0, zeta = 0.60`)
-/// - `Scale`: `(0.96, 0.96) -> (1.0, 1.0)` centered on the band
-/// - `Opacity`: `0.0 -> 1.0` (`140 ms` ease-out)
+/// - Delay: `(band_index * 24).min(120)` ms
+/// - `Offset.Y`: `base_y_px + 12 DIP -> base_y_px` via silky bouncy spring (`omega = 21.5, zeta = 0.62`)
+/// - `Scale`: `(0.97, 0.97) -> (1.0, 1.0)` centered on the band
+/// - `Opacity`: `0.0 -> 1.0` (`120 ms` ease-out)
 pub fn band_cascade(
     v: &Visual,
     band_index: usize,
@@ -599,12 +599,12 @@ pub fn band_cascade(
         v.SetOpacity(1.0)?;
         return Ok(());
     }
-    let delay = Duration::from_millis((band_index as u64 * 26).min(140));
-    let spring = Some(Spring { omega: 22.0, zeta: 0.60 });
-    let rise_px = 14.0 * scale_dpi;
-    fade(v, Some(0.0), 1.0, Duration::from_millis(140), delay)?;
+    let delay = Duration::from_millis((band_index as u64 * 24).min(120));
+    let spring = Some(Spring { omega: 21.5, zeta: 0.62 });
+    let rise_px = 12.0 * scale_dpi;
+    fade(v, Some(0.0), 1.0, Duration::from_millis(120), delay)?;
     go(v, h!("Offset.Y"), Some(base_y_px + rise_px), base_y_px, spring, delay)?;
-    scale(v, Some(0.96), 1.0, spring, delay)
+    scale(v, Some(0.97), 1.0, spring, delay)
 }
 
 /// Immediately stop any running `band_cascade` animations on `v` and snap it to exact integer

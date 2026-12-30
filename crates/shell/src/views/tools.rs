@@ -296,6 +296,7 @@ pub fn draw_disk(ui: &mut Ui) {
 
     // Header: `<` Back + bold "Storage" + used/total readout + Rescan icon button.
     let mut head = a.cut_top(36.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     let back = head.cut_left(34.0).center(34.0, 34.0);
     ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
@@ -326,6 +327,7 @@ pub fn draw_disk(ui: &mut Ui) {
 
     // Hero Glowing Dot-Matrix Storage Division Card!
     let hero = a.cut_top(148.0);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
     ui.card(hero);
     let mut hr = hero.inset(14.0, 12.0);
@@ -386,6 +388,7 @@ pub fn draw_disk(ui: &mut Ui) {
 
     // Bottom CTA / Cleaning WavyBar + optional freed-bytes celebration banner.
     let foot = a.cut_bottom(44.0);
+    ui.section_break(a.bottom() - 5.0);
     a.cut_bottom(10.0);
     if let Some(rep) = st.disk_clean_result.as_ref().or(st.disk_report.as_ref()) {
         let banner = a.cut_bottom(36.0);

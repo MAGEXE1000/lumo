@@ -347,6 +347,7 @@ fn draw_input_slide(ui: &mut Ui) {
 
     // 1. Microphone dropdown + Refresh circle.
     let mut in_bar = a.cut_top(34.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     let ref_r = in_bar.cut_right(32.0).center(30.0, 30.0);
     ui.p.circle(ref_r.cx(), ref_r.cy(), 15.0, c.card);
@@ -372,6 +373,7 @@ fn draw_input_slide(ui: &mut Ui) {
 
     // 2. Calm 2-column studio mixer card (vertical fader on left, ONLY the 4 bus buttons on right).
     let card = a.cut_top(278.0);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
     ui.card(card);
     ui.p.stroke(card, c.card_radius, 1.0, c.line);
@@ -493,6 +495,7 @@ fn draw_outputs_slide(ui: &mut Ui) {
         + if !has_virtual { 36.0 } else { 0.0 }
         + 14.0;
     let out_card = a.cut_top(out_card_h);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
     ui.card(out_card);
     ui.p.stroke(out_card, c.card_radius, 1.0, c.line);
@@ -600,6 +603,7 @@ fn draw_outputs_slide(ui: &mut Ui) {
         norm(v.routed_app_gain, 0.0, 1.5),
         Slide::VoiceRoutedAppGain,
     );
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
     draw_preset_strip(ui, &mut a);
 }
@@ -708,6 +712,7 @@ fn draw_dynamics_tab(ui: &mut Ui) {
         norm(d.gate_threshold_db, -80.0, -10.0),
         Slide::VoiceGateThresh,
     );
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
 
     draw_dsp_toggle_slider_card(
@@ -720,6 +725,7 @@ fn draw_dynamics_tab(ui: &mut Ui) {
         d.denoise_strength.clamp(0.0, 1.0),
         Slide::VoiceDenoise,
     );
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
 
     draw_dsp_toggle_slider_card(
@@ -732,6 +738,7 @@ fn draw_dynamics_tab(ui: &mut Ui) {
         d.deesser_amount.clamp(0.0, 1.0),
         Slide::VoiceDeesser,
     );
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
 
     let comp_card = a.cut_top(196.0);
@@ -754,6 +761,7 @@ fn draw_tone_tab(ui: &mut Ui) {
     let mut a = ui.p.area();
 
     let vt_card = a.cut_top(146.0);
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, vt_card);
     let mut vi = vt_card.inset(13.0, 10.0);
@@ -767,6 +775,7 @@ fn draw_tone_tab(ui: &mut Ui) {
     draw_compact_slider_row(ui, &mut vi, tr("Presence"), &format!("{}%", (d.voice_tone_presence * 100.0).round() as i32), d.voice_tone_presence.clamp(0.0, 1.0), Slide::VoiceTonePresence);
 
     let air_card = a.cut_top(196.0);
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, air_card);
     let mut ai = air_card.inset(13.0, 10.0);
@@ -781,6 +790,7 @@ fn draw_tone_tab(ui: &mut Ui) {
     draw_compact_slider_row(ui, &mut ai, tr("Mix"), &format!("{}%", (d.air_exciter_mix * 100.0).round() as i32), d.air_exciter_mix.clamp(0.0, 1.0), Slide::VoiceAirMix);
 
     let sub_card = a.cut_top(196.0);
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, sub_card);
     let mut si = sub_card.inset(13.0, 10.0);
@@ -814,6 +824,7 @@ fn draw_effects_tab(ui: &mut Ui) {
     let mut a = ui.p.area();
 
     let pp_card = a.cut_top(196.0);
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, pp_card);
     let mut pi = pp_card.inset(13.0, 10.0);
@@ -828,6 +839,7 @@ fn draw_effects_tab(ui: &mut Ui) {
     draw_compact_slider_row(ui, &mut pi, tr("Mix"), &format!("{}%", (d.ping_pong_mix * 100.0).round() as i32), d.ping_pong_mix.clamp(0.0, 1.0), Slide::VoicePingMix);
 
     let fx_card = a.cut_top(116.0);
+    ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, fx_card);
     let mut fi = fx_card.inset(12.0, 10.0);

@@ -644,6 +644,9 @@ pub struct Out {
     pub entrance: Option<Entrance>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
+    /// Y positions (DIPs, in the view's own coordinates) inside the empty gap between two cards or sections.
+    /// A panel's open-bounce may be cut there and nowhere else, so no card is ever torn across two layers.
+    pub breaks: Vec<f32>,
 }
 
 pub struct Ui<'a, 'p> {
@@ -700,6 +703,11 @@ impl<'a, 'p> Ui<'a, 'p> {
         let h = self.p.shared().measure(s, size, 500, Some(r.w)).1;
         self.p.text(s, rect(r.x, r.y, r.w, h.min(r.h) + 1.0), TextStyle { size, weight: 500, align: Align::Left, color, wrap: true });
         h
+    }
+    /// Mark `y` (DIPs) as a safe place to cut the panel (or its scrolled body) for the open-bounce:
+    /// it MUST lie in the empty transparent gap between two cards / sections, never across a card or text.
+    pub fn section_break(&mut self, y: f32) {
+        self.out.breaks.push(y);
     }
     pub fn card(&self, r: Rect) {
         let q = self.c.card_radius;

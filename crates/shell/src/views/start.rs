@@ -145,9 +145,11 @@ pub fn draw(ui: &mut Ui) {
         *st.start_group_rect.borrow_mut() = None;
         return results(ui, a);
     }
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
     let mut foot = a.cut_bottom(FOOT_H);
+    ui.section_break(a.bottom() - 4.0);
     a.cut_bottom(8.0);
     ui.p.fill(rect(foot.x, foot.y, foot.w, 1.0), 0.5, c.line);
     foot.cut_top(8.0);

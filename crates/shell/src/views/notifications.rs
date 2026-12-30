@@ -91,6 +91,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Clean 2-icon header: `[Trash (Clear all)]` + `[Moon (DND)]`.
     let mut head = a.cut_top(44.0);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 
     let dnd = st.cfg.alerts.do_not_disturb;
@@ -122,6 +123,7 @@ pub fn draw(ui: &mut Ui) {
     let cal_h = cal_height(st);
     if cal_h > 0.0 {
         let cal_r = a.cut_bottom(cal_h);
+        ui.section_break(a.bottom() - 6.0);
         a.cut_bottom(12.0);
         draw_calendar_card(ui, cal_r);
     }

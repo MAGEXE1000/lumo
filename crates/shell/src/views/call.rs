@@ -98,6 +98,7 @@ fn draw_call_header_and_card(ui: &mut Ui, a: &mut Rect, live: &LiveCall, rec: bo
 
     let head = a.cut_top(30.0);
     ui.text(if rec { tr("Recording") } else { tr("Call") }, head, 19.0, 700, c.text);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
     let card_h = if rec { 184.0 } else { 214.0 };
@@ -172,6 +173,7 @@ fn draw_call_header_and_card(ui: &mut Ui, a: &mut Rect, live: &LiveCall, rec: bo
         draw_action_tile(ui, cols[3], g::HANGUP, leave_lbl, (HANGUP_RED, Color::WHITE), Act::CallHangUp, None);
     }
 
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 }
 
@@ -282,10 +284,12 @@ pub fn body(ui: &mut Ui) {
     draw_call_header_and_card(ui, &mut a, &live, rec);
     if !rec {
         draw_voice_quick_card(ui, a.cut_top(54.0));
+        ui.section_break(a.y + 6.0);
         a.cut_top(12.0);
     }
     draw_device_section(ui, &mut a, tr("Speak into"), &st.sound.input_devices, &st.sound.input_device, true);
     if !rec {
+        ui.section_break(a.y + 6.0);
         a.cut_top(12.0);
         draw_device_section(ui, &mut a, tr("Listen on"), &st.sound.devices, &st.sound.device, false);
     }

@@ -28,8 +28,44 @@ pub struct Cx<'a> {
     pub lens: &'a Lens,
 }
 
-const TILE: f32 = 96.0;
-const CHROME_BAND: f32 = 84.0;
+const TILE: f32 = 480.0;
+/// Closest two card-gap cuts may sit (DIP): thinner slivers are not worth a layer of their own.
+const MIN_CUT_GAP: f32 = 28.0;
+/// Most cuts a panel / body may get (`<= 8` layers).
+const MAX_CUTS: usize = 7;
+/// Tallest content (DIP) a body may cut along its card gaps; beyond that it scrolls in plain tiles.
+const MAX_CUT_TOTAL: f32 = 1400.0;
+
+/// Turn the card-gap `breaks` a view declared (`Ui::section_break`, DIPs) into whole-pixel cuts
+/// strictly inside `(0, total_px)`, sorted, at least `MIN_CUT_GAP` apart and at most `MAX_CUTS`.
+/// Returns PHYSICAL pixels, so every cut is a pixel two layers can meet on without sharing it.
+fn snap_cuts(breaks: &[f32], total_px: f32, k: f32) -> Vec<f32> {
+    let gap = (MIN_CUT_GAP * k).ceil();
+    let mut px: Vec<f32> = breaks.iter().filter(|b| b.is_finite()).map(|b| (b * k).round()).collect();
+    px.sort_by(f32::total_cmp);
+    let mut out: Vec<f32> = Vec::new();
+    for c in px {
+        let prev = out.last().copied().unwrap_or(0.0);
+        if c - prev >= gap && total_px - c >= gap && out.len() < MAX_CUTS {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Strip `i` of a body cut along `cuts` (DIPs, each a whole pixel; empty = uniform `TILE` strips).
+/// Strips meet on a shared whole pixel exactly like the uniform ones do.
+fn strip_at(cuts: &[f32], i: i32, total: f32, k: f32) -> (f32, f32) {
+    if cuts.is_empty() {
+        return strip(i, total, k);
+    }
+    let i = i.max(0) as usize;
+    let y0 = if i == 0 { 0.0 } else { cuts.get(i - 1).copied().unwrap_or(total) };
+    match cuts.get(i) {
+        Some(&y1) => (y0, (y1 - y0 - 0.01 / k).max(1.0)),
+        None => (y0, (total - y0).max(1.0)),
+    }
+}
 /// Where strip `i` begins and how high it is. It ends on a whole pixel, or two strips would share one,
 /// and what is translucent would show a line there.
 fn strip(i: i32, total: f32, k: f32) -> (f32, f32) {
@@ -87,6 +123,11 @@ struct Body {
     cascade: bool,
     /// Starting band index so `Body` strips stagger smoothly right after the chrome header band.
     cascade_base: usize,
+    /// Card-gap cuts (DIP, whole pixels) that strips follow so a card is never torn across two strips
+    /// while they bounce in; empty = uniform `TILE` strips.
+    cuts: Vec<f32>,
+    /// The first paint has already looked for card gaps.
+    probed: bool,
     out: Out,
 }
 
@@ -205,16 +246,60 @@ impl Body {
             entered: false,
             cascade: true,
             cascade_base: 1,
+            cuts: Vec::new(),
+            probed: false,
             out: Out::default(),
         })
     }
     fn scroll_pos(&self) -> f32 {
         self.scroll.target()
     }
+    fn last_strip(&self, k: f32) -> i32 {
+        if self.cuts.is_empty() {
+            ((self.total / tile(k)).ceil() as i32 - 1).max(0)
+        } else {
+            self.cuts.len() as i32
+        }
+    }
+    /// Run the body view once on a short-lived scrap layer (nothing visible, released at once) just to
+    /// learn where its cards leave gaps, and cut the strips there.
+    fn probe_cuts(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        let k = cx.scale;
+        let pal = cx.st.palette_for(w);
+        let mut breaks = Vec::new();
+        let scrap = cx.gfx.layer()?;
+        let drawn = scrap.paint(self.area.w, 96.0_f32.min(self.total), k, |p| {
+            p.inner(rect(0.0, 0.0, self.area.w, self.total), |p| {
+                let mut ui = Ui::with_palette(p, cx.st, cx.ctx, pal);
+                views::body(&mut ui, w);
+                breaks = ui.out.breaks;
+            })
+        });
+        scrap.release();
+        drawn?;
+        self.cuts = snap_cuts(&breaks, self.total * k, k).into_iter().map(|c| c / k).collect();
+        Ok(())
+    }
     fn strip_range(&self, k: f32) -> (i32, i32) {
         let tile = tile(k);
         let pos = self.scroll_pos();
-        let last = ((self.total / tile).ceil() as i32 - 1).max(0);
+        let last = self.last_strip(k);
+        if !self.cuts.is_empty() {
+            let (lo, hi) = (pos - tile * 0.5, pos + self.area.h + tile * 0.5);
+            let mut from = None;
+            let mut to = 0;
+            for i in 0..=last {
+                let (y, h) = strip_at(&self.cuts, i, self.total, k);
+                if from.is_none() && y + h > lo {
+                    from = Some(i);
+                }
+                if y < hi {
+                    to = i;
+                }
+            }
+            let from = from.unwrap_or(last);
+            return (from, to.max(from));
+        }
         let from = (((pos - tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let to = (((pos + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
         (from, to)
@@ -227,6 +312,9 @@ impl Body {
         self.area = area;
         self.total = total;
         self.last_range = None;
+        // Content that shrank: cuts that fell off its end go; the last strip simply grows or shrinks.
+        let gap = MIN_CUT_GAP;
+        self.cuts.retain(|c| total - *c >= gap);
         if area_changed {
             let a = px(area, k);
             self.clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0.0 })?;
@@ -242,6 +330,12 @@ impl Body {
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
+        if !self.probed {
+            self.probed = true;
+            if !self.entered && self.cascade && !cx.motion.reduced && self.total > 2.0 * MIN_CUT_GAP && self.total <= MAX_CUT_TOTAL {
+                self.probe_cuts(cx, w)?;
+            }
+        }
         let (from, to) = self.strip_range(k);
         let kids = self.scroller.Children()?;
         let strip_kids = self.strips_host.Children()?;
@@ -258,7 +352,7 @@ impl Body {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
-            let (y, h) = strip(i, self.total, k);
+            let (y, h) = strip_at(&self.cuts, i, self.total, k);
             let fresh = !self.strips.contains_key(&i);
             if fresh {
                 self.strips.insert(i, cx.gfx.layer()?);
@@ -1071,6 +1165,10 @@ pub struct Page {
     chrome_host: ContainerVisual,
     chrome_bands: Vec<(Layer, f32, f32)>,
     bands_entered: bool,
+    /// Card-gap cuts (physical pixels) the chrome was split along on open; empty = one band.
+    band_cuts: Vec<f32>,
+    /// The open-bounce of the chrome bands ran, so the page root must not bounce a second time.
+    cascaded: bool,
     /// Physical height (`p.h`) at which `chrome_bands` were initially cascaded; resizing collapses to 1 seamless layer.
     bands_height: f32,
     size: Rect,
@@ -1153,6 +1251,8 @@ impl Page {
             chrome_host,
             chrome_bands: vec![],
             bands_entered: false,
+            band_cuts: vec![],
+            cascaded: false,
             bands_height: 0.0,
             size: Rect::default(),
             body: None,
@@ -1213,19 +1313,30 @@ impl Page {
         let mut out = Out::default();
         let pal = cx.st.palette_for(w);
         let resized_after_enter = self.bands_entered && (self.bands_height - p.h).abs() > 0.5;
-        // On fresh open / page switch, slice panels & menus into ~84 DIP horizontal GPU bands for
-        // staggered inner-content bounce. On any subsequent dynamic resize (e.g. typing in Start search),
-        // collapse immediately to 1 single unified chrome layer and stop all band animations so controls
-        // can NEVER shear, squash, or seam across a shifted band boundary!
-        let want_bands = !matches!(w, What::Island(_) | What::Tip(_) | What::Carried(_))
-            && at.h > 100.0
-            && !resized_after_enter
-            && (!self.bands_entered || self.chrome_bands.len() > 1);
-        let band_count = if want_bands {
-            ((at.h / CHROME_BAND).ceil() as usize).clamp(1, 8)
-        } else {
-            1
-        };
+        // On fresh open / page switch, cut panels & menus along the empty card gaps their view declared
+        // (`Ui::section_break`) so every card bounces in whole; with no gaps declared the glass is ONE band
+        // that still bounces. Never cut at arbitrary heights: that tears cards in half mid-bounce. On any
+        // later dynamic resize (e.g. typing in Start search) collapse to 1 unified chrome layer and stop all
+        // band animations so controls can NEVER shear, squash, or seam across a shifted band boundary!
+        let eligible = !matches!(w, What::Island(_) | What::Tip(_) | What::Carried(_)) && at.h > 100.0 && !resized_after_enter;
+        let fresh_cascade = !self.bands_entered && eligible && !cx.motion.reduced;
+        if resized_after_enter {
+            self.band_cuts.clear();
+            self.cascaded = false;
+        } else if fresh_cascade {
+            let mut breaks = Vec::new();
+            let scrap = cx.gfx.layer()?;
+            let drawn = scrap.paint(at.w, at.h, k, |painter| {
+                let mut ui = Ui::with_palette(painter, cx.st, cx.ctx, pal);
+                views::draw(&mut ui, w);
+                breaks = ui.out.breaks;
+            });
+            scrap.release();
+            drawn?;
+            self.band_cuts = snap_cuts(&breaks, p.h, k);
+            self.cascaded = true;
+        }
+        let band_count = self.band_cuts.len() + 1;
         let band_kids = self.chrome_host.Children()?;
         while self.chrome_bands.len() > band_count {
             if let Some((old, _, _)) = self.chrome_bands.pop() {
@@ -1233,11 +1344,9 @@ impl Page {
                 old.release();
             }
         }
-        let step_px = (p.h / band_count as f32).floor().max(1.0);
-        let fresh_cascade = !self.bands_entered && want_bands && !cx.motion.reduced;
         for i in 0..band_count {
-            let y0_px = i as f32 * step_px;
-            let y1_px = if i + 1 == band_count { p.h } else { (i + 1) as f32 * step_px };
+            let y0_px = if i == 0 { 0.0 } else { self.band_cuts[i - 1] };
+            let y1_px = self.band_cuts.get(i).copied().unwrap_or(p.h);
             let h_px = (y1_px - y0_px).max(1.0);
             let y_dip = y0_px / k;
             let h_dip = (h_px - 0.01).max(1.0) / k;
@@ -1854,7 +1963,7 @@ impl Surface {
         };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
-        let bands_active = s.page.chrome_bands.len() > 1 && !cx.motion.reduced;
+        let bands_active = s.page.cascaded && !cx.motion.reduced;
         if !bands_active {
             let ent = s.page.out.entrance.filter(|e| e.is_active()).or_else(|| {
                 (!matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
@@ -1933,7 +2042,7 @@ impl Surface {
                         (horiz == 0.0 && !matches!(what, What::Island(_) | What::Menu(_) | What::Tip(_) | What::Carried(_)))
                             .then(|| Entrance::new(0, 18.0, 0.95))
                     });
-                    let bands_active = self.page.chrome_bands.len() > 1 && !cx.motion.reduced;
+                    let bands_active = self.page.cascaded && !cx.motion.reduced;
                     if bands_active && horiz == 0.0 {
                         // Individual chrome & body bands already stagger in smoothly with GPU springs;
                         // leave `page.root` & `page.above` crisp at full opacity so bands never double-fade.
@@ -2148,6 +2257,37 @@ mod tests {
         // Switching to an uncached folder (Trash) returns empty while syncing — NEVER Inbox!
         ms.folder = MailFolder::Trash;
         assert!(ms.visible_messages().is_empty());
+    }
+    #[test]
+    fn card_gap_cuts_meet_pixel_exact_with_no_gap_or_overlap() {
+        for screen in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for size in [0.88, 1.0, 1.14, 1.3] {
+                let k: f32 = screen * size;
+                let total = 913.3;
+                // Unsorted, too close, outside and not-finite breaks are all tamed.
+                let breaks = [412.4, 120.7, 121.9, 700.2, f32::NAN, 2.0, 912.0, 270.1];
+                let px = snap_cuts(&breaks, total * k, k);
+                assert!(!px.is_empty() && px.len() <= MAX_CUTS);
+                for pair in px.windows(2) {
+                    assert!(pair[1] - pair[0] >= (MIN_CUT_GAP * k).ceil(), "cuts too close at {k}");
+                }
+                assert!(px.iter().all(|c| *c == c.round() && *c > 0.0 && *c < total * k));
+                let cuts: Vec<f32> = px.iter().map(|c| c / k).collect();
+                let n = cuts.len() as i32 + 1;
+                let mut at_px = 0.0;
+                for i in 0..n {
+                    let (y, h) = strip_at(&cuts, i, total, k);
+                    assert_eq!((y * k).round(), at_px, "strip {i} must start where the last ended at {k}");
+                    at_px = (y * k).round() + (h * k).ceil();
+                    if i + 1 < n {
+                        assert_eq!(at_px, px[i as usize], "strip {i} must end on its cut at {k}");
+                    } else {
+                        assert!(at_px >= (total * k).floor(), "last strip must reach the end at {k}");
+                    }
+                }
+            }
+        }
+        assert!(snap_cuts(&[], 900.0, 1.5).is_empty());
     }
     #[test]
     fn strips_meet_without_sharing_a_pixel() {

@@ -81,10 +81,12 @@ pub fn draw(ui: &mut Ui) {
     ui.text(pin_lbl, pr, 12.8, 700, c.text);
     ui.spot(pin_r, pin_lbl, 15.0, Act::Open(What::Quick(Quick::Tray)));
     ui.enter_heading("bg:hdr:title", tr("In background"), head, 17.5, 700, c.text, lumo_compose::Align::Left);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 
     // Bottom "What uses memory" navigation card.
     let mem_card = a.cut_bottom(62.0);
+    ui.section_break(a.bottom() - 5.0);
     a.cut_bottom(10.0);
     ui.card(mem_card);
     ui.spot(mem_card, tr("What uses memory"), c.card_radius, Act::Open(What::Widget(Island::Memory)));
@@ -103,6 +105,7 @@ pub fn draw(ui: &mut Ui) {
     let drop_over = st.tray_drag_over_hidden;
     let zone_h = if !hidden.is_empty() { 52.0 } else { 42.0 };
     let zone = a.cut_bottom(zone_h);
+    ui.section_break(a.bottom() - 5.0);
     a.cut_bottom(10.0);
     *st.tray_hidden_rect.borrow_mut() = Some(zone);
 

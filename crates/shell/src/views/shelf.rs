@@ -34,6 +34,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Header: optional `<` Back + Shelf icon badge + bold title + count pill + right-aligned Clear button.
     let mut head = a.cut_top(HEAD_H);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 
     if st.can_go_back() {
@@ -95,6 +96,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Footer CTA: full-width primary accent pill `Drag all` with grip icon + count badge.
     let foot = a.cut_bottom(FOOT_H);
+    ui.section_break(a.bottom() - 6.0);
     a.cut_bottom(12.0);
     draw_drag_all_cta(ui, foot, st.shelf.len());
 

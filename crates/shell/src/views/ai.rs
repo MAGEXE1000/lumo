@@ -148,6 +148,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Header: bold AI + live Working badge + Refresh + Accounts button.
     let mut head = a.cut_top(HEAD_H);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 
     let acc_lbl = tr("Accounts");
@@ -211,11 +212,14 @@ pub fn body(ui: &mut Ui) {
         return;
     }
     let mut a = ui.p.area();
-    for entry in &entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let h = card_height(entry);
         let slot = a.cut_top(h + CARD_GAP);
         let card = rect(slot.x, slot.y, slot.w, h);
         draw_ai_card(ui, card, entry);
+        if idx + 1 < entries.len() {
+            ui.section_break(card.bottom() + CARD_GAP * 0.5);
+        }
     }
 }
 
