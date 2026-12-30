@@ -14,7 +14,6 @@ use lumo_core::date::{countdown, minutes, Date};
 use lumo_core::i18n::{capital, long_date, tr, weekday_short};
 use lumo_core::release::Version;
 use lumo_core::{rect, Rect};
-use lumo_platform::wallpaper::Preset as WallPreset;
 use std::rc::Rc;
 
 pub const W: f32 = 940.0;
@@ -225,7 +224,16 @@ impl List<'_, '_, '_> {
         if !self.matches(title, sub) {
             return None;
         }
-        let r = self.a.cut_top(if sub.is_empty() { 54.0 } else { 66.0 }).inset(0.0, 3.5);
+        let text_w = (self.a.w - 2.0 * ROW_PAD - ctl - 14.0).max(80.0);
+        let wrap_sub = !sub.is_empty() && self.ui.p.measure(sub, 12.0, 500) > text_w - 2.0;
+        let row_h = if sub.is_empty() {
+            54.0
+        } else if wrap_sub {
+            82.0
+        } else {
+            66.0
+        };
+        let r = self.a.cut_top(row_h).inset(0.0, 3.5);
         if self.dry {
             return None;
         }
@@ -239,6 +247,9 @@ impl List<'_, '_, '_> {
         let w = q.w - ctl - 14.0;
         if sub.is_empty() {
             self.ui.text(title, rect(q.x, q.y, w, q.h), 14.0, 600, c.text);
+        } else if wrap_sub {
+            self.ui.text(title, rect(q.x, q.y + 10.0, w, 20.0), 14.0, 600, c.text);
+            self.ui.para(sub, rect(q.x, q.y + 31.0, w, 36.0), 12.0, c.dim);
         } else {
             self.ui.text(title, rect(q.x, q.y + 10.0, w, 20.0), 14.0, 600, c.text);
             self.ui.text(sub, rect(q.x, q.y + 31.0, w, 18.0), 12.0, 500, c.dim);
@@ -407,6 +418,9 @@ fn rows(l: &mut List, p: Page) {
                 cfg.look.window_anim,
                 |c| c.look.window_anim ^= true,
             );
+
+            l.section(tr("Setup backup & share"));
+            bundle_share_card(l);
         }
         Page::Look => {
             l.section(tr("Themes"));
@@ -612,6 +626,8 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
             l.toggle(tr("Screenshots"), tr("Show a clean screenshot card with countdown dismiss"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
+            l.toggle(tr("Live downloads & copies"), tr("Show active browser downloads and Explorer copies on the center pill"), cfg.alerts.live_transfers, |c| c.alerts.live_transfers ^= true);
+            l.toggle(tr("Bluetooth battery alerts"), tr("Alert when Bluetooth headphones, gamepads, or mice connect or drop below 15%"), cfg.alerts.bt_battery_alerts, |c| c.alerts.bt_battery_alerts ^= true);
             l.section(tr("Live calls and parties"));
             l.toggle(tr("Live call and party pill"), tr("Discord, Xbox Party, Teams, Zoom, and screen recordings"), cfg.alerts.live_calls, |c| c.alerts.live_calls ^= true);
             l.toggle(tr("Keep live activities visible"), tr("Keep calls and recordings floating when the bar hides"), cfg.alerts.keep_live_visible, |c| c.alerts.keep_live_visible ^= true);
@@ -2347,88 +2363,140 @@ fn draw_music_style_thumb(ui: &mut Ui, well: Rect, style: MusicStyle, active: bo
     }
 }
 
-/// Procedural Wallpaper Studio: 3×2 preset thumbnails (`IconRef::WallPreset`), 8 accent swatch dots,
-/// and `"Put it back"` restore card (`Settings -> Wallpaper`, Screenshot 7).
+/// Curated Flagship Static + 60Hz Live GPU Wallpaper Studio (`Settings -> Wallpaper`).
 fn wallpaper_studio(l: &mut List) {
-    if !l.matches(tr("Wallpaper"), "Wallpaper Horizon dunes silk pebbles contours aurora color accent picture restore") {
+    if !l.matches(tr("Wallpaper"), "Wallpaper Obsidian Silk Northern Aurora Alpine Twilight Amber Horizon Deep Caustics Celestial Mesh live gpu motion speed system") {
         return;
     }
-    let grid = l.a.cut_top(268.0);
-    l.a.cut_top(12.0);
-    let swatch_card = l.a.cut_top(62.0);
-    l.a.cut_top(12.0);
-    let restore_card = l.a.cut_top(64.0);
+    l.section(tr("Studio collection"));
+    let sys_card = l.a.cut_top(52.0);
+    l.a.cut_top(10.0);
+    let grid = l.a.cut_top(304.0);
+    if !l.dry {
+        let (st, c) = (l.ui.st, l.ui.c);
+        let cur_preset = st.cfg.look.wallpaper.preset;
+        let live_on = st.cfg.look.wallpaper.live;
+
+        // Clean "System" option card at the top.
+        let sys_on = cur_preset == WallpaperPreset::System;
+        l.ui.p.fill(sys_card, c.card_radius.min(15.0), if sys_on { c.raised } else { c.card });
+        l.ui.p.stroke(sys_card, c.card_radius.min(15.0), if sys_on { 1.5 } else { 1.0 }, if sys_on { c.accent } else { c.line });
+        let mut sc = sys_card.inset(ROW_PAD, 0.0);
+        l.ui.p.icon(g::WALLPAPER, sc.cut_left(22.0), 17.5, if sys_on { c.accent } else { c.dim });
+        sc.cut_left(10.0);
+        if sys_on {
+            let chk = sc.cut_right(22.0).center(20.0, 20.0);
+            l.ui.p.circle(chk.cx(), chk.cy(), 10.0, c.accent);
+            l.ui.p.icon(g::CHECK, chk, 11.0, c.on_accent);
+            sc.cut_right(6.0);
+        }
+        l.ui.text(tr("System"), rect(sc.x, sc.y + 8.0, sc.w, 18.0), 13.6, 700, c.text);
+        l.ui.text(tr("Use your current Windows wallpaper"), rect(sc.x, sc.y + 26.0, sc.w, 16.0), 11.6, 500, c.dim);
+        l.ui.spot(sys_card, tr("System"), c.card_radius.min(15.0), Act::WallSelect(WallpaperPreset::System)).role = Role::Radio(sys_on);
+
+        // 2×3 Studio Wallpaper Gallery rendering all 6 `WallScene::ALL` scenes via `draw_wall_preview`.
+        let mut g_area = grid;
+        for (ri, chunk) in WallScene::ALL.chunks(3).enumerate() {
+            let row = g_area.cut_top(146.0);
+            if ri == 0 {
+                g_area.cut_top(12.0);
+            }
+            for (&scene, cell) in chunk.iter().zip(row.columns(3, 12.0)) {
+                let preset = preset_for_wall_scene(scene);
+                let on = cur_preset == preset;
+                let rad = 13.0;
+                l.ui.p.fill(cell, rad, if on { c.raised } else { c.card });
+                l.ui.p.stroke(cell, rad, if on { 1.8 } else { 1.0 }, if on { c.accent } else { c.line });
+
+                let thumb_r = rect(cell.x + 6.0, cell.y + 6.0, cell.w - 12.0, 88.0);
+                draw_wall_preview(l.ui.p, thumb_r, scene, 9.0, 0.28);
+                if on && live_on {
+                    let live_lbl = tr("Live");
+                    let lw = (l.ui.p.measure(live_lbl, 9.8, 700).ceil() + 18.0).max(40.0);
+                    let lr = rect(thumb_r.right() - lw - 6.0, thumb_r.y + 6.0, lw, 18.0);
+                    l.ui.p.fill(lr, 9.0, Color::BLACK.alpha(0.55));
+                    l.ui.p.circle(lr.x + 7.5, lr.cy(), 2.6, c.good);
+                    l.ui.text(live_lbl, rect(lr.x + 13.0, lr.y, lr.w - 16.0, lr.h), 9.8, 700, Color::WHITE);
+                }
+
+                // Title + palette dots + quiet subtitle below thumbnail.
+                let mut title_r = rect(cell.x + 10.0, thumb_r.bottom() + 6.0, cell.w - 20.0, 18.0);
+                let stops = scene.palette_stops();
+                let dots_w = (stops.len().min(3) as f32) * 9.0;
+                let mut dots_r = title_r.cut_right(dots_w);
+                for &scol in stops.iter().take(3) {
+                    let d = dots_r.cut_left(9.0);
+                    l.ui.p.circle(d.cx(), d.cy(), 3.2, scol);
+                }
+                title_r.cut_right(4.0);
+                l.ui.text(&super::ai::fit_line(l.ui, scene.name(), title_r.w, 12.0, 700), title_r, 12.0, 700, c.text);
+                let sub_r = rect(cell.x + 10.0, thumb_r.bottom() + 24.0, cell.w - 20.0, 16.0);
+                l.ui.text(&super::ai::fit_line(l.ui, tr(scene.subtitle()), sub_r.w, 10.6, 500), sub_r, 10.6, 500, c.dim);
+                l.ui.spot(cell, scene.name(), rad, Act::WallSelect(preset)).role = Role::Radio(on);
+            }
+        }
+        l.ui.section_break(l.a.y + 4.0);
+    }
+
+    let cfg = &l.ui.st.cfg.look.wallpaper;
+    l.section(tr("Live motion"));
+    l.switch(
+        tr("Live wallpaper"),
+        tr("Smooth 60Hz GPU wallpaper · < 3 MB RAM"),
+        cfg.live,
+        Act::WallToggleLive,
+    );
+    l.switch(
+        tr("Pause when covered"),
+        tr("Drops to 0% GPU/CPU whenever a maximized window or game covers the desktop"),
+        cfg.pause_when_covered,
+        Act::WallTogglePauseCovered,
+    );
+    let spd = cfg.live_speed;
+    l.choose(
+        tr("Motion speed"),
+        "",
+        &[
+            (tr("Slow 0.6×").to_string(), (spd - 0.6).abs() < 0.2, Act::WallSetSpeed(0.6)),
+            (tr("Calm 1.0×").to_string(), (spd - 1.0).abs() <= 0.2, Act::WallSetSpeed(1.0)),
+            (tr("Flow 1.5×").to_string(), spd > 1.2, Act::WallSetSpeed(1.5)),
+        ],
+    );
+}
+
+fn bundle_share_card(l: &mut List) {
+    if !l.matches(tr("Setup backup & share"), "Setup backup share export import lumo file themes layout spaces shortcuts voice presets") {
+        return;
+    }
+    let card = l.a.cut_top(108.0).inset(0.0, 3.5);
     if l.dry {
         return;
     }
-    let (st, c) = (l.ui.st, l.ui.c);
-    let cur_preset = st.cfg.look.wallpaper.preset.as_deref();
-
-    // 3×2 procedural wallpaper preset grid.
-    let mut g_area = grid;
-    for (ri, chunk) in WallPreset::ALL.chunks(3).enumerate() {
-        let row = g_area.cut_top(128.0);
-        if ri == 0 {
-            g_area.cut_top(12.0);
-        }
-        for (&preset, cell) in chunk.iter().zip(row.columns(3, 12.0)) {
-            let on = cur_preset == Some(preset.id());
-            let thumb_r = rect(cell.x, cell.y, cell.w, cell.h - 24.0);
-            l.ui.picture(&IconRef::WallPreset(preset.id().to_string()), thumb_r);
-            l.ui.p.stroke(thumb_r, 12.0, if on { 2.2 } else { 1.0 }, if on { c.accent } else { c.line });
-            l.ui.center(tr(preset.label()), rect(cell.x, cell.bottom() - 20.0, cell.w, 18.0), 12.2, if on { 700 } else { 600 }, if on { c.text } else { c.dim });
-            l.ui.spot(cell, tr(preset.label()), 12.0, Act::ApplyWallpaperPreset(preset)).role = Role::Radio(on);
-        }
+    let c = l.ui.c;
+    let rad = c.card_radius.min(ROW_RADIUS + 3.0);
+    l.ui.p.fill(card, rad, c.card);
+    if c.pack == lumo_core::color::Pack::Ink {
+        l.ui.p.stroke(card, rad, 1.0, c.line);
     }
+    let mut inner = card.inset(ROW_PAD, 12.0);
+    let mut top = inner.cut_top(38.0);
+    let badge = top.cut_left(32.0).center(32.0, 32.0);
+    l.ui.p.fill(badge, 9.0, c.accent.alpha(if c.dark { 0.16 } else { 0.11 }));
+    l.ui.p.icon(g::BUNDLE_IO, badge, 16.5, c.accent);
+    top.cut_left(10.0);
+    l.ui.text(tr("Export or import your Lumo setup"), rect(top.x, top.y, top.w, 18.0), 13.8, 700, c.text);
+    l.ui.text(
+        &super::ai::fit_line(l.ui, tr("Themes, layout, Spaces, shortcuts, and Voice presets. Accounts and passwords are never exported."), top.w, 11.4, 500),
+        rect(top.x, top.y + 19.0, top.w, 16.0),
+        11.4,
+        500,
+        c.dim,
+    );
 
-    // Color swatch bar: Auto ('A') + 7 curated wallpaper accent dots.
-    l.ui.card(swatch_card);
-    let mut sr = swatch_card.inset(ROW_PAD, 0.0);
-    l.ui.text(tr("Color"), sr.cut_left(76.0), 13.5, 700, c.text);
-    let dots: [(Option<&str>, Color, &str); 8] = [
-        (None, c.accent, tr("Auto")),
-        (Some("#38bdf8"), rgb(0x38bdf8), tr("Sky")),
-        (Some("#34d399"), rgb(0x34d399), tr("Mint")),
-        (Some("#a3e635"), rgb(0xa3e635), tr("Lime")),
-        (Some("#fbbf24"), rgb(0xfbbf24), tr("Amber")),
-        (Some("#fb7a5a"), rgb(0xfb7a5a), tr("Coral")),
-        (Some("#a78bfa"), rgb(0xa78bfa), tr("Lavender")),
-        (Some("#f8fafc"), rgb(0xf8fafc), tr("White")),
-    ];
-    let active_hex = st.cfg.look.wallpaper.color.as_deref();
-    let mut dx = sr.x;
-    for (hex, col, name) in dots {
-        let on = match (active_hex, hex) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => false,
-        };
-        let dot = rect(dx, swatch_card.cy() - 15.0, 30.0, 30.0);
-        dx += 38.0;
-        if on {
-            l.ui.p.circle(dot.cx(), dot.cy(), 15.0, c.text);
-        }
-        l.ui.p.circle(dot.cx(), dot.cy(), if on { 12.0 } else { 13.0 }, col);
-        if hex.is_none() {
-            l.ui.center("A", dot, 12.0, 800, ink_on(col));
-        }
-        l.ui.spot(dot, name, 15.0, Act::SetWallpaperAccent(hex.map(str::to_string))).role = Role::Radio(on);
-    }
-
-    // Restore pre-Lumo wallpaper footer card.
-    l.ui.card(restore_card);
-    let mut rr = restore_card.inset(ROW_PAD, 0.0);
-    let (btn_lbl, btn_act) = if st.has_wallpaper_backup {
-        (tr("Put it back"), Act::RestoreWallpaper)
-    } else {
-        (tr("Open settings"), Act::Url("ms-settings:personalization-background".into()))
-    };
-    let bw = l.ui.p.measure(btn_lbl, 13.0, 600).ceil() + 34.0;
-    let br = rr.cut_right(bw).center(bw, 34.0);
-    l.ui.button(br, None, btn_lbl, Kind::Normal, btn_act);
-    rr.cut_right(10.0);
-    l.ui.text(tr("Your own picture"), rect(rr.x, rr.y + 11.0, rr.w, 20.0), 14.0, 700, c.text);
-    l.ui.text(tr("The one you had before Lumo"), rect(rr.x, rr.y + 32.0, rr.w, 18.0), 12.0, 500, c.dim);
+    inner.cut_top(8.0);
+    let btns = inner.cut_top(32.0).columns(2, 8.0);
+    l.ui.button(btns[0], Some(g::BUNDLE_IO), tr("Export .lumo"), Kind::Primary, Act::BundleExport);
+    l.ui.button(btns[1], Some(g::DOWNLOAD), tr("Import .lumo"), Kind::Normal, Act::BundleImport);
 }
 
 fn anchor_label(a: NotifyAnchor) -> &'static str {
@@ -2448,7 +2516,7 @@ fn notification_placement_picker(l: &mut List) {
     if !l.matches(tr("Notification placement"), "Notification placement Choose where notifications appear on screen corner side") {
         return;
     }
-    let card = l.a.cut_top(196.0).inset(0.0, 4.0);
+    let card = l.a.cut_top(212.0).inset(0.0, 4.0);
     if l.dry {
         return;
     }
@@ -2466,7 +2534,7 @@ fn notification_placement_picker(l: &mut List) {
 
     l.ui.text(tr("Notification placement"), inner.cut_top(22.0), 13.5, 600, c.text);
     inner.cut_top(3.0);
-    l.ui.para(tr("Choose where notifications and screenshots appear on screen. Automatically avoids open panels."), inner.cut_top(42.0), 12.0, c.faint);
+    l.ui.para(tr("Choose where notifications and screenshots appear on screen. Automatically avoids open panels."), inner.cut_top(56.0), 12.0, c.faint);
     inner.cut_top(10.0);
 
     let badge_txt = anchor_label(cur);

@@ -759,6 +759,113 @@ impl Glass {
             zoom(&self.root, None, 0.92, time)
         }
     }
+    /// Liquid-gooey elastic morph opening a taskbar app group popup straight out of its exact
+    /// icon rectangle `from_icon_px` into `to_card_px`:
+    /// - Concentric corner radius morph (`11 DIP -> 20 DIP`),
+    /// - Asymmetric squash-and-stretch elastic spring (`Scale.X` slightly leads `Scale.Y` with
+    ///   `Spring { omega: 20.5, zeta: 0.58 }` -> organic liquid stretch into the card!),
+    /// - Crisp opacity bloom (`115 ms`), 0% idle GPU/CPU once settled, and clean minimal fade when
+    ///   `reduced == true`.
+    pub(crate) fn group_morph_in_impl(
+        &self,
+        from_icon_px: Rect,
+        to_card_px: Rect,
+        scale_dpi: f32,
+        reduced: bool,
+    ) -> Result<()> {
+        let k = scale_dpi.clamp(1.0, 3.0);
+        let r_icon = (11.0 * k).min(from_icon_px.w * 0.5).min(from_icon_px.h * 0.5).max(2.0);
+        let r_card = (20.0 * k).min(to_card_px.w * 0.5).min(to_card_px.h * 0.5).max(4.0);
+        let from_shape = Shape { rect: from_icon_px, radius: r_icon };
+        let to_shape = Shape { rect: to_card_px, radius: r_card };
+        if reduced {
+            self.move_to(to_shape, None)?;
+            self.show()?;
+            self.origin.set(Some(from_shape));
+            return fade(&self.root, Some(0.0), 1.0, Duration::from_millis(80), Duration::ZERO);
+        }
+        self.move_to(from_shape, None)?;
+        self.show()?;
+        self.origin.set(Some(from_shape));
+
+        // Anchor the elastic stretch toward the side nearest the taskbar group icon.
+        let cx = from_icon_px.cx().clamp(to_card_px.x, to_card_px.right());
+        let cy = if from_icon_px.cy() >= to_card_px.cy() {
+            to_card_px.bottom()
+        } else {
+            to_card_px.y
+        };
+        self.root.SetCenterPoint(Vector3 { X: cx, Y: cy, Z: 0.0 })?;
+
+        let lead_x = Spring { omega: 20.5, zeta: 0.58 };
+        let lag_y = Spring { omega: 17.6, zeta: 0.62 };
+        // `grow_h_leads = false` -> `px`, `w`, and corner `r` (`11 -> 20 DIP`) lead `py` and `h`.
+        self.move_to_fluid(to_shape, Some(lead_x), Some(lag_y), false)?;
+
+        // Organic liquid squash-and-stretch on root visual: Scale.X leads Scale.Y by 18 ms!
+        let stretch_y = Spring { omega: 18.2, zeta: 0.56 };
+        let pull_x = ((from_icon_px.cx() - to_card_px.cx()) * 0.14).clamp(-10.0 * k, 10.0 * k);
+        let pull_y = ((from_icon_px.cy() - to_card_px.cy()) * 0.18).clamp(-14.0 * k, 14.0 * k);
+        if pull_x.abs() > 0.25 {
+            go(&self.root, h!("Offset.X"), Some(pull_x), 0.0, Some(lead_x), Duration::ZERO)?;
+        }
+        if pull_y.abs() > 0.25 {
+            go(&self.root, h!("Offset.Y"), Some(pull_y), self.elevation.get(), Some(lead_x), Duration::ZERO)?;
+        }
+        go(&self.root, h!("Scale.X"), Some(0.84), 1.0, Some(lead_x), Duration::ZERO)?;
+        go(&self.root, h!("Scale.Y"), Some(0.76), 1.0, Some(stretch_y), Duration::from_millis(18))?;
+        fade(&self.root, Some(0.0), 1.0, Duration::from_millis(115), Duration::ZERO)
+    }
+    /// Exact liquid-gooey reverse of `group_morph_in_impl`: smoothly contracts the group popup
+    /// `from_card_px` and pulls it straight back into its taskbar group icon rect `to_icon_px`
+    /// (`20 DIP -> 11 DIP` concentric radius, asymmetric suction, solid visibility during pullback).
+    /// `tick()` finishes hiding it cleanly with 0% idle GPU/CPU.
+    pub(crate) fn group_morph_out_impl(
+        &self,
+        from_card_px: Rect,
+        to_icon_px: Rect,
+        scale_dpi: f32,
+        reduced: bool,
+    ) -> Result<()> {
+        if !self.visible() {
+            return self.hide();
+        }
+        if reduced {
+            return self.pop_out(Duration::from_millis(80));
+        }
+        let k = scale_dpi.clamp(1.0, 3.0);
+        let r_icon = (11.0 * k).min(to_icon_px.w * 0.5).min(to_icon_px.h * 0.5).max(2.0);
+        let to_shape = Shape { rect: to_icon_px, radius: r_icon };
+        let dur = Duration::from_millis(230);
+        self.visible.set(false);
+        self.fade_until.set(Some(Instant::now() + dur));
+        self.root.SetCenterPoint(Vector3 { X: to_icon_px.cx(), Y: to_icon_px.cy(), Z: 0.0 })?;
+
+        let pull_primary = Spring { omega: 24.0, zeta: 0.78 };
+        let pull_secondary = Spring { omega: 20.5, zeta: 0.74 };
+        // `grow_h_leads = true` -> vertical height & corner radius tuck back into the bar first,
+        // with width following cleanly for liquid-droplet suction.
+        self.move_to_fluid(to_shape, Some(pull_primary), Some(pull_secondary), true)?;
+
+        let dx = ((to_icon_px.cx() - from_card_px.cx()) * 0.22).clamp(-16.0 * k, 16.0 * k);
+        let dy = ((to_icon_px.cy() - from_card_px.cy()) * 0.30).clamp(-18.0 * k, 18.0 * k);
+        if dx.abs() > 0.25 {
+            go(&self.root, h!("Offset.X"), None, dx, Some(pull_secondary), Duration::ZERO)?;
+        }
+        if dy.abs() > 0.25 {
+            go(&self.root, h!("Offset.Y"), None, dy, Some(pull_primary), Duration::ZERO)?;
+        }
+        go(&self.root, h!("Scale.X"), None, 0.84, Some(pull_secondary), Duration::ZERO)?;
+        go(&self.root, h!("Scale.Y"), None, 0.74, Some(pull_primary), Duration::ZERO)?;
+
+        let c = &self.gfx.compositor;
+        let out_ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.88, Y: 1.0 })?;
+        let op = c.CreateScalarKeyFrameAnimation()?;
+        op.InsertKeyFrame(0.38, 0.92)?;
+        op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &out_ease)?;
+        op.SetDuration(span(dur))?;
+        self.root.StartAnimation(h!("Opacity"), &op)
+    }
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
         self.fade_until.get().is_some()

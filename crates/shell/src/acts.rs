@@ -258,6 +258,15 @@ impl App {
             Act::EndProcess(pid) => {
                 if !wins::end_task(pid) {
                     self.say(tr("Windows did not allow it"), "");
+                } else if let Some((letter, apps)) = self.st.usb_locked.as_mut() {
+                    apps.retain(|a| a.pid != pid);
+                    if apps.is_empty() {
+                        let drv = *letter;
+                        self.st.usb_locked = None;
+                        self.st.usb_ejecting = Some(drv);
+                        jobs::usb_eject(&self.link, drv);
+                    }
+                    self.dirty |= topic::VIEW;
                 }
             }
             Act::Window(h) => {
@@ -2428,6 +2437,110 @@ impl App {
                     self.dirty |= topic::PILL | topic::LISTS | topic::VIEW;
                 }
             }
+            Act::ShelfConvertImage(id, fmt) => {
+                if self.st.shelf_busy.is_none() {
+                    if let Some(path) = self.st.shelf.iter().find(|it| it.id == id).and_then(|it| it.path.clone()) {
+                        self.st.shelf_busy = Some(format!("Converting to {}...", fmt.ext().to_ascii_uppercase()));
+                        self.st.shelf_result = None;
+                        jobs::shelf_convert(&self.link, path, fmt);
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Act::ShelfCompressImage(id) => {
+                if self.st.shelf_busy.is_none() {
+                    if let Some(path) = self.st.shelf.iter().find(|it| it.id == id).and_then(|it| it.path.clone()) {
+                        self.st.shelf_busy = Some("Compressing image...".into());
+                        self.st.shelf_result = None;
+                        jobs::shelf_compress(&self.link, path);
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Act::ShelfStripExif(id) => {
+                if self.st.shelf_busy.is_none() {
+                    if let Some(path) = self.st.shelf.iter().find(|it| it.id == id).and_then(|it| it.path.clone()) {
+                        self.st.shelf_busy = Some("Stripping EXIF...".into());
+                        self.st.shelf_result = None;
+                        jobs::shelf_strip_exif(&self.link, path);
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Act::ShelfZipAll => {
+                if self.st.shelf_busy.is_none() {
+                    let paths: Vec<std::path::PathBuf> = self.st.shelf.iter().filter_map(|it| it.path.clone()).collect();
+                    if !paths.is_empty() {
+                        self.st.shelf_busy = Some("Creating ZIP archive...".into());
+                        self.st.shelf_result = None;
+                        jobs::shelf_zip(&self.link, paths);
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Act::TransferOpen(id) => {
+                let target = self
+                    .st
+                    .transfers
+                    .iter()
+                    .find(|t| t.id == id)
+                    .or_else(|| self.st.completed_transfer.as_ref().map(|(t, _)| t).filter(|t| t.id == id))
+                    .and_then(|t| t.path.clone());
+                let open_path = if let Some(p) = target.filter(|p| p.exists()) {
+                    p.to_string_lossy().to_string()
+                } else {
+                    std::env::var("USERPROFILE")
+                        .map(|u| format!("{u}\\Downloads"))
+                        .unwrap_or_else(|_| "shell:Downloads".into())
+                };
+                self.st.completed_transfer = None;
+                self.dirty |= topic::PILL;
+                self.act(Act::Url(open_path), at);
+            }
+            Act::TransferReveal(id) => {
+                let target = self
+                    .st
+                    .transfers
+                    .iter()
+                    .find(|t| t.id == id)
+                    .or_else(|| self.st.completed_transfer.as_ref().map(|(t, _)| t).filter(|t| t.id == id))
+                    .and_then(|t| t.path.clone());
+                if let Some(p) = target {
+                    self.act(Act::Reveal(p.to_string_lossy().to_string()), at);
+                } else if let Ok(u) = std::env::var("USERPROFILE") {
+                    self.act(Act::Url(format!("{u}\\Downloads")), at);
+                }
+                self.st.completed_transfer = None;
+                self.dirty |= topic::PILL;
+            }
+            Act::TransferDismiss => {
+                self.st.completed_transfer = None;
+                self.st.transfers.clear();
+                self.dirty |= topic::PILL;
+            }
+            Act::CaffeineSet(mins) => {
+                self.set_caffeine(mins);
+            }
+            Act::UsbRefresh => {
+                self.st.usb_locked = None;
+                jobs::usb_list(&self.link);
+                self.dirty |= topic::VIEW;
+            }
+            Act::UsbEject(letter) => {
+                if self.st.usb_ejecting.is_none() {
+                    self.st.usb_ejecting = Some(letter);
+                    self.st.usb_locked = None;
+                    jobs::usb_eject(&self.link, letter);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::BundleExport => {
+                let json = lumo_core::bundle::export_bundle(&self.st.cfg);
+                jobs::bundle_export(&self.link, json);
+            }
+            Act::BundleImport => {
+                jobs::bundle_import(&self.link, self.st.cfg.clone());
+            }
             Act::UndoDelete => self.perform_undo(),
             Act::UndoDismiss => self.dismiss_undo(),
             Act::TodoDone(i) => {
@@ -2682,47 +2795,57 @@ impl App {
             Act::SetPanelStyle(panel_key, style) => {
                 self.set(|c| c.look.set_panel_style(&panel_key, style));
             }
-            Act::ApplyWallpaperPreset(preset) => {
-                let accent = self
-                    .st
-                    .cfg
-                    .look
-                    .wallpaper
-                    .color
-                    .as_deref()
-                    .and_then(lumo_core::color::Color::parse)
-                    .or(Some(self.st.pal.accent));
-                let preset_id = preset.id().to_string();
-                self.set(|c| c.look.wallpaper.preset = Some(preset_id));
-                let link = self.link.clone();
-                util::thread("wall-apply", move || {
-                    let _ = wallpaper::backup_original_wallpaper();
-                    let _ = wallpaper::apply_preset(preset, accent);
-                    link.send(crate::jobs::Msg::WallpaperRestored(wallpaper::has_original_wallpaper()));
+            Act::WallSelect(preset) => {
+                self.set(|c| {
+                    c.look.wallpaper.preset = preset;
+                    if preset == lumo_core::config::WallpaperPreset::System {
+                        c.look.wallpaper.live = false;
+                    }
                 });
-            }
-            Act::SetWallpaperAccent(hex) => {
-                let clean = hex.filter(|s| !s.is_empty() && lumo_core::color::Color::parse(s).is_some());
-                let accent = clean.as_deref().and_then(lumo_core::color::Color::parse).or(Some(self.st.pal.accent));
-                let active_preset = self.st.cfg.look.wallpaper.preset.as_deref().and_then(wallpaper::Preset::from_id);
-                // Evict stale procedural previews so Settings -> Wallpaper immediately re-renders with the new accent.
-                self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::WALL_PRESET));
-                self.set(|c| c.look.wallpaper.color = clean);
-                if let Some(preset) = active_preset {
+                if let Some(scene) = crate::ui::wall_scene_for(preset) {
+                    if self.st.cfg.look.wallpaper.live {
+                        self.sync_live_wallpaper();
+                    } else {
+                        self.destroy_live_wallpaper();
+                        let (w, h) = self.screens.first().map_or((1920, 1080), |s| (s.m.w.max(640) as u32, s.m.h.max(360) as u32));
+                        jobs::apply_static_wall(&self.link, scene, w, h);
+                    }
+                } else {
+                    self.destroy_live_wallpaper();
                     let link = self.link.clone();
-                    util::thread("wall-recolor", move || {
-                        let _ = wallpaper::apply_preset(preset, accent);
+                    util::thread("wall-restore", move || {
+                        let _ = wallpaper::restore_original_wallpaper();
                         link.send(crate::jobs::Msg::WallpaperRestored(wallpaper::has_original_wallpaper()));
                     });
                 }
             }
-            Act::RestoreWallpaper => {
-                self.set(|c| c.look.wallpaper.preset = None);
-                let link = self.link.clone();
-                util::thread("wall-restore", move || {
-                    let _ = wallpaper::restore_original_wallpaper();
-                    link.send(crate::jobs::Msg::WallpaperRestored(wallpaper::has_original_wallpaper()));
+            Act::WallToggleLive => {
+                self.set(|c| {
+                    c.look.wallpaper.live ^= true;
+                    if c.look.wallpaper.live && !c.look.wallpaper.preset.is_scene() {
+                        c.look.wallpaper.preset = lumo_core::config::WallpaperPreset::ObsidianSilk;
+                    }
                 });
+                if self.st.cfg.look.wallpaper.live {
+                    self.sync_live_wallpaper();
+                } else {
+                    self.destroy_live_wallpaper();
+                    if let Some(scene) = crate::ui::wall_scene_for(self.st.cfg.look.wallpaper.preset) {
+                        let (w, h) = self.screens.first().map_or((1920, 1080), |s| (s.m.w.max(640) as u32, s.m.h.max(360) as u32));
+                        jobs::apply_static_wall(&self.link, scene, w, h);
+                    }
+                }
+            }
+            Act::WallSetSpeed(speed) => {
+                let s = speed.clamp(lumo_core::config::WallpaperCfg::LIVE_SPEED_MIN, lumo_core::config::WallpaperCfg::LIVE_SPEED_MAX);
+                self.set(|c| c.look.wallpaper.live_speed = s);
+                if self.st.cfg.look.wallpaper.live {
+                    self.sync_live_wallpaper();
+                }
+            }
+            Act::WallTogglePauseCovered => {
+                self.set(|c| c.look.wallpaper.pause_when_covered ^= true);
+                self.update_live_wallpaper_pause();
             }
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {

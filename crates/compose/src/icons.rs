@@ -104,6 +104,14 @@ pub mod glyph {
     pub const UNPIN: char = '\u{E77A}';
     pub const CURSOR_PTR: char = '\u{F226}';
     pub const PENCIL: char = '\u{E70F}';
+    // Lumo v0.9.0 Caffeine, USB Eject, File Shelf Ops, Bundles & Live Transfers Coolicons v5 additions
+    pub const COFFEE: char = '\u{F24F}';
+    pub const USB_DRIVE: char = '\u{F250}';
+    pub const EJECT: char = '\u{F251}';
+    pub const ARCHIVE_ZIP: char = '\u{F252}';
+    pub const IMAGE_FX: char = '\u{F253}';
+    pub const BUNDLE_IO: char = '\u{F254}';
+    pub const TRANSFER: char = '\u{F255}';
 }
 
 /// Supported email providers for crisp multi-color vector brand emblems (`draw_provider_badge`).
@@ -823,6 +831,34 @@ const CI_SWIPE_HINT: &[Op] = &[
 const CI_HAND_POINTER: &[Op] = &[
     Op::Stroke("M9 13V5C9 3.89543 9.89543 3 11 3C12.10457 3 13 3.89543 13 5V10C13 8.89543 13.89543 8 15 8C16.10457 8 17 8.89543 17 10V11C17 9.89543 17.89543 9 19 9C20.10457 9 21 9.89543 21 11V16C21 18.76142 18.76142 21 16 21H12C11.35971 21 10.64029 20.64029 10 20L4 14C2 12 5 9 7 11L9 13ZM13 10V13M17 11V13"),
 ];
+/// Official Coolicons v5 `line/round/coffee.svg` (Caffeine keep-awake toggle)
+const CI_COFFEE: &[Op] = &[
+    Op::Stroke("M3 13V11C3 9.89543 3.89543 9 5 9H15C16.10457 9 17 9.89543 17 11V13C17 16.86599 13.86599 20 10 20C6.13401 20 3 16.86599 3 13ZM17 10H19C20.10457 10 21 10.89543 21 12C21 13.10457 20.10457 14 19 14H17M7 4L6 6M11 4L10 6M15 4L14 6"),
+];
+/// Official Coolicons v5 `line/round/usb.svg` (Removable USB drive)
+const CI_USB_DRIVE: &[Op] = &[
+    Op::Stroke("M9 6L12 3L15 6M12 3V17M8 12L12 16L16 12M4 12C4 13.10457 4.89543 14 6 14C7.10457 14 8 13.10457 8 12C8 10.89543 7.10457 10 6 10C4.89543 10 4 10.89543 4 12ZM16 11C16 10.44772 16.44772 10 17 10H19C19.55228 10 20 10.44772 20 11V13C20 13.55228 19.55228 14 19 14H17C16.44772 14 16 13.55228 16 13ZM10 19C10 20.10457 10.89543 21 12 21C13.10457 21 14 20.10457 14 19C14 17.89543 13.10457 17 12 17C10.89543 17 10 17.89543 10 19Z"),
+];
+/// Official Coolicons v5 `line/round/eject.svg` (Safe-eject drive)
+const CI_EJECT: &[Op] = &[
+    Op::Stroke("M5.50385 11.3359L9.50385 5.3359C10.69132 3.5547 13.30868 3.5547 14.49615 5.3359L18.49615 11.3359C19.82526 13.32956 18.39609 16 16 16L8 16C5.60391 16 4.17474 13.32956 5.50385 11.3359ZM5 20H19"),
+];
+/// Official Coolicons v5 `line/round/file-archive.svg` (Zip archive creation)
+const CI_ARCHIVE_ZIP: &[Op] = &[
+    Op::Stroke("M13 3H9C6.79086 3 5 4.79086 5 7V21M19 9V17C19 19.20914 17.20914 21 15 21M13 3L19 9M13 3V7C13 8.10457 13.89543 9 15 9H19M10 6H10.01M8 8H8.01M10 10H10.01M8 12H8.01M10 16C11.10457 16 12 16.89543 12 18V20C12 20.55228 11.55228 21 11 21H9C8.44772 21 8 20.55228 8 20V18C8 16.89543 8.89543 16 10 16Z"),
+];
+/// Official Coolicons v5 `line/round/image-sparkle.svg` (Shelf image convert/compress/strip EXIF)
+const CI_IMAGE_FX: &[Op] = &[
+    Op::Stroke("M3 7C3 4.79086 4.79086 3 7 3H17C19.20914 3 21 4.79086 21 7V17C21 19.20914 19.20914 21 17 21H7C4.79086 21 3 19.20914 3 17ZM3 17L4 16C5.65685 14.34315 8.34315 14.34315 10 16L15 21M14 6C14 8 16 10 18 10C16 10 14 12 14 14C14 12 12 10 10 10C12 10 14 8 14 6Z"),
+];
+/// Official Coolicons v5 `line/round/box-export.svg` (.lumo setup export/import bundle)
+const CI_BUNDLE_IO: &[Op] = &[
+    Op::Stroke("M21 12V7.68736C21 6.92625 20.568 6.23111 19.88556 5.8941L16.5 4.22222M16.5 4.22222L12.88556 2.43731C12.32736 2.16166 11.67264 2.16166 11.11444 2.43731L4.11444 5.8941C3.432 6.23111 3 6.92625 3 7.68736V16.31264C3 17.07375 3.432 17.76889 4.11444 18.1059L10.20674 21.11444C11.03278 21.52236 12 20.92128 12 20V10.88889M3.3199 6.6024L12 10.8889L20.6801 6.6024M18 21L21 18L18 15M21 18H15"),
+];
+/// Official Coolicons v5 `line/round/arrow-down-to-line.svg` (Live downloads & file transfers)
+const CI_TRANSFER: &[Op] = &[
+    Op::Stroke("M8 12L12 16L16 12M12 16V4M6 20H18"),
+];
 
 /// All glyphs supported natively by Coolicons vector rendering (verified by `parts.rs` pixel tests).
 pub const ALL_GLYPHS: &[char] = &[
@@ -1044,6 +1080,14 @@ pub const ALL_GLYPHS: &[char] = &[
     glyph::UNGROUP,
     glyph::SWIPE_HINT,
     glyph::HAND_POINTER,
+    // Lumo v0.9.0 Caffeine, USB Eject, File Shelf Ops, Bundles & Live Transfers Coolicons v5 additions
+    glyph::COFFEE,
+    glyph::USB_DRIVE,
+    glyph::EJECT,
+    glyph::ARCHIVE_ZIP,
+    glyph::IMAGE_FX,
+    glyph::BUNDLE_IO,
+    glyph::TRANSFER,
 ];
 
 /// Draw a rounded Coolicons 24×24 vector icon centred in `a`. Returns `true` if handled.
@@ -1258,6 +1302,14 @@ pub fn draw(p: &Painter, glyph: char, a: Rect, size: f32, col: Color) -> bool {
         glyph::UNGROUP => render_ops(p, CI_UNGROUP, ox, oy, u, sw, col),
         glyph::SWIPE_HINT => render_ops(p, CI_SWIPE_HINT, ox, oy, u, sw, col),
         glyph::HAND_POINTER => render_ops(p, CI_HAND_POINTER, ox, oy, u, sw, col),
+        // Lumo v0.9.0 Caffeine, USB Eject, File Shelf Ops, Bundles & Live Transfers Coolicons v5 additions
+        glyph::COFFEE => render_ops(p, CI_COFFEE, ox, oy, u, sw, col),
+        glyph::USB_DRIVE => render_ops(p, CI_USB_DRIVE, ox, oy, u, sw, col),
+        glyph::EJECT => render_ops(p, CI_EJECT, ox, oy, u, sw, col),
+        glyph::ARCHIVE_ZIP => render_ops(p, CI_ARCHIVE_ZIP, ox, oy, u, sw, col),
+        glyph::IMAGE_FX => render_ops(p, CI_IMAGE_FX, ox, oy, u, sw, col),
+        glyph::BUNDLE_IO => render_ops(p, CI_BUNDLE_IO, ox, oy, u, sw, col),
+        glyph::TRANSFER => render_ops(p, CI_TRANSFER, ox, oy, u, sw, col),
         _ => return false,
     }
     true

@@ -53,7 +53,7 @@ pub fn look_meta(l: PanelLook) -> (&'static str, &'static str) {
 
 fn mid_block_height(st: &State) -> f32 {
     if st.mixer {
-        (28.0 + session_height(st)).clamp(108.0, 236.0)
+        (28.0 + session_height(st)).clamp(108.0, 268.0)
     } else if st.cfg.look.panel_look == PanelLook::Smooth {
         196.0
     } else {
@@ -85,18 +85,28 @@ fn brightness_never_controls_a_different_screen() {
     assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
+fn caffeine_usb_extra_height(st: &State) -> f32 {
+    if st.cfg.look.panel_look != PanelLook::Smooth || st.mixer {
+        return 0.0;
+    }
+    let caf_h = if st.caffeine.active { 76.0 } else { 44.0 };
+    let usb_h = if st.usb_drives.is_empty() { 0.0 } else { 42.0 };
+    caf_h + 8.0 + usb_h
+}
+
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             let mid = mid_block_height(st);
+            let extra = caffeine_usb_extra_height(st);
             match st.cfg.look.panel_look {
                 PanelLook::Glow => PAD * 2.0 + 146.0 + 10.0 + 2.0 * 54.0 + 6.0 + 10.0 + mid + 10.0 + 38.0,
                 PanelLook::Pebbles => PAD * 2.0 + 78.0 + 10.0 + if st.mixer { mid } else { 148.0 } + 10.0 + 68.0 + 10.0 + 38.0,
                 PanelLook::Poster => PAD * 2.0 + sliders * 64.0 + 8.0 + 2.0 * 52.0 + 6.0 + 10.0 + mid + 10.0 + 38.0,
                 PanelLook::Ink => PAD * 2.0 + 58.0 + 10.0 + 4.0 * 32.0 + 10.0 + sliders * 34.0 + 12.0 + mid + 10.0 + 38.0,
                 PanelLook::Graphite => PAD * 2.0 + 74.0 + 10.0 + sliders * 50.0 + 10.0 + mid + 10.0 + 38.0,
-                PanelLook::Smooth => PAD * 2.0 + 34.0 + 10.0 + 2.0 * 56.0 + 8.0 + 12.0 + mid + 12.0 + sliders * 54.0 + 6.0 + 38.0,
+                PanelLook::Smooth => PAD * 2.0 + 34.0 + 10.0 + 2.0 * 56.0 + 8.0 + 12.0 + mid + 12.0 + extra + sliders * 54.0 + 6.0 + 38.0,
             }
         }
         Quick::Look => 644.0,
@@ -383,13 +393,22 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
     a.cut_top(12.0);
 
     // Clean 2×4 quick-toggle grid OR smoothly-resized Volume Mixer when st.mixer is active.
-    // Reserve space for the sliders below so Volume & Brightness + Power NEVER clip on short displays.
+    // Reserve space for Caffeine, optional USB Safe-Eject, and sliders below so nothing clips!
     let has_bright = brightness(st, ui.ctx).is_some();
+    let extra = caffeine_usb_extra_height(st);
     let sliders_need = if has_bright { 46.0 + 8.0 + 46.0 + 8.0 } else { 46.0 + 8.0 };
-    let mid_h = mid_block_height(st).min((a.h - sliders_need - 10.0).max(96.0));
+    let mid_h = mid_block_height(st).min((a.h - sliders_need - extra - 10.0).max(96.0));
     tiles_or_mixer(ui, a.cut_top(mid_h));
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
+
+    // Sleek Keep Awake (Caffeine) card + optional compact USB Safe-Eject row.
+    if !st.mixer {
+        draw_caffeine_card(ui, a);
+        if !st.usb_drives.is_empty() {
+            draw_quick_usb_bar(ui, a);
+        }
+    }
 
     // Thick white-fill capsule sliders (46 DIP) with trailing rounded action buttons.
     let vol = if st.sound.muted { 0.0 } else { st.sound.volume };
@@ -414,6 +433,103 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
             Some((g::POWER_BATTERY, tr("Power"), Act::Open(What::Quick(Quick::Power)), false)),
         );
     }
+}
+
+fn draw_caffeine_card(ui: &mut Ui, a: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let active = st.caffeine.active;
+    let h = if active { 76.0 } else { 44.0 };
+    let card = a.cut_top(h);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    ui.card(card);
+
+    let mut inner = card.inset(12.0, 7.0);
+    let mut top = inner.cut_top(30.0);
+    let next_act = if active { Act::CaffeineSet(None) } else { Act::CaffeineSet(Some(0)) };
+
+    // Full top-row click spot FIRST, toggle switch visually right-aligned.
+    ui.spot(rect(card.x, card.y, card.w, 44.0), tr("Keep awake"), c.card_radius, next_act).role = Role::Toggle(active);
+
+    let tog = top.cut_right(42.0).center(40.0, 22.0);
+    ui.p.toggle_switch(tog, active, &c, true);
+    top.cut_right(8.0);
+
+    let ic = top.cut_left(22.0);
+    ui.p.icon(g::COFFEE, ic, 16.5, if active { c.warn } else { c.dim });
+    top.cut_left(8.0);
+
+    let status = if active {
+        if st.caffeine.label.is_empty() { tr("Until closed").to_string() } else { st.caffeine.label.clone() }
+    } else {
+        tr("Off").to_string()
+    };
+    let sw = ui.p.measure(&status, 11.4, 600).ceil() + 6.0;
+    ui.right(&status, top.cut_right(sw.min(top.w * 0.45)), 11.4, 600, if active { c.warn } else { c.dim });
+    top.cut_right(6.0);
+    ui.text(tr("Keep awake"), top, 13.0, 700, c.text);
+
+    if active {
+        inner.cut_top(6.0);
+        let mut row = inner.cut_top(24.0);
+        let off_lbl = tr("Off");
+        let off_w = (ui.p.measure(off_lbl, 11.0, 700).ceil() + 18.0).clamp(54.0, 110.0);
+        let off_cell = row.cut_left(off_w);
+        row.cut_left(5.0);
+        let rest = row.columns(4, 5.0);
+        let cells = [off_cell, rest[0], rest[1], rest[2], rest[3]];
+        let opts: [(&str, Option<u32>); 5] = [
+            (off_lbl, None),
+            ("30m", Some(30)),
+            ("1h", Some(60)),
+            ("2h", Some(120)),
+            ("∞", Some(0)),
+        ];
+        for ((lbl, mins), cell) in opts.into_iter().zip(cells) {
+            let sel = match mins {
+                None => false,
+                Some(0) => st.caffeine.until.is_none(),
+                Some(m) => {
+                    st.caffeine.label.contains(&format!("{m}m"))
+                        || (m == 60 && st.caffeine.label.contains("1h"))
+                        || (m == 120 && st.caffeine.label.contains("2h"))
+                }
+            };
+            ui.p.fill(cell, 11.0, if sel { c.warn } else { c.well });
+            ui.center(lbl, cell, 11.0, 700, if sel { ink_on(c.warn) } else { c.dim });
+            ui.spot(cell, lbl, 11.0, Act::CaffeineSet(mins)).role = Role::Radio(sel);
+        }
+    }
+}
+
+fn draw_quick_usb_bar(ui: &mut Ui, a: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let Some(drv) = st.usb_drives.first() else { return };
+    let bar = a.cut_top(34.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    ui.card(bar);
+    let mut inner = bar.inset(12.0, 0.0);
+    let eject_lbl = tr("Eject");
+    let ew = (ui.p.measure(eject_lbl, 11.4, 700).ceil() + 40.0).max(74.0);
+    let eb = inner.cut_right(ew).center(ew, 24.0);
+    ui.p.fill(eb, 12.0, c.raised);
+    ui.p.stroke(eb, 12.0, 1.0, c.line);
+    let mut ei = eb.inset(8.0, 0.0);
+    ui.p.icon(g::EJECT, ei.cut_left(13.0), 12.0, c.text);
+    ei.cut_left(4.0);
+    ui.text(eject_lbl, ei, 11.4, 700, c.text);
+    ui.spot(eb, eject_lbl, 12.0, Act::UsbEject(drv.letter));
+    inner.cut_right(8.0);
+
+    ui.p.icon(g::USB_DRIVE, inner.cut_left(18.0), 15.0, c.accent);
+    inner.cut_left(7.0);
+    let name = if drv.label.is_empty() {
+        format!("{}:", drv.letter)
+    } else {
+        format!("{} ({}:)", drv.label, drv.letter)
+    };
+    ui.text(&super::ai::fit_line(ui, &name, inner.w, 12.2, 600), inner, 12.2, 600, c.text);
 }
 
 fn main_glow(ui: &mut Ui, a: &mut Rect) {

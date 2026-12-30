@@ -942,6 +942,30 @@ pub enum Act {
     ShelfRemove(u64),
     /// Clear all items from the File Shelf (arms 4.5s `UndoToast`).
     ShelfClear,
+    /// Convert a Shelf image item (`id`) to PNG, JPG, or WebP via native Windows WIC.
+    ShelfConvertImage(u64, os::shelf_ops::ImageFormat),
+    /// Resize & compress a Shelf image item (`id`, max 1920px, quality 0.82) via native Windows WIC.
+    ShelfCompressImage(u64),
+    /// Strip all EXIF/GPS/camera metadata from a Shelf image item (`id`).
+    ShelfStripExif(u64),
+    /// Compress all file items currently on the File Shelf into one `.zip` archive added right back to the Shelf.
+    ShelfZipAll,
+    /// Open a completed/active transfer file (or Downloads folder if still in progress).
+    TransferOpen(String),
+    /// Reveal a transfer file in Windows Explorer.
+    TransferReveal(String),
+    /// Dismiss the live/completed transfer pill notification immediately.
+    TransferDismiss,
+    /// Set Caffeine (Keep Awake): `None` = Off, `Some(0)` = Until closed, `Some(mins)` = timed minutes.
+    CaffeineSet(Option<u32>),
+    /// Re-scan connected removable USB drives off the UI thread.
+    UsbRefresh,
+    /// Safely lock, dismount, and eject removable drive `letter` (or inspect locking apps via Restart Manager).
+    UsbEject(char),
+    /// Open native Windows SaveFileDialog and export a privacy-sanitized `.lumo` setup bundle.
+    BundleExport,
+    /// Open native Windows OpenFileDialog and import a `.lumo` setup bundle (preserving connected accounts).
+    BundleImport,
     /// Restore the items captured in the active 4.5s `UndoToast` (`Ctrl+Z` or Undo pill button).
     UndoDelete,
     /// Dismiss the active `UndoToast` immediately without restoring.
@@ -1007,12 +1031,14 @@ pub enum Act {
     SelectSettingsPanel(String),
     /// Set a per-panel visual style override (`Settings -> Panels`).
     SetPanelStyle(String, PanelStyle),
-    /// Render and apply a native procedural desktop wallpaper preset (`Settings -> Wallpaper`).
-    ApplyWallpaperPreset(os::wallpaper::Preset),
-    /// Set procedural wallpaper accent color override (`None` = Auto / follows Theme accent) and re-render if a preset is active.
-    SetWallpaperAccent(Option<String>),
-    /// Restore the user's pre-Smooth desktop wallpaper (`"Put it back"`).
-    RestoreWallpaper,
+    /// Select a curated flagship studio wallpaper scene (`WallpaperPreset::System` restores Windows' wallpaper).
+    WallSelect(lumo_core::config::WallpaperPreset),
+    /// Toggle Lumo's 60Hz DirectComposition GPU live wallpaper mode on/off.
+    WallToggleLive,
+    /// Set live GPU wallpaper motion speed multiplier (`0.4..=2.0`).
+    WallSetSpeed(f32),
+    /// Toggle auto-pausing the GPU live wallpaper at 0% CPU/GPU whenever a window/game covers the desktop.
+    WallTogglePauseCovered,
     Autostart(bool),
     Claude(Claude),
     /// Ask for a new version now.
@@ -1139,6 +1165,7 @@ pub enum IconRef {
     /// Decoded inline `cid:` or lazily fetched remote image inside an open Mail message.
     MailImage(String),
     /// Lazily rendered procedural wallpaper preview thumbnail (`"horizon"`, `"dunes"`, etc.).
+    #[allow(dead_code)]
     WallPreset(String),
 }
 
@@ -1656,6 +1683,15 @@ impl UndoToast {
     }
 }
 
+/// Live Caffeine (Keep Awake) runtime state (`st.caffeine`).
+#[derive(Clone, Debug, Default)]
+pub struct CaffeineState {
+    pub active: bool,
+    pub until: Option<Instant>,
+    #[allow(dead_code)]
+    pub label: String,
+}
+
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
@@ -1673,6 +1709,8 @@ pub enum Pill {
     Toast,
     Shot,
     Code,
+    /// Live browser download or Explorer file-copy progress (or 6s completion pill).
+    Transfer,
     /// Live call or gaming party indicator with elapsed timer and voice waveform.
     Call,
     Timer,
@@ -1840,6 +1878,27 @@ pub struct State {
     pub drag_over_shelf: bool,
     /// Lazy on-demand shell icon cache for File Shelf items (cleared & trimmed when shelf empties).
     pub shelf_icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
+    /// Active Shelf Quick Action job label (`Some("Compressing...")`) driving `WavyBar` inside `What::Shelf`.
+    pub shelf_busy: Option<String>,
+    /// Brief emerald result pill inside `What::Shelf` (e.g. `"Saved 68% · 412 KB"`, auto-clears after 3.5s).
+    pub shelf_result: Option<(String, Instant)>,
+    /// Live browser downloads and Explorer file copies (`TransferWatcher` — 0% idle CPU).
+    pub transfers: Vec<os::downloads::LiveTransfer>,
+    /// Recently completed transfer shown on the center pill for 6 seconds with Open/Reveal actions.
+    pub completed_transfer: Option<(os::downloads::LiveTransfer, Instant)>,
+    /// Connected Bluetooth device battery snapshot (`BtBatteryTracker`).
+    pub bt_batteries: Vec<os::bt_battery::BtBatteryInfo>,
+    /// Caffeine (Keep Awake) runtime state.
+    pub caffeine: CaffeineState,
+    /// Connected removable USB drives (refreshed on `WM_DEVICECHANGE` & when Disk/Quick opens).
+    pub usb_drives: Vec<os::usb::RemovableDrive>,
+    /// Removable drive letter currently being safely ejected on a background thread.
+    pub usb_ejecting: Option<char>,
+    /// Last blocked USB eject result `(drive_letter, locking_apps)` for 1-click `End task`.
+    pub usb_locked: Option<(char, Vec<os::usb::LockingApp>)>,
+    /// Recorded `Island::Apps`-local DIP icon rectangles for each `BarGroup` (`group_id -> rect`)
+    /// so `What::BarGroup` morphs with liquid-gooey stretch directly out of & back into its exact icon!
+    pub group_icon_rects: RefCell<HashMap<String, Rect>>,
     /// Active 4.5-second delete Undo state (`Ctrl+Z` / `Pill::Undo`).
     pub undo: Option<UndoToast>,
     pub screen: ScreenTime,
@@ -2105,6 +2164,16 @@ impl State {
             shelf_next_id: 1,
             drag_over_shelf: false,
             shelf_icons: RefCell::new(HashMap::new()),
+            shelf_busy: None,
+            shelf_result: None,
+            transfers: Vec::new(),
+            completed_transfer: None,
+            bt_batteries: Vec::new(),
+            caffeine: CaffeineState::default(),
+            usb_drives: Vec::new(),
+            usb_ejecting: None,
+            usb_locked: None,
+            group_icon_rects: RefCell::new(HashMap::new()),
             undo: None,
             screen: Default::default(),
             accounts: vec![],
@@ -2744,6 +2813,20 @@ impl State {
         }
         email.split('@').next().unwrap_or(email).to_string()
     }
+    /// Returns the live transfer to display in `Pill::Transfer` (active download/copy first, else recent completion within 6s).
+    pub fn active_transfer(&self) -> Option<&os::downloads::LiveTransfer> {
+        if let Some(t) = self.transfers.first() {
+            return Some(t);
+        }
+        let now = Instant::now();
+        self.completed_transfer.as_ref().filter(|(_, until)| *until > now).map(|(t, _)| t)
+    }
+    /// Returns the active Shelf Quick Action confirmation message if still within its 3.5s display window.
+    #[allow(dead_code)]
+    pub fn active_shelf_result(&self) -> Option<&str> {
+        let now = Instant::now();
+        self.shelf_result.as_ref().filter(|(_, until)| *until > now).map(|(s, _)| s.as_str())
+    }
     /// What Pill 2 (the center Date pill) shows at rest.
     /// Live calls, screen recordings, and music live in the dedicated adjacent `Island::Activity` pill,
     /// and screenshots + non-`InPill` notifications ALWAYS live in their own screen-anchored `What::Toast` card.
@@ -2769,6 +2852,8 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
+        } else if self.cfg.alerts.live_transfers && self.active_transfer().is_some() {
+            Pill::Transfer
         } else if self.timer.is_some() {
             Pill::Timer
         } else if !self.shelf.is_empty() {

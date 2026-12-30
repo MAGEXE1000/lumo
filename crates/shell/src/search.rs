@@ -122,13 +122,16 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known + utility));
         }
     }
-    let commands: [(&'static str, char, Act); 24] = [
+    let next_caffeine = if st.caffeine.active { None } else { Some(0) };
+    let commands: [(&'static str, char, Act); 26] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Accounts", g::USER_PLUS, Act::OpenAccounts(AccountsTab::Ai)),
         ("AI Hub", g::SPARKLES, Act::OpenAi),
         ("Passwords", g::SHIELD_CHECK, Act::OpenVault),
         ("Bitwarden", g::SHIELD_CHECK, Act::OpenVault),
         ("Proton Pass", g::SHIELD_CHECK, Act::OpenVault),
+        ("Caffeine", g::COFFEE, Act::CaffeineSet(next_caffeine)),
+        ("Keep awake", g::COFFEE, Act::CaffeineSet(next_caffeine)),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
         ("Restart", g::RESTART, Act::Session(Session::Restart)),

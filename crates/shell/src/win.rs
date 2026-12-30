@@ -57,6 +57,8 @@ pub enum Ev {
     /// The screen went on or off, or the session was locked or unlocked.
     Visible(bool),
     Power,
+    /// A USB drive, Bluetooth radio, or PnP hardware device arrived or left (`WM_DEVICECHANGE`).
+    DeviceChange,
     Explorer,
     /// Explorer reported that appbar positions changed (`ABN_POSCHANGED`).
     Strip,
@@ -204,8 +206,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_SYSCOMMAND => return LRESULT(0),
             WM_CLOSE => {
-                // Synchronously restore the Windows taskbar & system cursors before signaling clean exit so Task Manager
-                // "End task" never escalates to TerminateProcess or leaves the taskbar/cursors altered!
+                // Synchronously restore the Windows taskbar, Caffeine execution state & system cursors before
+                // signaling clean exit so Task Manager "End task" never leaves system state altered!
+                lumo_platform::caffeine::release_if_awake();
                 lumo_platform::cursors::restore_if_custom();
                 lumo_platform::taskbar::restore();
                 push(Ev::Call(Call::Quit));
@@ -273,11 +276,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
                 _ => {}
             },
+            WM_DEVICECHANGE => push(Ev::DeviceChange),
             WM_QUERYENDSESSION => {
                 push(Ev::Ending);
                 return LRESULT(1);
             }
             WM_ENDSESSION if w.0 != 0 => {
+                lumo_platform::caffeine::release_if_awake();
                 lumo_platform::cursors::restore_if_custom();
                 lumo_platform::taskbar::give_back(std::time::Duration::from_secs(2));
             }
@@ -383,6 +388,29 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
         Ok((id(show), id(input)))
+    }
+}
+/// Create a borderless, zero-input DirectComposition child window parented to desktop `WorkerW`
+/// for hosting Lumo's 60Hz GPU `LiveWallpaper` (`< 2.5 MB` RAM, 0% CPU loop).
+pub fn wallpaper_host(parent: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let h = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            CLASS,
+            w!("LumoLiveWallpaper"),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            Some(parent),
+            None,
+            Some(hi.into()),
+            None,
+        )?;
+        let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+        Ok(id(h))
     }
 }
 /// Move and resize a window without activating or redrawing it.

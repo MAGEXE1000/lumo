@@ -29,21 +29,21 @@ const CCH_RM_MAX_SVC_NAME: usize = 63;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct RmUniqueProcess {
-    dw_process_id: u32,
-    process_start_time: FILETIME,
+pub(crate) struct RmUniqueProcess {
+    pub(crate) dw_process_id: u32,
+    pub(crate) process_start_time: FILETIME,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RmProcessInfo {
-    process: RmUniqueProcess,
-    str_app_name: [u16; CCH_RM_MAX_APP_NAME + 1],
-    str_service_short_name: [u16; CCH_RM_MAX_SVC_NAME + 1],
-    application_type: u32,
-    app_status: u32,
-    ts_session_id: u32,
-    b_restartable: i32,
+pub(crate) struct RmProcessInfo {
+    pub(crate) process: RmUniqueProcess,
+    pub(crate) str_app_name: [u16; CCH_RM_MAX_APP_NAME + 1],
+    pub(crate) str_service_short_name: [u16; CCH_RM_MAX_SVC_NAME + 1],
+    pub(crate) application_type: u32,
+    pub(crate) app_status: u32,
+    pub(crate) ts_session_id: u32,
+    pub(crate) b_restartable: i32,
 }
 
 impl Default for RmProcessInfo {
@@ -54,8 +54,8 @@ impl Default for RmProcessInfo {
 
 #[link(name = "rstrtmgr", kind = "raw-dylib")]
 extern "system" {
-    fn RmStartSession(session_handle: *mut u32, session_flags: u32, session_key: *mut u16) -> u32;
-    fn RmRegisterResources(
+    pub(crate) fn RmStartSession(session_handle: *mut u32, session_flags: u32, session_key: *mut u16) -> u32;
+    pub(crate) fn RmRegisterResources(
         session_handle: u32,
         n_files: u32,
         rgs_file_names: *const *const u16,
@@ -64,14 +64,14 @@ extern "system" {
         n_services: u32,
         rgs_service_names: *const *const u16,
     ) -> u32;
-    fn RmGetList(
+    pub(crate) fn RmGetList(
         session_handle: u32,
         pn_proc_info_needed: *mut u32,
         pn_proc_info: *mut u32,
         rg_affected_apps: *mut RmProcessInfo,
         lpdw_reboot_reasons: *mut u32,
     ) -> u32;
-    fn RmEndSession(session_handle: u32) -> u32;
+    pub(crate) fn RmEndSession(session_handle: u32) -> u32;
 }
 
 // ---------------------------------------------------------------------------

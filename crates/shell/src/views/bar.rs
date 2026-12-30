@@ -193,6 +193,10 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
             },
             Pill::Undo => (tr("Undo").into(), Act::UndoDelete),
+            Pill::Transfer => {
+                let t = st.active_transfer()?;
+                (t.name.clone(), Act::TransferOpen(t.id.clone()))
+            }
             Pill::Shelf => (tr("File Shelf").into(), Act::OpenShelf),
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
@@ -624,6 +628,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(8.0);
                 f.icon(g::HEADPHONES, 17.5, c.text);
             }
+            if st.caffeine.active {
+                f.gap(8.0);
+                f.icon(g::COFFEE, 16.5, c.warn);
+            }
             if let Some(b) = &st.battery {
                 f.gap(10.0);
                 let low = b.percent <= 15 && !b.plugged;
@@ -946,8 +954,14 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                     let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
                     let box_s = (icon + 5.0).clamp(24.0, hit_h - 6.0);
                     let box_r = rect(r.cx() - box_s / 2.0, r.cy() - box_s / 2.0 - 1.0, box_s, box_s);
+                    st.group_icon_rects.borrow_mut().insert(gid.clone(), box_r);
                     ui.p.fill(box_r, 8.0, if any_active { active_tile } else { c.well });
-                    ui.p.stroke(box_r, 8.0, if drop_here { 1.6 } else { 1.0 }, if drop_here { c.accent } else { c.line });
+                    ui.p.stroke(
+                        box_r,
+                        8.0,
+                        if drop_here { 1.5 } else { 1.0 },
+                        if drop_here { c.accent } else { c.line },
+                    );
                     // Crisp 2×2 mini-icon grid inside the folder tile.
                     let pad = 3.0;
                     let gap = 2.0;
@@ -1280,6 +1294,91 @@ fn pill(f: &mut Flow, st: &State) {
                 ui.spot(b, tr("Dismiss"), close_s * 0.5, Act::UndoDismiss).tip = Some(tr("Dismiss").into());
             });
             f.gap(8.0);
+        }
+        Pill::Transfer => {
+            let Some(t) = st.active_transfer().cloned() else { return };
+            let name = t.name.clone();
+            let path_s = t.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            if t.completed {
+                let open_lbl = tr("Open");
+                let open_tw = f.sh.measure(open_lbl, 11.4, 700, None).0.ceil();
+                let open_w = (open_tw + 20.0).max(52.0);
+                let btn_h = (f.h - 16.0).clamp(22.0, 26.0);
+                let nw = f.sh.measure(&name, 12.2, 700, None).0.ceil().clamp(58.0, 144.0) + 2.0;
+
+                f.gap(12.0);
+                f.add(20.0, |ui, r| {
+                    let dot = r.center(20.0, 20.0);
+                    ui.p.circle(dot.cx(), dot.cy(), 10.0, c.good.alpha(if c.dark { 0.20 } else { 0.14 }));
+                    ui.p.icon(g::CHECK, dot, 11.5, c.good);
+                });
+                f.gap(8.0);
+                f.add(nw, |ui, r| {
+                    ui.text(&super::ai::fit_line(ui, &name, r.w, 12.2, 700), r, 12.2, 700, c.text);
+                });
+                f.gap(9.0);
+                if !path_s.is_empty() {
+                    let p_open = path_s.clone();
+                    f.add(open_w, |ui, r| {
+                        let b = r.center(open_w, btn_h);
+                        ui.p.fill(b, btn_h * 0.5, c.good);
+                        ui.center(open_lbl, b, 11.4, 700, ink_on(c.good));
+                        ui.spot(b, open_lbl, btn_h * 0.5, Act::TransferOpen(p_open.clone()));
+                    });
+                    f.gap(5.0);
+                    let p_rev = path_s.clone();
+                    f.add(btn_h, |ui, r| {
+                        let b = r.center(btn_h, btn_h);
+                        ui.p.circle(b.cx(), b.cy(), btn_h * 0.5, c.track);
+                        ui.p.icon(g::FOLDER, b, 12.5, c.text);
+                        ui.spot(b, tr("Show in folder"), btn_h * 0.5, Act::TransferReveal(p_rev.clone()))
+                            .tip = Some(tr("Show in folder").into());
+                    });
+                    f.gap(5.0);
+                }
+                f.add(btn_h, |ui, r| {
+                    let b = r.center(btn_h, btn_h);
+                    ui.p.circle(b.cx(), b.cy(), btn_h * 0.5, c.track);
+                    ui.p.icon(g::CLOSE, b, 11.5, c.dim);
+                    ui.spot(b, tr("Dismiss"), btn_h * 0.5, Act::TransferDismiss)
+                        .tip = Some(tr("Dismiss").into());
+                });
+                f.gap(8.0);
+            } else {
+                let speed_lbl = if t.speed_bps >= 1_048_576 {
+                    format!("{:.1} MB/s", t.speed_bps as f64 / 1_048_576.0)
+                } else if t.speed_bps >= 1024 {
+                    format!("{} KB/s", t.speed_bps / 1024)
+                } else if let Some(p) = t.pct {
+                    format!("{}%", (p * 100.0).round() as u32)
+                } else {
+                    tr("Downloading").to_string()
+                };
+                let pct_txt = t.pct.map(|p| format!("{}%", (p * 100.0).round() as u32));
+                let meta_lbl = match &pct_txt {
+                    Some(p) if t.speed_bps >= 1024 => format!("{p} · {speed_lbl}"),
+                    _ => speed_lbl,
+                };
+                let nw = f.sh.measure(&name, 12.0, 700, None).0.ceil().clamp(72.0, 142.0);
+                let mw = f.sh.measure(&meta_lbl, 11.0, 600, None).0.ceil() + 4.0;
+                let col_w = (nw + 8.0 + mw).clamp(156.0, 224.0);
+                let prog = t.pct.unwrap_or(-1.0);
+                let id_key = format!("bar:xfer:{}", t.id);
+
+                f.gap(12.0);
+                f.icon(g::TRANSFER, 15.5, c.accent);
+                f.gap(8.0);
+                f.add(col_w, |ui, r| {
+                    let top_r = rect(r.x, r.y + 4.0, r.w, 17.0);
+                    let m_w = ui.p.measure(&meta_lbl, 11.0, 600).ceil() + 4.0;
+                    let name_w = (top_r.w - m_w - 6.0).max(40.0);
+                    ui.text(&super::ai::fit_line(ui, &name, name_w, 12.0, 700), rect(top_r.x, top_r.y, name_w, top_r.h), 12.0, 700, c.text);
+                    ui.right(&meta_lbl, rect(top_r.right() - m_w, top_r.y, m_w, top_r.h), 11.0, 600, c.dim);
+                    let wave_r = rect(r.x, r.bottom() - 15.0, r.w, 11.0);
+                    ui.wavy_progress(id_key.clone(), wave_r, prog, c.accent, c.track, true);
+                });
+                f.gap(12.0);
+            }
         }
         Pill::Shelf => {
             if st.drag_over_shelf {

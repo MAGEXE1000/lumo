@@ -639,6 +639,36 @@ pub fn group_merge_pop(v: &Visual, spring: Option<Spring>) -> Result<()> {
     scale(v, Some(1.10), 1.0, Some(s), Duration::ZERO)
 }
 
+/// Liquid-gooey elastic morph opening a taskbar app group popup straight out of its exact
+/// icon rectangle `from_icon_px` inside `Island::Apps` into `to_card_px`:
+/// - Concentric corner radius (`11 DIP -> 20 DIP`),
+/// - Asymmetric squash-and-stretch elastic spring (`Scale.X` slightly leads `Scale.Y` with
+///   `Spring { omega: 20.5, zeta: 0.58 }` -> organic liquid stretch into the card!),
+/// - 0% idle GPU/CPU once settled and crisp instant/fade fallback when `reduced == true`.
+pub fn group_morph_in(
+    glass: &Glass,
+    from_icon_px: Rect,
+    to_card_px: Rect,
+    scale_dpi: f32,
+    reduced: bool,
+) -> Result<()> {
+    glass.group_morph_in_impl(from_icon_px, to_card_px, scale_dpi, reduced)
+}
+
+/// Liquid-gooey elastic reverse morph contracting a taskbar app group popup `from_card_px`
+/// smoothly back into its exact group icon rectangle `to_icon_px` inside `Island::Apps`
+/// (`20 DIP -> 11 DIP` concentric corners, smooth suction pullback, `glass.tick(now)` hides on
+/// completion with 0% idle GPU/CPU).
+pub fn group_morph_out(
+    glass: &Glass,
+    from_card_px: Rect,
+    to_icon_px: Rect,
+    scale_dpi: f32,
+    reduced: bool,
+) -> Result<()> {
+    glass.group_morph_out_impl(from_card_px, to_icon_px, scale_dpi, reduced)
+}
+
 /// Smooth GPU-composited vertical scroll helper (runs on DirectComposition's 60–120Hz thread with
 /// zero CPU stutter across mouse wheel notches and precision touchpad deltas).
 pub fn scroll_to(v: &Visual, y: f32, spring: Option<Spring>) -> Result<()> {

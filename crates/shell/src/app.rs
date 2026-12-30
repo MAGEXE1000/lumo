@@ -109,6 +109,10 @@ pub enum Tick {
     VoiceMeters,
     /// Smooth 60Hz dot-matrix storage division sweep ONLY while `What::Disk` is revealing (0% idle CPU).
     DiskReveal,
+    /// Scheduled Caffeine (Keep Awake) timer expiration (0% idle CPU).
+    Caffeine,
+    /// Gentle 60s Bluetooth battery poll ONLY when `cfg.alerts.bt_battery_alerts` is enabled.
+    BtBattery,
 }
 
 struct TrayMenu {
@@ -307,6 +311,12 @@ pub struct App {
     pub(crate) note_tombstones: NoteTombstones,
     /// Brief deleted-clip re-capture guard against stray `WM_CLIPBOARDUPDATE` immediately after deletion.
     pub(crate) clip_delete_guard: crate::clips::ClipDeleteGuard,
+    /// Event-driven browser download & Explorer copy watcher (`0%` idle CPU; `None` when disabled).
+    transfer_watcher: Option<os::downloads::TransferWatcher>,
+    /// Shared Bluetooth battery tracker for Connect / LowBattery alerts.
+    bt_tracker: std::sync::Arc<std::sync::Mutex<os::bt_battery::BtBatteryTracker>>,
+    /// Active DirectComposition GPU Live Wallpaper host `(child_hwnd, LiveWallpaper)` (`< 2.5 MB` RAM, 0% CPU).
+    live_wall: Option<(isize, lumo_compose::LiveWallpaper)>,
     quit: bool,
 }
 
@@ -515,6 +525,9 @@ impl App {
             mail_otp_seeded: false,
             note_tombstones: NoteTombstones::default(),
             clip_delete_guard: crate::clips::ClipDeleteGuard::default(),
+            transfer_watcher: None,
+            bt_tracker: std::sync::Arc::new(std::sync::Mutex::new(os::bt_battery::BtBatteryTracker::new())),
+            live_wall: None,
             quit: false,
         };
         if !run.trial && !run.hands_off && a.st.cfg.look.window_anim {
@@ -550,6 +563,15 @@ impl App {
         power::watch_brightness(a.link.post(Msg::Brightness));
         // Load only fast taskbar pins at startup; full UWP/Win32 app catalog loads lazily when Start opens!
         jobs::pins(&a.link);
+        if !run.hands_off && a.st.cfg.alerts.live_transfers {
+            a.start_transfer_watcher();
+        }
+        if !run.hands_off && a.st.cfg.alerts.bt_battery_alerts {
+            a.after(Tick::BtBattery, 4_000);
+        }
+        if !run.hands_off && a.st.cfg.look.wallpaper.live {
+            a.sync_live_wallpaper();
+        }
         if a.needs_wallpaper() {
             a.wallpaper();
         }
@@ -817,7 +839,9 @@ impl App {
         let demo_rec_end = self.st.live_recording.as_ref().and_then(|c| c.demo_until);
         let bright_end = self.st.brightness_osd.map(|(_, t)| t);
         let app_vol_end = self.st.app_vol_osd.as_ref().map(|o| o.until);
-        let ends = [self.st.volume_until, app_vol_end, bright_end, undo_end, toast_end, self.st.code.as_ref().map(|c| c.until), code_collapse, self.st.shot.map(|s| s.until), demo_call_end, demo_rec_end];
+        let transfer_end = self.st.completed_transfer.as_ref().map(|(_, t)| *t);
+        let shelf_res_end = self.st.shelf_result.as_ref().map(|(_, t)| *t);
+        let ends = [self.st.volume_until, app_vol_end, bright_end, undo_end, toast_end, self.st.code.as_ref().map(|c| c.until), code_collapse, self.st.shot.map(|s| s.until), demo_call_end, demo_rec_end, transfer_end, shelf_res_end];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -889,6 +913,13 @@ impl App {
                 }
                 if self.st.undo.as_ref().is_some_and(|u| u.until <= now) {
                     self.expire_undo();
+                }
+                if self.st.completed_transfer.as_ref().is_some_and(|(_, t)| *t <= now) {
+                    self.st.completed_transfer = None;
+                }
+                if self.st.shelf_result.as_ref().is_some_and(|(_, t)| *t <= now) {
+                    self.st.shelf_result = None;
+                    self.dirty |= topic::VIEW;
                 }
                 if self.st.toast.as_ref().is_some_and(|t| !t.is_paused() && t.until <= now) {
                     self.advance_toast();
@@ -1200,6 +1231,17 @@ impl App {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Tick::Caffeine => {
+                if self.st.caffeine.active && self.st.caffeine.until.is_some_and(|t| t <= Instant::now()) {
+                    self.set_caffeine(None);
+                }
+            }
+            Tick::BtBattery => {
+                if self.st.cfg.alerts.bt_battery_alerts && !self.run.hands_off {
+                    jobs::bt_battery_poll(&self.link, std::sync::Arc::clone(&self.bt_tracker));
+                    self.after(Tick::BtBattery, 60_000);
+                }
+            }
         }
     }
 
@@ -1273,11 +1315,20 @@ impl App {
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.update_live_wallpaper_pause();
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => {
                 if self.power() {
                     self.refresh_power();
+                }
+            }
+            Ev::DeviceChange => {
+                if self.st.cfg.alerts.bt_battery_alerts && !self.run.hands_off {
+                    jobs::bt_battery_poll(&self.link, std::sync::Arc::clone(&self.bt_tracker));
+                }
+                if matches!(self.panel(), Some(What::Disk | What::Quick(_))) || !self.st.usb_drives.is_empty() {
+                    jobs::usb_list(&self.link);
                 }
             }
             Ev::Explorer => {
@@ -2167,6 +2218,113 @@ impl App {
                 }
                 self.dirty |= topic::WALL | topic::VIEW;
             }
+            Msg::Transfers(list) => {
+                let now = Instant::now();
+                let mut active = Vec::new();
+                for t in list {
+                    if t.completed {
+                        st.completed_transfer = Some((t, now + Duration::from_secs(6)));
+                    } else {
+                        active.push(t);
+                    }
+                }
+                st.transfers = active;
+                self.dirty |= topic::PILL | topic::VIEW;
+            }
+            Msg::BtBattery(devs, events) => {
+                st.bt_batteries = devs;
+                if st.cfg.alerts.bt_battery_alerts && !self.quiet() && !self.game {
+                    for ev in events {
+                        match ev {
+                            os::bt_battery::BtBatteryEvent::Connected(dev) => {
+                                let body = format!("Connected · {}%", dev.pct);
+                                self.say(&dev.name, &body);
+                            }
+                            os::bt_battery::BtBatteryEvent::LowBattery(dev) => {
+                                let body = format!("Low battery · {}%", dev.pct);
+                                self.say(&dev.name, &body);
+                            }
+                        }
+                    }
+                }
+                self.dirty |= topic::NET | topic::VIEW;
+            }
+            Msg::ShelfOpDone { path, message, ok } => {
+                st.shelf_busy = None;
+                let now = Instant::now();
+                let added = if ok {
+                    let has_path = path.is_some();
+                    if let Some(p) = path {
+                        st.shelf_add_paths(vec![p], now);
+                    }
+                    st.shelf_result = Some((message, now + Duration::from_millis(3500)));
+                    has_path
+                } else {
+                    self.say(tr("That did not work"), &message);
+                    false
+                };
+                if added {
+                    let mon = self.here();
+                    if let Some(screen) = self.screens.iter().find(|s| s.m.id == mon) {
+                        screen.absorb_pulse(Island::Pill, self.motion);
+                    }
+                }
+                self.dirty |= topic::PILL | topic::LISTS | topic::VIEW;
+            }
+            Msg::UsbDrives(drives) => {
+                st.usb_drives = drives;
+                if let Some((letter, _)) = &st.usb_locked {
+                    if !st.usb_drives.iter().any(|d| d.letter == *letter) {
+                        st.usb_locked = None;
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::UsbEjectDone(letter, res) => {
+                st.usb_ejecting = None;
+                match res {
+                    os::usb::EjectResult::Ejected => {
+                        st.usb_locked = None;
+                        self.say("Safe to remove", &format!("Drive ({letter}:) can be unplugged"));
+                        jobs::usb_list(&self.link);
+                    }
+                    os::usb::EjectResult::LockedBy(apps) => {
+                        st.usb_locked = Some((letter, apps));
+                    }
+                    os::usb::EjectResult::Failed(err) => {
+                        self.say(tr("That did not work"), &err);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::BundleExported(res) => match res {
+                Ok(path) => {
+                    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    self.say("Setup exported", &name);
+                }
+                Err(e) => self.say(tr("That did not work"), &e),
+            },
+            Msg::BundleImported(Some(res)) => match res {
+                Ok(new_cfg) => {
+                    self.set(|c| *c = *new_cfg);
+                    self.sync_custom_shortcuts();
+                    if self.st.cfg.look.wallpaper.live {
+                        self.sync_live_wallpaper();
+                    } else {
+                        self.destroy_live_wallpaper();
+                    }
+                    if !self.run.hands_off {
+                        let pack = os::cursors::CursorPack::from_core(self.st.cfg.cursors.style);
+                        let prob = self.st.cfg.cursors.cursor_problem;
+                        util::thread("cursors-import", move || {
+                            let _ = os::cursors::apply_cursor_pack(pack, prob);
+                        });
+                    }
+                    self.say("Setup imported", "Your accounts were preserved");
+                }
+                Err(e) => self.say(tr("That did not work"), &e),
+            },
+            Msg::BundleImported(None) => {}
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
@@ -2743,6 +2901,7 @@ impl App {
             self.close(false);
         }
         self.aside();
+        self.update_live_wallpaper_pause();
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
@@ -3075,7 +3234,9 @@ impl App {
                 self.st.disk_clean_result = None;
                 self.st.disk_clean_progress = 0.0;
                 self.st.disk_clean_label.clear();
+                self.st.usb_locked = None;
                 self.animate_disk_reveal();
+                jobs::usb_list(&self.link);
                 if self.st.disk_breakdown.is_none() || !self.st.disk_loading {
                     self.st.disk_loading = true;
                     jobs::disk_scan_all(&self.link, false);
@@ -3180,6 +3341,7 @@ impl App {
                 self.send_power(power::Pick::Refresh);
                 self.send_light(power::Cmd::Refresh);
                 jobs::night_light(&self.link);
+                jobs::usb_list(&self.link);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
@@ -3943,6 +4105,23 @@ impl App {
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
         }
+        if was.alerts.live_transfers != now.alerts.live_transfers {
+            if now.alerts.live_transfers && !self.run.hands_off {
+                self.start_transfer_watcher();
+            } else {
+                self.transfer_watcher = None;
+                self.st.transfers.clear();
+                self.st.completed_transfer = None;
+                self.dirty |= topic::PILL;
+            }
+        }
+        if was.alerts.bt_battery_alerts != now.alerts.bt_battery_alerts {
+            if now.alerts.bt_battery_alerts && !self.run.hands_off {
+                self.after(Tick::BtBattery, 0);
+            } else {
+                self.cancel(Tick::BtBattery);
+            }
+        }
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);
         }
@@ -4162,12 +4341,113 @@ impl App {
         self.screens[idx].animate_window(shot.as_deref(), app_icon.as_deref(), bg, win_rect, icon_rect, opening, self.motion).is_some()
     }
 
+    pub fn start_transfer_watcher(&mut self) {
+        if self.transfer_watcher.is_some() || self.run.hands_off {
+            return;
+        }
+        let link = self.link.clone();
+        self.transfer_watcher = Some(os::downloads::TransferWatcher::start(move |list| {
+            link.send(Msg::Transfers(list));
+        }));
+    }
+
+    /// Enable or disable Caffeine (Keep Awake): `None` = Off, `Some(0)` = Until closed, `Some(mins)` = timed.
+    pub fn set_caffeine(&mut self, mins: Option<u32>) {
+        self.cancel(Tick::Caffeine);
+        match mins {
+            None => {
+                os::caffeine::set_awake(false);
+                self.st.caffeine = CaffeineState::default();
+            }
+            Some(0) => {
+                let on = os::caffeine::set_awake(true);
+                self.st.caffeine = CaffeineState {
+                    active: on,
+                    until: None,
+                    label: if on { "Until closed".into() } else { String::new() },
+                };
+            }
+            Some(m) => {
+                let on = os::caffeine::set_awake(true);
+                let dur = Duration::from_secs(m as u64 * 60);
+                let until = Instant::now() + dur;
+                let label = if m >= 60 && m % 60 == 0 {
+                    format!("{}h", m / 60)
+                } else {
+                    format!("{m}m")
+                };
+                self.st.caffeine = CaffeineState { active: on, until: on.then_some(until), label };
+                if on {
+                    self.at(Tick::Caffeine, until);
+                }
+            }
+        }
+        self.dirty |= topic::VIEW | topic::PILL;
+    }
+
+    /// Mount, update, or tear down Lumo's 60Hz DirectComposition GPU Live Wallpaper behind desktop icons.
+    pub fn sync_live_wallpaper(&mut self) {
+        let scene = crate::ui::wall_scene_for(self.st.cfg.look.wallpaper.preset);
+        if !self.st.cfg.look.wallpaper.live || scene.is_none() || self.run.hands_off {
+            self.destroy_live_wallpaper();
+            return;
+        }
+        let Some(scene) = scene else { return };
+        let speed = self.st.cfg.look.wallpaper.live_speed;
+        let (w, h) = self.screens.first().map_or((1920, 1080), |s| (s.m.w.max(640), s.m.h.max(360)));
+        if let Some((host_h, lw)) = self.live_wall.as_mut() {
+            if lw.scene() != scene || (lw.speed() - speed).abs() > 0.01 {
+                let _ = lw.set_scene(scene, speed);
+            }
+            win::place(*host_h, 0, 0, w, h);
+            let _ = lw.resize(w as f32, h as f32);
+        } else if let Some(worker_w) = os::wallpaper::find_desktop_worker_w() {
+            if let Ok(host_h) = win::wallpaper_host(worker_w, 0, 0, w, h) {
+                match lumo_compose::LiveWallpaper::new(&self.gfx, util::hwnd(host_h), scene, speed) {
+                    Ok(lw) => {
+                        self.live_wall = Some((host_h, lw));
+                    }
+                    Err(_) => {
+                        win::destroy(host_h);
+                    }
+                }
+            }
+        }
+        self.update_live_wallpaper_pause();
+    }
+
+    pub fn destroy_live_wallpaper(&mut self) {
+        if let Some((host_h, mut lw)) = self.live_wall.take() {
+            lw.destroy();
+            drop(lw);
+            win::destroy(host_h);
+            util::trim_memory();
+        }
+    }
+
+    pub fn update_live_wallpaper_pause(&mut self) {
+        let Some((_, lw)) = self.live_wall.as_mut() else { return };
+        let covered_by_max = self.st.cfg.look.wallpaper.pause_when_covered
+            && (self.game
+                || !self.covered.is_empty()
+                || self.st.wins.iter().any(|w| {
+                    !w.minimized && unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(util::hwnd(w.hwnd)).as_bool() }
+                }));
+        let want_pause = !self.visible || covered_by_max;
+        if lw.is_paused() != want_pause {
+            let _ = lw.set_paused(want_pause);
+        }
+    }
+
     pub fn quit(&mut self) {
         self.quit = true;
     }
     fn leave(&mut self) {
         self.screen_time();
         self.save_sync();
+        self.destroy_live_wallpaper();
+        self.transfer_watcher = None;
+        os::caffeine::release_if_awake();
         os::mail::close_sessions();
         os::cursors::restore_if_custom();
         if let Some(prev) = self.prev_min_anim.take() {

@@ -4,10 +4,13 @@ use crate::util::take;
 use lumo_core::color::Color;
 use std::path::PathBuf;
 use windows::core::*;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, FindWindowW, SendMessageTimeoutW, SystemParametersInfoW,
+    SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
+};
 
 fn desktop() -> Result<IDesktopWallpaper> {
     unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }
@@ -538,6 +541,75 @@ pub fn apply_preset(preset: Preset, accent: Option<Color>) -> Option<PathBuf> {
     }
     image::save_png(&path, &px).ok()?;
     set(&path.to_string_lossy()).then_some(path)
+}
+
+/// Locate the Windows desktop `WorkerW` host window positioned behind `SHELLDLL_DefView` (the
+/// desktop icons) so a DirectComposition live wallpaper can render behind desktop icons cleanly!
+pub fn find_desktop_worker_w() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).ok()?;
+        let mut _res = 0usize;
+        // Ask Explorer to spawn/ensure the desktop WorkerW split layer behind SHELLDLL_DefView.
+        let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0x0000_000D), LPARAM(0x0000_0001), SMTO_NORMAL, 1000, Some(&mut _res));
+
+        let mut worker: HWND = HWND::default();
+        unsafe extern "system" fn enum_cb(top: HWND, lparam: LPARAM) -> BOOL {
+            unsafe {
+                if FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None).is_ok() {
+                    if let Ok(next_worker) = FindWindowExW(None, Some(top), w!("WorkerW"), None) {
+                        *(lparam.0 as *mut HWND) = next_worker;
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+        }
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut worker as *mut HWND as isize));
+        if !worker.0.is_null() {
+            return Some(worker);
+        }
+        // Windows 11 24H2+ fallback: WorkerW can sit as a direct child of Progman behind SHELLDLL_DefView.
+        if let Ok(child) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
+            if !child.0.is_null() {
+                return Some(child);
+            }
+        }
+        None
+    }
+}
+
+/// Encode straight 32-bit RGBA pixels (`rgba.len() == w * h * 4`) to a crisp PNG inside
+/// `%LOCALAPPDATA%\Lumo\wallpapers\<name>.png`, back up the user's original desktop wallpaper,
+/// and apply it as the active Windows desktop wallpaper via `SystemParametersInfoW`.
+pub fn save_rgba_as_wallpaper(rgba: &[u8], w: u32, h: u32, name: &str) -> std::result::Result<PathBuf, String> {
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w == 0 || h == 0 || rgba.len() < expected {
+        return Err("Invalid RGBA wallpaper buffer dimensions".into());
+    }
+    let _ = backup_original_wallpaper();
+    let dir = crate::util::data_dir().join("wallpapers");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create wallpapers dir: {e}"))?;
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+        .collect();
+    let stem = if clean.is_empty() { "lumo-wall".to_string() } else { clean };
+    let path = dir.join(format!("{stem}.png"));
+
+    // Convert RGBA -> premultiplied BGRA expected by `image::save_png`.
+    let mut bgra = Vec::with_capacity(expected);
+    for px in rgba[..expected].as_chunks::<4>().0 {
+        let a = px[3] as u32;
+        bgra.push(((px[2] as u32 * a) / 255) as u8);
+        bgra.push(((px[1] as u32 * a) / 255) as u8);
+        bgra.push(((px[0] as u32 * a) / 255) as u8);
+        bgra.push(px[3]);
+    }
+    image::save_png(&path, &Pixels { w, h, bgra }).map_err(|e| format!("Could not encode PNG wallpaper: {e}"))?;
+    if !set(&path.to_string_lossy()) {
+        return Err("Windows rejected SPI_SETDESKWALLPAPER".into());
+    }
+    Ok(path)
 }
 
 /// Pictures to choose from: next to the current one, in Pictures\Wallpapers, and the ones that come with Windows.

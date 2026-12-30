@@ -3,13 +3,39 @@
 use crate::state::*;
 #[allow(unused_imports)]
 pub use lumo_compose::{
-    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, draw_soft_pulse_ring, draw_storage_dot_matrix, Brand, Entrance, MailBrand, MatrixSegment,
+    brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, draw_mail_hero_stack, draw_provider_badge, draw_soft_pulse_ring, draw_storage_dot_matrix, draw_wall_preview, Brand, Entrance, MailBrand, MatrixSegment, WallScene,
 };
 use lumo_compose::{Align, Bitmap, Painter, TextStyle, Thumb};
 use lumo_core::color::{rgb, Color, Palette};
-use lumo_core::config::StartIcon;
+use lumo_core::config::{StartIcon, WallpaperPreset};
 use lumo_core::{rect, Rect};
 use std::rc::Rc;
+
+/// Map a saved `WallpaperPreset` to its flagship `WallScene` (`None` for `System`).
+pub const fn wall_scene_for(preset: WallpaperPreset) -> Option<WallScene> {
+    match preset {
+        WallpaperPreset::System => None,
+        WallpaperPreset::ObsidianSilk => Some(WallScene::ObsidianSilk),
+        WallpaperPreset::NorthernAurora => Some(WallScene::NorthernAurora),
+        WallpaperPreset::AlpineTwilight => Some(WallScene::AlpineTwilight),
+        WallpaperPreset::AmberHorizon => Some(WallScene::AmberHorizon),
+        WallpaperPreset::DeepCaustics => Some(WallScene::DeepCaustics),
+        WallpaperPreset::CelestialMesh => Some(WallScene::CelestialMesh),
+    }
+}
+
+/// Map a flagship `WallScene` back to its `WallpaperPreset`.
+#[allow(dead_code)]
+pub const fn preset_for_wall_scene(scene: WallScene) -> WallpaperPreset {
+    match scene {
+        WallScene::ObsidianSilk => WallpaperPreset::ObsidianSilk,
+        WallScene::NorthernAurora => WallpaperPreset::NorthernAurora,
+        WallScene::AlpineTwilight => WallpaperPreset::AlpineTwilight,
+        WallScene::AmberHorizon => WallpaperPreset::AmberHorizon,
+        WallScene::DeepCaustics => WallpaperPreset::DeepCaustics,
+        WallScene::CelestialMesh => WallpaperPreset::CelestialMesh,
+    }
+}
 
 #[allow(dead_code)]
 pub mod g {
@@ -157,6 +183,14 @@ pub mod g {
     pub const ARCHIVE: char = cg::ARCHIVE;
     pub const STAR: char = cg::STAR;
     pub const EYE: char = cg::EYE;
+    // Rounded Coolicons v5 glyphs (verified in `lumo_compose::icons::glyph`).
+    pub const COFFEE: char = cg::COFFEE;
+    pub const USB_DRIVE: char = cg::USB_DRIVE;
+    pub const EJECT: char = cg::EJECT;
+    pub const ARCHIVE_ZIP: char = cg::ARCHIVE_ZIP;
+    pub const IMAGE_FX: char = cg::IMAGE_FX;
+    pub const BUNDLE_IO: char = cg::BUNDLE_IO;
+    pub const TRANSFER: char = cg::TRANSFER;
     // Rounded Coolicons v4 glyphs for Personalize & Music (verified in `lumo_compose::icons::glyph`).
     pub const GALLERY: char = cg::GALLERY;
     pub const WALLPAPER: char = cg::WALLPAPER;

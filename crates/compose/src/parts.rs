@@ -2764,6 +2764,18 @@ mod tests {
         g.menu_close((500.0, 400.0), 12.0, m.menu_close(), m.morph_lag(), m.menu_out()).unwrap();
         assert!(!g.visible() && g.leaving());
 
+        // Gooey taskbar app group morph (elastic stretch out of icon rect + reverse pull back into icon).
+        let grp_icon = rect(910.0, 1026.0, 38.0, 38.0);
+        let grp_card = rect(820.0, 860.0, 220.0, 148.0);
+        play::group_morph_in(&g, grp_icon, grp_card, 1.5, false).unwrap();
+        assert!(g.visible() && !g.leaving());
+        play::group_morph_out(&g, grp_card, grp_icon, 1.5, false).unwrap();
+        assert!(!g.visible() && g.leaving());
+        play::group_morph_in(&g, grp_icon, grp_card, 1.5, true).unwrap();
+        assert!(g.visible());
+        play::group_morph_out(&g, grp_card, grp_icon, 1.5, true).unwrap();
+        assert!(!g.visible() && g.leaving());
+
         // Authentic multi-color vector Mail provider logos & hero stack all render non-empty crisp pixels.
         for &brand in crate::icons::MailBrand::ALL {
             let px = gfx.offscreen(48, 48, 1.0, |p| {
@@ -2915,7 +2927,7 @@ mod tests {
         }
 
         // EVERY rounded Coolicons vector icon in the entire catalog renders crisp non-empty pixels.
-        assert!(crate::icons::ALL_GLYPHS.len() >= 206);
+        assert!(crate::icons::ALL_GLYPHS.len() >= 213);
         for &ch in crate::icons::ALL_GLYPHS {
             let px = gfx.offscreen(32, 32, 1.0, |p| {
                 assert!(crate::icons::draw(p, ch, rect(0.0, 0.0, 32.0, 32.0), 20.0, Color::WHITE), "glyph U+{:04X}", ch as u32);

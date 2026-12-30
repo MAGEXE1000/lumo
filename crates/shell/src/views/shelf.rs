@@ -1,28 +1,53 @@
 //! Drag-and-drop File Shelf (`What::Shelf`): carry files, folders & links across Spaces and apps,
-//! drag single items or every held item straight out into File Explorer, Discord, browsers, or VS Code.
+//! convert/compress/strip-EXIF on images, zip all files in one click, and drag single items or
+//! everything straight out into Explorer, Discord, browsers, or VS Code.
 use crate::state::*;
 use crate::ui::*;
 use lumo_compose::{Align, TextStyle};
 use lumo_core::color::Color;
 use lumo_core::i18n::{plural, tr};
 use lumo_core::{rect, Rect};
+use lumo_platform::shelf_ops::{is_supported_image, ImageFormat};
 
-const W: f32 = 396.0;
+const W: f32 = 408.0;
 const PAD: f32 = 16.0;
 const HEAD_H: f32 = 36.0;
 const DROP_BANNER_H: f32 = 42.0;
+const STATUS_BANNER_H: f32 = 34.0;
 const ROW_H: f32 = 58.0;
+const IMG_ROW_H: f32 = 88.0;
 const ROW_GAP: f32 = 6.0;
 const FOOT_H: f32 = 42.0;
 const EMPTY_BODY_H: f32 = 176.0;
 
+fn is_image_item(item: &ShelfItem) -> bool {
+    !item.is_dir && item.path.as_deref().is_some_and(is_supported_image)
+}
+
+fn item_row_h(item: &ShelfItem) -> f32 {
+    if is_image_item(item) { IMG_ROW_H } else { ROW_H }
+}
+
+fn items_total_height(st: &State) -> f32 {
+    if st.shelf.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = st.shelf.iter().map(item_row_h).sum();
+    sum + ROW_GAP * st.shelf.len().saturating_sub(1) as f32 + 4.0
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let banner = if st.drag_over_shelf { DROP_BANNER_H + 10.0 } else { 0.0 };
-    let h = if st.shelf.is_empty() {
-        PAD + HEAD_H + 12.0 + banner + EMPTY_BODY_H + PAD
+    let status_h = if st.shelf_busy.is_some() || st.active_shelf_result().is_some() {
+        STATUS_BANNER_H + 10.0
     } else {
-        let rows_h = (st.shelf.len() as f32 * (ROW_H + ROW_GAP) - ROW_GAP).clamp(ROW_H, 316.0);
-        PAD + HEAD_H + 12.0 + banner + rows_h + 12.0 + FOOT_H + PAD
+        0.0
+    };
+    let h = if st.shelf.is_empty() {
+        PAD + HEAD_H + 12.0 + banner + status_h + EMPTY_BODY_H + PAD
+    } else {
+        let rows_h = items_total_height(st).clamp(ROW_H, 340.0);
+        PAD + HEAD_H + 12.0 + banner + status_h + rows_h + 12.0 + FOOT_H + PAD
     };
     (W.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
 }
@@ -73,6 +98,28 @@ pub fn draw(ui: &mut Ui) {
         ui.center(&cnt, pill, 11.0, 700, c.accent);
     }
 
+    // Live busy progress banner (WavyBar) OR emerald confirmation pill for 3.5s.
+    if let Some(busy) = &st.shelf_busy {
+        let bar = a.cut_top(STATUS_BANNER_H);
+        ui.section_break(a.y + 5.0);
+        a.cut_top(10.0);
+        ui.card(bar);
+        let mut bi = bar.inset(12.0, 5.0);
+        ui.text(&fit_single_line(ui, busy, bi.w, 11.4, 700), bi.cut_top(13.0), 11.4, 700, c.text);
+        bi.cut_top(2.0);
+        ui.wavy_progress("shelf:busy:wave", bi, -1.0, c.accent, c.track, true);
+    } else if let Some(msg) = st.active_shelf_result() {
+        let bar = a.cut_top(STATUS_BANNER_H);
+        ui.section_break(a.y + 5.0);
+        a.cut_top(10.0);
+        ui.p.fill(bar, 12.0, c.good.alpha(if c.dark { 0.18 } else { 0.12 }));
+        ui.p.stroke(bar, 12.0, 1.0, c.good.alpha(0.35));
+        let mut bi = bar.inset(12.0, 0.0);
+        ui.p.icon(g::CHECK, bi.cut_left(16.0), 13.5, c.good);
+        bi.cut_left(6.0);
+        ui.text(&fit_single_line(ui, msg, bi.w, 12.0, 700), bi, 12.0, 700, c.good);
+    }
+
     // Live drop-ready highlight banner when dragging external files over Lumo.
     if st.drag_over_shelf {
         let banner = a.cut_top(DROP_BANNER_H);
@@ -94,15 +141,31 @@ pub fn draw(ui: &mut Ui) {
         return;
     }
 
-    // Footer CTA: full-width primary accent pill `Drag all` with grip icon + count badge.
-    let foot = a.cut_bottom(FOOT_H);
+    // Footer CTA bar: primary `Drag all (N)` + compact `Zip all` pill when >= 1 local files exist.
+    let mut foot = a.cut_bottom(FOOT_H);
     ui.section_break(a.bottom() - 6.0);
     a.cut_bottom(12.0);
+    let has_local_files = st.shelf.iter().any(|i| i.path.is_some());
+    if has_local_files {
+        let zip_lbl = tr("Zip all");
+        let zip_tw = ui.p.measure(zip_lbl, 12.5, 700).ceil();
+        let zip_w = (16.0 + 6.0 + zip_tw + 26.0).clamp(92.0, (foot.w * 0.48).max(168.0));
+        let zip_r = foot.cut_right(zip_w);
+        foot.cut_right(8.0);
+        let zrad = (zip_r.h * 0.5).min(c.control_radius.max(13.0));
+        ui.p.fill(zip_r, zrad, c.card);
+        ui.p.stroke(zip_r, zrad, 1.0, c.line);
+        let inner_w = (16.0 + 6.0 + zip_tw).min(zip_r.w - 16.0);
+        let mut zi = zip_r.center(inner_w, 20.0);
+        ui.p.icon(g::ARCHIVE_ZIP, zi.cut_left(16.0), 15.0, c.text);
+        zi.cut_left(6.0);
+        ui.text(zip_lbl, zi, 12.5, 700, c.text);
+        ui.spot(zip_r, zip_lbl, zrad, Act::ShelfZipAll).tip = Some(zip_lbl.into());
+    }
     draw_drag_all_cta(ui, foot, st.shelf.len());
 
     // Scrollable body for all held shelf items.
-    let total_h = (st.shelf.len() as f32 * (ROW_H + ROW_GAP) - ROW_GAP + 4.0).max(a.h);
-    ui.out.body = Some((a, total_h));
+    ui.out.body = Some((a, items_total_height(st).max(a.h)));
 }
 
 fn draw_empty_drop_zone(ui: &mut Ui, r: Rect) {
@@ -167,23 +230,29 @@ pub fn body(ui: &mut Ui) {
     let mut a = ui.p.area();
     let rad = c.card_radius.clamp(12.0, 15.0);
 
-    for item in &st.shelf {
-        let slot = a.cut_top(ROW_H + ROW_GAP);
-        let card = rect(slot.x, slot.y, slot.w, ROW_H);
+    for (idx, item) in st.shelf.iter().enumerate() {
+        let h = item_row_h(item);
+        let slot = a.cut_top(h + ROW_GAP);
+        let card = rect(slot.x, slot.y, slot.w, h);
         draw_shelf_row(ui, card, rad, item);
+        if idx + 1 < st.shelf.len() {
+            ui.section_break(card.bottom() + ROW_GAP * 0.5);
+        }
     }
 }
 
 fn draw_shelf_row(ui: &mut Ui, card: Rect, rad: f32, item: &ShelfItem) {
     let (st, c) = (ui.st, ui.c);
+    let img_ops = is_image_item(item);
     ui.p.fill(card, rad, c.card);
     ui.p.stroke(card, rad, 1.0, c.line.alpha(if c.dark { 0.45 } else { 0.65 }));
 
-    // Primary full-card drag spot FIRST so nested Copy / Open / Remove spots emitted AFTER win `.rposition`!
+    // Primary full-card drag spot FIRST so nested Copy / Open / Remove & quick-action spots emitted AFTER win `.rposition`!
     let row_spot = ui.spot(card, &item.name, rad, Act::ShelfDragItem(item.id));
     row_spot.tip = Some(item.name.clone());
 
-    let mut r = card.inset(9.0, 8.0);
+    let mut box_r = card.inset(9.0, 8.0);
+    let mut r = if img_ops { box_r.cut_top(42.0) } else { box_r };
 
     // Subtle 6-dot drag-out grip handle.
     let grip = r.cut_left(14.0);
@@ -217,13 +286,49 @@ fn draw_shelf_row(ui: &mut Ui, card: Rect, rad: f32, item: &ShelfItem) {
     let name_line = fit_single_line(ui, &item.name, r.w, 13.4, 700);
     let meta_raw = format_meta(item);
     let meta_line = fit_single_line(ui, &meta_raw, r.w, 11.4, 500);
-    ui.text(&name_line, rect(r.x, r.y + 3.0, r.w, 19.0), 13.4, 700, c.text);
-    ui.text(&meta_line, rect(r.x, r.y + 22.0, r.w, 16.0), 11.4, 500, c.dim);
+    ui.text(&name_line, rect(r.x, r.y + 2.0, r.w, 19.0), 13.4, 700, c.text);
+    ui.text(&meta_line, rect(r.x, r.y + 21.0, r.w, 16.0), 11.4, 500, c.dim);
 
     // Action spots & crisp glyphs emitted AFTER row_spot for reliable 1st-click targeting.
     draw_row_action(ui, copy_r, g::COPY, tr("Copy"), c.dim, Act::ShelfCopy(item.id));
     draw_row_action(ui, open_r, g::EXTERNAL, tr("Open"), c.dim, Act::ShelfOpen(item.id));
     draw_row_action(ui, rem_r, g::CLOSE, tr("Remove"), c.dim, Act::ShelfRemove(item.id));
+
+    // Understated micro-action pills for supported images: 2 target formats + Compress + Strip EXIF.
+    if img_ops {
+        box_r.cut_top(6.0);
+        let ops_row = box_r.cut_top(24.0);
+        let ext_low = item.ext.to_ascii_lowercase();
+        let mut pills: Vec<(&str, Act)> = Vec::with_capacity(4);
+        let formats = [
+            ("png", "PNG", ImageFormat::Png),
+            ("jpg", "JPG", ImageFormat::Jpg),
+            ("webp", "WebP", ImageFormat::Webp),
+        ];
+        for (ext_k, lbl, fmt) in formats {
+            let matches_src = ext_low == ext_k || (ext_k == "jpg" && ext_low == "jpeg");
+            if !matches_src && pills.len() < 2 {
+                pills.push((lbl, Act::ShelfConvertImage(item.id, fmt)));
+            }
+        }
+        pills.push((tr("Compress"), Act::ShelfCompressImage(item.id)));
+        pills.push((tr("Strip EXIF"), Act::ShelfStripExif(item.id)));
+
+        let mut x = ops_row.x + 19.0;
+        for (lbl, act) in pills {
+            let rem = ops_row.right() - x;
+            let w = ui.p.measure(lbl, 10.6, 600).ceil() + 18.0;
+            if w > rem {
+                break;
+            }
+            let pr = rect(x, ops_row.y, w, 22.0);
+            ui.p.fill(pr, 11.0, c.raised);
+            ui.p.stroke(pr, 11.0, 1.0, c.line);
+            ui.center(lbl, pr, 10.6, 600, c.text);
+            ui.spot(pr, lbl, 11.0, act);
+            x += w + 5.0;
+        }
+    }
 }
 
 fn draw_row_action(ui: &mut Ui, r: Rect, glyph: char, label: &'static str, fg: Color, act: Act) {
@@ -325,7 +430,6 @@ mod tests {
         let gfx = lumo_compose::Gfx::new().unwrap();
         let ctx = Ctx { apps: 6, monitor: 0, w: 1366.0, h: 768.0 };
 
-        // 1. Empty shelf renders cleanly with zero overflow.
         let mut st = State::new(Default::default(), look);
         let (ew, eh) = size(&st, ctx);
         assert!(ew <= ctx.w && eh <= ctx.h);
@@ -338,7 +442,6 @@ mod tests {
         })
         .unwrap();
 
-        // 2. Populated shelf emits row drag spot FIRST and Copy/Open/Remove spots AFTER so `.rposition` wins!
         let now = std::time::Instant::now();
         st.shelf.push(ShelfItem {
             id: 11,
@@ -351,6 +454,17 @@ mod tests {
             ext: "pdf".into(),
             added_at: now,
         });
+        st.shelf.push(ShelfItem {
+            id: 12,
+            path: Some(std::path::PathBuf::from(r"C:\Users\Ada\Pictures\hero.png")),
+            url: None,
+            name: "hero.png".into(),
+            size: 1_240_000,
+            is_dir: false,
+            is_remote: false,
+            ext: "png".into(),
+            added_at: now,
+        });
         st.drag_over_shelf = true;
         let (pw, ph) = size(&st, ctx);
         assert!(pw <= ctx.w && ph <= ctx.h);
@@ -359,9 +473,10 @@ mod tests {
                 let mut ui = Ui::new(p, &st, ctx);
                 draw(&mut ui);
                 assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfDragAll)));
+                assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfZipAll)));
                 assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfClear)));
                 let (body_r, body_h) = ui.out.body.expect("populated shelf declares scrollable body");
-                assert!(body_h >= ROW_H);
+                assert!(body_h >= ROW_H + IMG_ROW_H);
                 p.inner(rect(body_r.x, body_r.y, body_r.w, body_h), |p| {
                     let mut bui = Ui::new(p, &st, ctx);
                     body(&mut bui);
@@ -370,6 +485,8 @@ mod tests {
                     let open_idx = bui.out.spots.iter().position(|s| matches!(s.act, Act::ShelfOpen(11))).expect("open spot");
                     let rem_idx = bui.out.spots.iter().position(|s| matches!(s.act, Act::ShelfRemove(11))).expect("remove spot");
                     assert!(drag_idx < copy_idx && drag_idx < open_idx && drag_idx < rem_idx);
+                    assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfCompressImage(12))));
+                    assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfStripExif(12))));
                 });
             })
         })

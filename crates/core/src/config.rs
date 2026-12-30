@@ -184,14 +184,124 @@ impl PanelStyle {
     }
 }
 
-/// Procedural desktop wallpaper settings (`Settings -> Wallpaper`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Curated studio desktop & GPU live wallpaper scenes (`Settings -> Wallpaper`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperPreset {
+    #[default]
+    System,
+    ObsidianSilk,
+    NorthernAurora,
+    AlpineTwilight,
+    AmberHorizon,
+    DeepCaustics,
+    CelestialMesh,
+}
+
+impl WallpaperPreset {
+    /// All presets including `System` (restore Windows' own wallpaper).
+    pub const ALL: &'static [WallpaperPreset] = &[
+        WallpaperPreset::System,
+        WallpaperPreset::ObsidianSilk,
+        WallpaperPreset::NorthernAurora,
+        WallpaperPreset::AlpineTwilight,
+        WallpaperPreset::AmberHorizon,
+        WallpaperPreset::DeepCaustics,
+        WallpaperPreset::CelestialMesh,
+    ];
+    /// The 6 curated flagship studio scenes (excludes `System`).
+    pub const SCENES: &'static [WallpaperPreset] = &[
+        WallpaperPreset::ObsidianSilk,
+        WallpaperPreset::NorthernAurora,
+        WallpaperPreset::AlpineTwilight,
+        WallpaperPreset::AmberHorizon,
+        WallpaperPreset::DeepCaustics,
+        WallpaperPreset::CelestialMesh,
+    ];
+    pub const fn id(self) -> &'static str {
+        match self {
+            WallpaperPreset::System => "system",
+            WallpaperPreset::ObsidianSilk => "obsidian-silk",
+            WallpaperPreset::NorthernAurora => "northern-aurora",
+            WallpaperPreset::AlpineTwilight => "alpine-twilight",
+            WallpaperPreset::AmberHorizon => "amber-horizon",
+            WallpaperPreset::DeepCaustics => "deep-caustics",
+            WallpaperPreset::CelestialMesh => "celestial-mesh",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            WallpaperPreset::System => "System",
+            WallpaperPreset::ObsidianSilk => "Obsidian Silk",
+            WallpaperPreset::NorthernAurora => "Northern Aurora",
+            WallpaperPreset::AlpineTwilight => "Alpine Twilight",
+            WallpaperPreset::AmberHorizon => "Amber Horizon",
+            WallpaperPreset::DeepCaustics => "Deep Caustics",
+            WallpaperPreset::CelestialMesh => "Celestial Mesh",
+        }
+    }
+    pub const fn is_scene(self) -> bool {
+        !matches!(self, WallpaperPreset::System)
+    }
+    /// Parse either a flagship preset ID or a legacy v0.8 preset name (`"horizon"`, `"dunes"`,
+    /// `"silk"`, `"pebbles"`, `"contours"`, `"aurora"`) cleanly without failing.
+    pub fn from_id(raw: &str) -> Self {
+        let norm: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "obsidiansilk" | "silk" => WallpaperPreset::ObsidianSilk,
+            "northernaurora" | "aurora" => WallpaperPreset::NorthernAurora,
+            "alpinetwilight" | "contours" => WallpaperPreset::AlpineTwilight,
+            "amberhorizon" | "horizon" | "dunes" => WallpaperPreset::AmberHorizon,
+            "deepcaustics" | "pebbles" => WallpaperPreset::DeepCaustics,
+            "celestialmesh" => WallpaperPreset::CelestialMesh,
+            _ => WallpaperPreset::System,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WallpaperPreset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.as_deref().map(Self::from_id).unwrap_or(WallpaperPreset::System))
+    }
+}
+
+/// Curated studio & 60Hz GPU live wallpaper settings (`Settings -> Wallpaper`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperCfg {
-    /// Active procedural preset ID (`"horizon"`, `"dunes"`, `"silk"`, `"pebbles"`, `"contours"`, `"aurora"`).
-    pub preset: Option<String>,
+    /// Active flagship wallpaper scene (`System` = keep Windows' own wallpaper).
+    pub preset: WallpaperPreset,
     /// Optional custom hex color override (`None` = Auto / follows active Theme accent).
     pub color: Option<String>,
+    /// Run Lumo's butter-smooth 60Hz DirectComposition GPU live wallpaper (`false` = static).
+    pub live: bool,
+    /// GPU live wallpaper motion speed multiplier (`0.4..=2.0`, default `1.0`).
+    pub live_speed: f32,
+    /// Pause GPU live wallpaper at 0% CPU/GPU whenever a maximized window or fullscreen game is active.
+    pub pause_when_covered: bool,
+}
+
+impl WallpaperCfg {
+    pub const LIVE_SPEED_MIN: f32 = 0.4;
+    pub const LIVE_SPEED_MAX: f32 = 2.0;
+}
+
+impl Default for WallpaperCfg {
+    fn default() -> Self {
+        Self {
+            preset: WallpaperPreset::System,
+            color: None,
+            live: false,
+            live_speed: 1.0,
+            pause_when_covered: true,
+        }
+    }
 }
 
 choice!(
@@ -1651,6 +1761,10 @@ pub struct Alerts {
     pub agents: Agents,
     /// Screenshots appear briefly to be copied or dragged somewhere.
     pub shots: bool,
+    /// Pop a clean banner when a Bluetooth device connects or drops to low battery (<= 15%).
+    pub bt_battery_alerts: bool,
+    /// Show live browser downloads and Explorer file copies in the Live Activity pill.
+    pub live_transfers: bool,
     pub muted: Vec<String>,
 }
 
@@ -2031,6 +2145,8 @@ impl Default for Alerts {
             seconds: 6,
             agents: Agents::Off,
             shots: true,
+            bt_battery_alerts: true,
+            live_transfers: true,
             muted: vec![],
         }
     }
@@ -2228,6 +2344,11 @@ impl Config {
         if self.look.wallpaper.color.as_deref().is_some_and(|s| !s.is_empty() && Color::parse(s).is_none()) {
             self.look.wallpaper.color = None;
         }
+        self.look.wallpaper.live_speed = if self.look.wallpaper.live_speed.is_finite() {
+            self.look.wallpaper.live_speed.clamp(WallpaperCfg::LIVE_SPEED_MIN, WallpaperCfg::LIVE_SPEED_MAX)
+        } else {
+            1.0
+        };
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         self.vault.lock_minutes = self.vault.lock_minutes.clamp(1, 120);
@@ -2544,7 +2665,13 @@ mod tests {
         c.look.music_style = MusicStyle::Vinyl;
         c.look.set_panel_style("day", PanelStyle::Pebbles);
         c.look.set_panel_style("music", PanelStyle::Ink);
-        c.look.wallpaper = WallpaperCfg { preset: Some("aurora".into()), color: Some("#34d399".into()) };
+        c.look.wallpaper = WallpaperCfg {
+            preset: WallpaperPreset::NorthernAurora,
+            color: Some("#34d399".into()),
+            live: true,
+            live_speed: 1.35,
+            pause_when_covered: false,
+        };
         c.look.set_theme(ThemePart::Everywhere, ColorTheme::Ocean);
         assert_eq!(c.look.color_theme, ColorTheme::Ocean);
         assert!(c.look.accent.is_empty());
@@ -2554,13 +2681,43 @@ mod tests {
         assert_eq!(saved.look.panel_style_for("day"), PanelStyle::Pebbles);
         assert_eq!(saved.look.panel_style_for("music"), PanelStyle::Ink);
         assert_eq!(saved.look.panel_style_for("wifi"), PanelStyle::Original);
-        assert_eq!(saved.look.wallpaper.preset.as_deref(), Some("aurora"));
+        assert_eq!(saved.look.wallpaper.preset, WallpaperPreset::NorthernAurora);
         assert_eq!(saved.look.wallpaper.color.as_deref(), Some("#34d399"));
+        assert!(saved.look.wallpaper.live);
+        assert!((saved.look.wallpaper.live_speed - 1.35).abs() < 1e-4);
+        assert!(!saved.look.wallpaper.pause_when_covered);
 
-        // Invalid wallpaper color hex repairs cleanly to None.
-        let bad = Config::parse("[look.wallpaper]\npreset = \"dunes\"\ncolor = \"not-a-hex\"\n");
-        assert_eq!(bad.look.wallpaper.preset.as_deref(), Some("dunes"));
+        // Defaults: static System wallpaper, 1.0x speed, pause_when_covered on, bt_battery_alerts & live_transfers on.
+        let def = Config::default();
+        assert_eq!(def.look.wallpaper.preset, WallpaperPreset::System);
+        assert!(!def.look.wallpaper.live);
+        assert_eq!(def.look.wallpaper.live_speed, 1.0);
+        assert!(def.look.wallpaper.pause_when_covered);
+        assert!(def.alerts.bt_battery_alerts);
+        assert!(def.alerts.live_transfers);
+        assert_eq!(WallpaperPreset::ALL.len(), 7);
+        assert_eq!(WallpaperPreset::SCENES.len(), 6);
+
+        // Backwards-compatible deserialization of legacy preset names + clamping live_speed + invalid color repair.
+        let bad = Config::parse("[look.wallpaper]\npreset = \"dunes\"\ncolor = \"not-a-hex\"\nlive_speed = 9.0\n");
+        assert_eq!(bad.look.wallpaper.preset, WallpaperPreset::AmberHorizon);
         assert_eq!(bad.look.wallpaper.color, None);
+        assert_eq!(bad.look.wallpaper.live_speed, WallpaperCfg::LIVE_SPEED_MAX);
+        for (legacy, expected) in [
+            ("silk", WallpaperPreset::ObsidianSilk),
+            ("aurora", WallpaperPreset::NorthernAurora),
+            ("contours", WallpaperPreset::AlpineTwilight),
+            ("horizon", WallpaperPreset::AmberHorizon),
+            ("dunes", WallpaperPreset::AmberHorizon),
+            ("pebbles", WallpaperPreset::DeepCaustics),
+            ("celestial-mesh", WallpaperPreset::CelestialMesh),
+            ("system", WallpaperPreset::System),
+            ("unknown-old-name", WallpaperPreset::System),
+        ] {
+            let parsed = Config::parse(&format!("[look.wallpaper]\npreset = \"{legacy}\"\nlive_speed = 0.1\n"));
+            assert_eq!(parsed.look.wallpaper.preset, expected, "legacy preset {legacy}");
+            assert_eq!(parsed.look.wallpaper.live_speed, WallpaperCfg::LIVE_SPEED_MIN);
+        }
     }
 
     #[test]

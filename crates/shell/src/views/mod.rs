@@ -434,6 +434,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
 
             // Clean floating group header: title + edit pencil + ungroup button.
             let mut head = a.cut_top(32.0);
+            ui.section_break(a.y + 5.0);
             a.cut_top(10.0);
 
             let ungrp = head.cut_right(30.0).center(28.0, 28.0);

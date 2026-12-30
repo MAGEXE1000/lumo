@@ -129,6 +129,24 @@ pub enum Msg {
     Wallpapers(Vec<String>),
     /// Updated availability of the pre-Smooth desktop wallpaper backup (`"Put it back"`).
     WallpaperRestored(bool),
+    /// Live browser download & Explorer file-copy snapshot from `TransferWatcher`.
+    Transfers(Vec<os::downloads::LiveTransfer>),
+    /// Bluetooth battery snapshot + newly fired Connect / LowBattery alerts.
+    BtBattery(Vec<os::bt_battery::BtBatteryInfo>, Vec<os::bt_battery::BtBatteryEvent>),
+    /// Completion of a background File Shelf Quick Action (WIC convert/compress/strip-EXIF or ZIP).
+    ShelfOpDone {
+        path: Option<PathBuf>,
+        message: String,
+        ok: bool,
+    },
+    /// Connected removable USB drives scan result.
+    UsbDrives(Vec<os::usb::RemovableDrive>),
+    /// Result of safely ejecting removable drive `letter`.
+    UsbEjectDone(char, os::usb::EjectResult),
+    /// Result of exporting a sanitized `.lumo` setup bundle via SaveFileDialog.
+    BundleExported(Result<PathBuf, String>),
+    /// Result of importing a `.lumo` setup bundle via OpenFileDialog (`None` = user cancelled).
+    BundleImported(Option<Result<Box<lumo_core::config::Config>, String>>),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
@@ -877,5 +895,142 @@ pub fn vault_import_proton_json(link: &Link, account_id: String, label: String) 
             .map_err(|e| os::vault::VaultError::Io(e.to_string()))
             .and_then(|bytes| os::vault::import_proton_pass_export(&account_id, &bytes));
         link.send(Msg::VaultImported { account_id, label, res });
+    });
+}
+
+fn fmt_bytes_short(b: u64) -> String {
+    if b >= 1_048_576 {
+        format!("{:.1} MB", b as f64 / 1_048_576.0)
+    } else if b >= 1024 {
+        format!("{} KB", (b + 512) / 1024)
+    } else {
+        format!("{b} B")
+    }
+}
+
+/// Convert a Shelf image item to `fmt` via native Windows WIC off the UI thread.
+pub fn shelf_convert(link: &Link, path: PathBuf, fmt: os::shelf_ops::ImageFormat) {
+    let link = link.clone();
+    thread("shelf-convert", move || match os::shelf_ops::convert_image(&path, fmt) {
+        Ok(out) => {
+            let ext = fmt.ext().to_ascii_uppercase();
+            link.send(Msg::ShelfOpDone { path: Some(out), message: format!("Converted to {ext}"), ok: true });
+        }
+        Err(e) => link.send(Msg::ShelfOpDone { path: None, message: e, ok: false }),
+    });
+}
+
+/// Resize & compress a Shelf image item (`max_dim: 1920, quality: 0.82`) off the UI thread.
+pub fn shelf_compress(link: &Link, path: PathBuf) {
+    let link = link.clone();
+    thread("shelf-compress", move || match os::shelf_ops::compress_resize_image(&path, 1920, 0.82) {
+        Ok((out, before, after)) => {
+            let saved = if before > 0 && after < before {
+                (((before - after) as f64 / before as f64) * 100.0).round() as u64
+            } else {
+                0
+            };
+            let msg = if saved > 0 {
+                format!("Saved {saved}% · {}", fmt_bytes_short(after))
+            } else {
+                format!("Optimized · {}", fmt_bytes_short(after))
+            };
+            link.send(Msg::ShelfOpDone { path: Some(out), message: msg, ok: true });
+        }
+        Err(e) => link.send(Msg::ShelfOpDone { path: None, message: e, ok: false }),
+    });
+}
+
+/// Strip EXIF/GPS/camera metadata from a Shelf image off the UI thread.
+pub fn shelf_strip_exif(link: &Link, path: PathBuf) {
+    let link = link.clone();
+    thread("shelf-exif", move || match os::shelf_ops::strip_exif_image(&path) {
+        Ok(out) => link.send(Msg::ShelfOpDone { path: Some(out), message: "EXIF removed".into(), ok: true }),
+        Err(e) => link.send(Msg::ShelfOpDone { path: None, message: e, ok: false }),
+    });
+}
+
+/// Compress all file items currently on the File Shelf into one `.zip` archive off the UI thread.
+pub fn shelf_zip(link: &Link, paths: Vec<PathBuf>) {
+    let link = link.clone();
+    let count = paths.len();
+    thread("shelf-zip", move || match os::shelf_ops::zip_files(&paths) {
+        Ok((out, bytes)) => {
+            let msg = format!("Zipped {count} {} · {}", if count == 1 { "item" } else { "items" }, fmt_bytes_short(bytes));
+            link.send(Msg::ShelfOpDone { path: Some(out), message: msg, ok: true });
+        }
+        Err(e) => link.send(Msg::ShelfOpDone { path: None, message: e, ok: false }),
+    });
+}
+
+/// Scan connected removable USB drives off the UI thread (event-driven on `WM_DEVICECHANGE` & Disk open).
+pub fn usb_list(link: &Link) {
+    let link = link.clone();
+    thread("usb-list", move || {
+        link.send(Msg::UsbDrives(os::usb::list_removable_drives()));
+    });
+}
+
+/// Safely eject a removable drive off the UI thread (or inspect locking apps via Restart Manager).
+pub fn usb_eject(link: &Link, letter: char) {
+    let link = link.clone();
+    thread("usb-eject", move || {
+        let res = os::usb::eject_drive(letter);
+        link.send(Msg::UsbEjectDone(letter, res));
+    });
+}
+
+/// Poll Bluetooth PnP battery levels off the UI thread using the shared `BtBatteryTracker`.
+pub fn bt_battery_poll(link: &Link, tracker: Arc<Mutex<os::bt_battery::BtBatteryTracker>>) {
+    let link = link.clone();
+    thread("bt-battery", move || {
+        let (devs, events) = if let Ok(mut t) = tracker.lock() {
+            let ev = t.poll();
+            (t.devices().to_vec(), ev)
+        } else {
+            return;
+        };
+        link.send(Msg::BtBattery(devs, events));
+    });
+}
+
+/// Open native Windows SaveFileDialog and write a sanitized `.lumo` setup bundle off the UI thread.
+pub fn bundle_export(link: &Link, json: String) {
+    let link = link.clone();
+    thread("bundle-export", move || {
+        let Some(path) = crate::pick::save_lumo_bundle() else { return };
+        let pb = PathBuf::from(&path);
+        match std::fs::write(&pb, json.as_bytes()) {
+            Ok(()) => link.send(Msg::BundleExported(Ok(pb))),
+            Err(e) => link.send(Msg::BundleExported(Err(e.to_string()))),
+        }
+    });
+}
+
+/// Open native Windows OpenFileDialog and import a `.lumo` setup bundle off the UI thread.
+pub fn bundle_import(link: &Link, current: lumo_core::config::Config) {
+    let link = link.clone();
+    thread("bundle-import", move || {
+        let Some(path) = crate::pick::open_lumo_bundle() else {
+            link.send(Msg::BundleImported(None));
+            return;
+        };
+        let res = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| lumo_core::bundle::import_bundle(&raw, &current).map(Box::new));
+        link.send(Msg::BundleImported(Some(res)));
+    });
+}
+
+/// Render a curated flagship studio `WallScene` at monitor resolution and apply it as static desktop wallpaper.
+pub fn apply_static_wall(link: &Link, scene: lumo_compose::WallScene, w: u32, h: u32) {
+    let link = link.clone();
+    thread("wall-apply", move || {
+        let _ = os::wallpaper::backup_original_wallpaper();
+        let rw = w.clamp(640, 3840);
+        let rh = h.clamp(360, 2160);
+        let rgba = lumo_compose::render_wall_rgba(scene, rw, rh);
+        let _ = os::wallpaper::save_rgba_as_wallpaper(&rgba, rw, rh, scene.id());
+        link.send(Msg::WallpaperRestored(os::wallpaper::has_original_wallpaper()));
     });
 }

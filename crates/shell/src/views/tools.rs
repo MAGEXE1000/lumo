@@ -276,8 +276,18 @@ fn division_label(k: lumo_platform::disk::StorageCategoryKind) -> &'static str {
     }
 }
 
+fn usb_section_height(st: &State) -> f32 {
+    if st.usb_drives.is_empty() && st.usb_locked.is_none() {
+        return 0.0;
+    }
+    let rows_h = st.usb_drives.len().min(3) as f32 * 48.0;
+    let lock_h = if st.usb_locked.is_some() { 42.0 } else { 0.0 };
+    22.0 + rows_h + lock_h + 10.0
+}
+
 pub fn disk_size(st: &State, ctx: Ctx) -> (f32, f32) {
     let report_h = if st.disk_clean_result.is_some() || st.disk_report.is_some() { 46.0 } else { 0.0 };
+    let usb_h = usb_section_height(st);
     let n = if !st.disk_targets.is_empty() {
         visible_disk_targets(st).len()
     } else {
@@ -285,7 +295,7 @@ pub fn disk_size(st: &State, ctx: Ctx) -> (f32, f32) {
     }
     .max(5);
     let list_h = (n as f32 * CAT_ROW_H).min(248.0);
-    let h = PAD + 36.0 + 10.0 + 148.0 + 10.0 + 34.0 + 8.0 + 26.0 + list_h + 12.0 + report_h + 44.0 + PAD;
+    let h = PAD + 36.0 + 10.0 + 148.0 + 10.0 + usb_h + 34.0 + 8.0 + 26.0 + list_h + 12.0 + report_h + 44.0 + PAD;
     (442.0_f32.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
 }
 
@@ -451,6 +461,66 @@ pub fn draw_disk(ui: &mut Ui) {
         if has_sel {
             ui.spot(frow, &clean_lbl, 14.0, Act::DiskCleanSelected);
         }
+    }
+
+    // Removable USB drives safe-eject section + lock inspector when present.
+    if !st.usb_drives.is_empty() || st.usb_locked.is_some() {
+        ui.text(tr("Removable drives"), a.cut_top(20.0).inset(4.0, 0.0), 12.0, 700, c.dim);
+        a.cut_top(2.0);
+        for drv in st.usb_drives.iter().take(3) {
+            let row = a.cut_top(46.0).inset(0.0, 2.0);
+            ui.card(row);
+            let mut r = row.inset(12.0, 0.0);
+            let ejecting = st.usb_ejecting == Some(drv.letter);
+            let elbl = if ejecting { tr("Ejecting…") } else { tr("Eject") };
+            let ew = (ui.p.measure(elbl, 11.4, 700).ceil() + 40.0).max(76.0);
+            let eb = r.cut_right(ew).center(ew, 26.0);
+            ui.p.fill(eb, 13.0, c.raised);
+            ui.p.stroke(eb, 13.0, 1.0, c.line);
+            let mut ei = eb.inset(8.0, 0.0);
+            ui.p.icon(g::EJECT, ei.cut_left(13.0), 12.0, if ejecting { c.accent } else { c.text });
+            ei.cut_left(4.0);
+            ui.text(elbl, ei, 11.4, 700, if ejecting { c.accent } else { c.text });
+            if !ejecting {
+                ui.spot(eb, elbl, 13.0, Act::UsbEject(drv.letter));
+            }
+            r.cut_right(8.0);
+
+            ui.p.icon(g::USB_DRIVE, r.cut_left(20.0), 16.5, c.accent);
+            r.cut_left(9.0);
+            let title = if drv.label.is_empty() {
+                format!("{} ({}:)", tr("USB Drive"), drv.letter)
+            } else {
+                format!("{} ({}:)", drv.label, drv.letter)
+            };
+            let cap = if drv.total_bytes > 0 {
+                format!("{} / {}", bytes(drv.free_bytes), bytes(drv.total_bytes))
+            } else {
+                tr("Removable").to_string()
+            };
+            ui.text(&super::ai::fit_line(ui, &title, r.w, 12.6, 700), rect(r.x, r.y + 4.0, r.w, 17.0), 12.6, 700, c.text);
+            ui.text(&cap, rect(r.x, r.y + 21.0, r.w, 15.0), 11.0, 500, c.dim);
+        }
+        if let Some((letter, apps)) = &st.usb_locked {
+            let warn_r = a.cut_top(38.0).inset(0.0, 2.0);
+            ui.p.fill(warn_r, 11.0, c.warn.alpha(if c.dark { 0.16 } else { 0.12 }));
+            ui.p.stroke(warn_r, 11.0, 1.0, c.warn.alpha(0.45));
+            let mut wi = warn_r.inset(10.0, 0.0);
+            if let Some(app) = apps.first() {
+                let end_lbl = tr("End task");
+                let ew = (ui.p.measure(end_lbl, 11.0, 700).ceil() + 18.0).max(66.0);
+                let eb = wi.cut_right(ew).center(ew, 22.0);
+                ui.p.fill(eb, 11.0, c.bad);
+                ui.center(end_lbl, eb, 11.0, 700, ink_on(c.bad));
+                ui.spot(eb, end_lbl, 11.0, Act::EndProcess(app.pid));
+                wi.cut_right(6.0);
+                let names: String = apps.iter().take(2).map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                let msg = format!("{letter}: · {} {names}", tr("In use by"));
+                ui.text(&super::ai::fit_line(ui, &msg, wi.w, 11.4, 600), wi, 11.4, 600, c.warn);
+            }
+        }
+        ui.section_break(a.y + 5.0);
+        a.cut_top(10.0);
     }
 
     // Quick | Deep sliding segmented tab (`ui.tab_pill` + `ui.tab_spot` via `ui.segments`).

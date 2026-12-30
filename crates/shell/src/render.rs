@@ -138,6 +138,25 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.undo = Some(UndoToast::new(UndoKind::Todos(vec![]), tr("Deleted"), Instant::now()));
             return Some(vec![]);
         }
+        "bar-transfer" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            st.cfg.alerts.live_transfers = true;
+            st.transfers = vec![os::downloads::LiveTransfer {
+                id: "dl:lumo-demo".into(),
+                kind: os::downloads::TransferKind::Download,
+                name: "UnrealEngine-5.5.zip".into(),
+                path: Some(std::path::PathBuf::from(r"C:\Users\Ada\Downloads\UnrealEngine-5.5.zip")),
+                bytes_done: 640_000_000,
+                bytes_total: Some(1_000_000_000),
+                speed_bps: 28_400_000,
+                pct: Some(0.64),
+                completed: false,
+            }];
+            return Some(vec![]);
+        }
         "shelf" => {
             let now = Instant::now();
             st.shelf.clear();
@@ -404,6 +423,20 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "disk" => {
             seed_demo_disk(st, DiskMode::Quick);
+            st.usb_drives = vec![
+                os::usb::RemovableDrive {
+                    letter: 'E',
+                    label: "SanDisk Extreme".into(),
+                    total_bytes: 128_000_000_000,
+                    free_bytes: 74_200_000_000,
+                },
+                os::usb::RemovableDrive {
+                    letter: 'F',
+                    label: "Backup SSD".into(),
+                    total_bytes: 512_000_000_000,
+                    free_bytes: 210_500_000_000,
+                },
+            ];
             What::Disk
         }
         "disk-deep" => {
@@ -873,7 +906,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Windows(id.into())
         }
         "carried" => What::Carried(61),
-        "quick" => What::Quick(Quick::Main),
+        "quick" => {
+            st.caffeine = CaffeineState { active: true, until: None, label: "Until closed".into() };
+            st.usb_drives = vec![os::usb::RemovableDrive {
+                letter: 'E',
+                label: "SanDisk Extreme".into(),
+                total_bytes: 128_000_000_000,
+                free_bytes: 74_200_000_000,
+            }];
+            What::Quick(Quick::Main)
+        }
         "quick-charging" => {
             st.battery = Some(os::power::Battery { percent: 60, charging: true, plugged: true, saver: false, minutes: None });
             What::Quick(Quick::Main)
@@ -975,6 +1017,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "welcome1" => What::Welcome(1),
         "welcome2" => What::Welcome(2),
         _ => match name.split_once('-') {
+            Some(("settings", "wallpaper")) => {
+                st.cfg.look.wallpaper.preset = lumo_core::config::WallpaperPreset::NorthernAurora;
+                st.cfg.look.wallpaper.live = true;
+                st.cfg.look.wallpaper.live_speed = 1.0;
+                st.cfg.look.wallpaper.pause_when_covered = true;
+                st.has_wallpaper_backup = true;
+                What::Settings(Page::Wallpaper)
+            }
             Some(("settings", p)) => What::Settings(page(p)?),
             Some(("widget", i)) => What::Widget(island(i)?),
             Some(("pill", mode)) => {

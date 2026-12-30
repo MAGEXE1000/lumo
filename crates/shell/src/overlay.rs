@@ -768,6 +768,19 @@ impl Overlay {
                             sec,
                             motion.menu_in(),
                         )?;
+                    } else if let What::BarGroup(gid) = &p.what {
+                        let apps_origin = places
+                            .iter()
+                            .find(|(i, _)| *i == Island::Apps)
+                            .map(|(_, ar)| (ar.x, ar.y));
+                        let from_icon = st
+                            .group_icon_rects
+                            .borrow()
+                            .get(gid)
+                            .copied()
+                            .and_then(|local| apps_origin.map(|(ox, oy)| rect(ox + local.x, oy + local.y, local.w, local.h)))
+                            .unwrap_or(p.from);
+                        lumo_compose::play::group_morph_in(&s.glass, px(from_icon, self.scale), px(r, self.scale), self.scale, motion.reduced)?;
                     } else {
                         let at = match &p.what {
                             _ if use_anchor == (0.5, 0.5) => (r.cx(), r.cy()),
@@ -790,6 +803,23 @@ impl Overlay {
                         let dur = motion.menu_out();
                         s.glass.menu_close(fallback, dy, motion.menu_close(), sec, dur)?;
                         dur
+                    } else if let What::BarGroup(gid) = &s.what {
+                        let apps_origin = places
+                            .iter()
+                            .find(|(i, _)| *i == Island::Apps)
+                            .map(|(_, ar)| (ar.x, ar.y));
+                        let bh = views::bar::height(st);
+                        let by = if bottom { self.ctx.h - layout::MARGIN - bh } else { layout::MARGIN };
+                        let fallback_icon = rect(s.rect.cx() - 18.0, by + (bh - 36.0) * 0.5, 36.0, 36.0);
+                        let to_icon = st
+                            .group_icon_rects
+                            .borrow()
+                            .get(gid)
+                            .copied()
+                            .and_then(|local| apps_origin.map(|(ox, oy)| rect(ox + local.x, oy + local.y, local.w, local.h)))
+                            .unwrap_or(fallback_icon);
+                        lumo_compose::play::group_morph_out(&s.glass, px(s.rect, self.scale), px(to_icon, self.scale), self.scale, motion.reduced)?;
+                        Duration::from_millis(if motion.reduced { 90 } else { 280 })
                     } else {
                         let dur = motion.popover().mul_f32(0.85);
                         s.glass.pop_out_fluid(dy, motion.retreat(), dur)?;
