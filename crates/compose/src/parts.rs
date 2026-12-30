@@ -203,6 +203,135 @@ impl Frame {
     }
 }
 
+/// Dedicated DirectComposition GPU sliding segmented-control active pill (`TabPill`).
+///
+/// Designed to live in an underlay container BELOW the Direct2D text `Layer` (so every tab label
+/// stays 100% razor-sharp on top of the gliding pill and NEVER paints an opaque baked-text copy
+/// that smears or doubles during tab switches!).
+///
+/// - Uses a single `SpriteVisual` whose `Offset` (X/Y), `Size` (W/H), and rounded `GeometricClip`
+///   corner radius are driven by DirectComposition expressions bound to one `CompositionPropertySet`.
+/// - First `move_to()` snaps cleanly into place (no fly-in from `(0, 0)`).
+/// - Every subsequent `move_to()` glides smoothly via `motion.hover()` (calm ~180–220ms spring,
+///   zero wobble into adjacent labels, **0% idle GPU/CPU wakeups** once settled).
+/// - Supports smooth color updates and crisp instant hide/show.
+pub struct TabPill {
+    visual: SpriteVisual,
+    props: CompositionPropertySet,
+    color: Cell<Color>,
+    shown: Cell<bool>,
+    target: Cell<Option<(Rect, f32)>>,
+}
+
+impl TabPill {
+    pub fn new(gfx: &Gfx) -> Result<Self> {
+        let c = &gfx.compositor;
+        let props = c.CreatePropertySet()?;
+        for n in [h!("x"), h!("y"), h!("w"), h!("h"), h!("r")] {
+            props.InsertScalar(n, 0.0)?;
+        }
+        let expr = |e: &str| -> Result<ExpressionAnimation> {
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            ex.SetReferenceParameter(h!("p"), &props)?;
+            Ok(ex)
+        };
+
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetOpacity(0.0)?;
+        visual.StartAnimation(h!("Offset"), &expr("Vector3(p.x, p.y, 0)")?)?;
+        visual.StartAnimation(h!("Size"), &expr("Vector2(Max(p.w, 1), Max(p.h, 1))")?)?;
+
+        let geo = c.CreateRoundedRectangleGeometry()?;
+        geo.StartAnimation(h!("Size"), &expr("Vector2(Max(p.w, 1), Max(p.h, 1))")?)?;
+        geo.StartAnimation(
+            h!("CornerRadius"),
+            &expr("Vector2(Min(p.r, Min(p.w, p.h) * 0.5), Min(p.r, Min(p.w, p.h) * 0.5))")?,
+        )?;
+        visual.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+
+        let initial_col = Color::WHITE.alpha(0.0);
+        visual.SetBrush(&c.CreateColorBrushWithColor(ui_color(initial_col))?)?;
+
+        Ok(Self {
+            visual,
+            props,
+            color: Cell::new(initial_col),
+            shown: Cell::new(false),
+            target: Cell::new(None),
+        })
+    }
+
+    /// Underlying `SpriteVisual` (insert into an underlay visual container BELOW the D2D text layer
+    /// so all segmented tab labels render razor-sharp above the smoothly gliding pill).
+    pub fn visual(&self) -> &SpriteVisual {
+        &self.visual
+    }
+
+    /// Current target rect + radius if visible.
+    pub fn target(&self) -> Option<(Rect, f32)> {
+        self.target.get()
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown.get()
+    }
+
+    /// Smoothly glide the active segmented-control pill to physical pixel rect `r` with corner
+    /// radius `rad` and fill `color` using `motion.hover()`.
+    ///
+    /// Snaps cleanly on first show (or when `motion.reduced` is true) and spring-glides on every
+    /// subsequent tab switch without creating a duplicate pill or waking the CPU/GPU once settled.
+    pub fn move_to(&mut self, gfx: &Gfx, r: Rect, rad: f32, color: Color, motion: Motion) {
+        let w = r.w.max(2.0);
+        let h = r.h.max(2.0);
+        let q = rad.max(0.0).min(w * 0.5).min(h * 0.5);
+        let target_rect = rect(r.x, r.y, w, h);
+
+        if self.color.replace(color) != color {
+            if let Ok(br) = gfx.compositor.CreateColorBrushWithColor(ui_color(color)) {
+                let _ = self.visual.SetBrush(&br);
+            }
+        }
+
+        let was_shown = self.shown.replace(true);
+        let prev = self.target.replace(Some((target_rect, q)));
+        if was_shown && prev == Some((target_rect, q)) {
+            return;
+        }
+
+        let spring = if was_shown { motion.hover() } else { None };
+        match spring {
+            Some(sp) => {
+                let _ = go(&self.props, h!("x"), None, target_rect.x, Some(sp), Duration::ZERO);
+                let _ = go(&self.props, h!("y"), None, target_rect.y, Some(sp), Duration::ZERO);
+                let _ = go(&self.props, h!("w"), None, target_rect.w, Some(sp), Duration::ZERO);
+                let _ = go(&self.props, h!("h"), None, target_rect.h, Some(sp), Duration::ZERO);
+                let _ = go(&self.props, h!("r"), None, q, Some(sp), Duration::ZERO);
+            }
+            None => {
+                let _ = put(&self.props, h!("x"), target_rect.x);
+                let _ = put(&self.props, h!("y"), target_rect.y);
+                let _ = put(&self.props, h!("w"), target_rect.w);
+                let _ = put(&self.props, h!("h"), target_rect.h);
+                let _ = put(&self.props, h!("r"), q);
+            }
+        }
+
+        if !was_shown {
+            let fade_dur = if motion.reduced { Duration::ZERO } else { Duration::from_millis(90) };
+            let _ = fade(&self.visual, None, 1.0, fade_dur, Duration::ZERO);
+        }
+    }
+
+    /// Hide the pill cleanly and reset its state so the next `move_to()` snaps cleanly into place.
+    pub fn hide(&mut self) {
+        if self.shown.replace(false) {
+            let _ = fade(&self.visual, None, 0.0, Duration::from_millis(80), Duration::ZERO);
+        }
+        self.target.set(None);
+    }
+}
+
 /// Silky multi-bar capsule equalizer driven entirely inside the compositor (0% CPU between updates).
 /// Features a 2-stop vertical luminous gradient, musical center-weighted coupling, fast-attack /
 /// smooth-decay asymmetric easing, and optional zero-CPU idle breathing.
@@ -1537,21 +1666,25 @@ pub fn draw_storage_dot_matrix(
             let norm_x = ((dx - inner.x) / inner.w).clamp(0.0, 1.0);
 
             // Smooth left-to-right wave reveal with subtle leading-edge sparkle bloom
-            let wave_head = reveal * 1.16;
+            let wave_head = reveal * 1.18;
             let col_t = if reveal >= 0.999 {
                 1.0
             } else {
-                let raw = ((wave_head - norm_x) / 0.16).clamp(0.0, 1.0);
-                // Smooth cubic ease-out per column
-                1.0 - (1.0 - raw).powi(3)
+                let raw = ((wave_head - norm_x) / 0.18).clamp(0.0, 1.0);
+                // Silky cubic ease-out per column so 60–120Hz sweeps look liquid
+                let inv = 1.0 - raw;
+                1.0 - inv * inv * inv
             };
             if col_t <= 0.004 {
                 continue;
             }
-            // Sparkle crest right behind the sweep front while animating (`0.0 < reveal < 0.999`)
-            let bloom = if reveal < 0.999 {
-                let dist = (wave_head - 0.06 - norm_x).abs();
-                (1.0 - (dist / 0.09).min(1.0)).powi(2) * 0.42
+            // Crisp luminous sparkle crest gliding right along the sweep front (`0.0 < reveal < 0.999`)
+            let bloom = if reveal > 0.002 && reveal < 0.999 {
+                let dist = (wave_head - 0.065 - norm_x).abs();
+                let env = (1.0 - (dist / 0.095).min(1.0)).powi(2);
+                // Fade the bloom out smoothly as reveal approaches 1.0 so the final settle has zero pop!
+                let settle_fade = ((1.0 - reveal) / 0.10).clamp(0.0, 1.0);
+                env * 0.48 * settle_fade
             } else {
                 0.0
             };
@@ -1562,11 +1695,11 @@ pub fn draw_storage_dot_matrix(
                 let (alpha, boost) = if is_used {
                     // Authentic 3-tier digital density (matches reference: bright sparks, mid-lit, faint sleepers)
                     if h > 0.72 {
-                        (if dark { 0.98 } else { 0.94 }, 0.24)
+                        (if dark { 0.98 } else { 0.94 }, 0.26)
                     } else if h > 0.36 {
-                        (if dark { 0.46 } else { 0.40 }, 0.04)
+                        (if dark { 0.48 } else { 0.42 }, 0.05)
                     } else {
-                        (if dark { 0.15 } else { 0.12 }, 0.0)
+                        (if dark { 0.16 } else { 0.13 }, 0.0)
                     }
                 } else {
                     // Free space tail: calm faint neutral grid dots
@@ -1578,8 +1711,8 @@ pub fn draw_storage_dot_matrix(
                         (if dark { 0.05 } else { 0.06 }, 0.0)
                     }
                 };
-                let dot_col = col.mix(Color::WHITE, (boost + bloom).clamp(0.0, 0.62));
-                let final_a = (alpha * col_t + bloom * 0.28 * col_t).clamp(0.0, 1.0);
+                let dot_col = col.mix(Color::WHITE, (boost + bloom).clamp(0.0, 0.68));
+                let final_a = (alpha * col_t + bloom * 0.32 * col_t).clamp(0.0, 1.0);
                 p.fill(rect(dx, dy, dot_w, dot_h), dot_rad, dot_col.alpha(final_a));
             }
         }
@@ -2234,6 +2367,19 @@ mod tests {
         hover_frame.go(rect(20.0, 112.0, 160.0, 44.0), 14.0, m.hover_glide(), m.content_in()).unwrap();
         hover_frame.reset();
         assert_eq!(hover_frame.at(), None);
+
+        // Dedicated GPU sliding segmented-control TabPill (snaps on first show, spring-glides on switches, hides cleanly).
+        let mut tab_pill = TabPill::new(&gfx).unwrap();
+        assert!(!tab_pill.is_shown());
+        let _vis: &SpriteVisual = tab_pill.visual();
+        tab_pill.move_to(&gfx, rect(12.0, 10.0, 96.0, 32.0), 10.0, pal.raised, m);
+        assert!(tab_pill.is_shown());
+        assert_eq!(tab_pill.target(), Some((rect(12.0, 10.0, 96.0, 32.0), 10.0)));
+        tab_pill.move_to(&gfx, rect(116.0, 10.0, 104.0, 32.0), 10.0, pal.raised, m);
+        assert_eq!(tab_pill.target(), Some((rect(116.0, 10.0, 104.0, 32.0), 10.0)));
+        tab_pill.move_to(&gfx, rect(228.0, 10.0, 98.0, 32.0), 10.0, pal.accent, Motion { reduced: true, ..Default::default() });
+        tab_pill.hide();
+        assert!(!tab_pill.is_shown() && tab_pill.target().is_none());
 
         let v1: Visual = gfx.compositor.CreateContainerVisual().unwrap().cast().unwrap();
         let v2: Visual = gfx.compositor.CreateContainerVisual().unwrap().cast().unwrap();

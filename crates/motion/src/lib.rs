@@ -298,13 +298,19 @@ impl Motion {
             Style::Springy => self.time(190.0),
         }
     }
-    /// Crisp gliding indicator spring for Calendar day-strip pills and scrollable Settings tabs.
+    /// Crisp gliding indicator spring for Calendar day-strip pills and segmented tabs.
+    /// Tuned silky-calm (`zeta = 0.84` in Fluid, ~0.77% subtle cushion, ~190ms settle) so the
+    /// active segmented-control `TabPill` glides like butter without colliding into adjacent labels.
     pub fn tab_slide(&self) -> Option<Spring> {
         match self.style {
-            Style::Fluid => self.spring(24.0, 0.78),
-            Style::Springy => self.spring(20.0, 0.65),
-            Style::Calm => self.spring(22.5, 1.0),
+            Style::Fluid => self.spring(26.0, 0.84),
+            Style::Springy => self.spring(23.0, 0.74),
+            Style::Calm => self.spring(25.0, 1.0),
         }
+    }
+    /// Alias for silky active segmented-tab & hover pill glides.
+    pub fn hover(&self) -> Option<Spring> {
+        self.tab_slide()
     }
     /// Critically damped inertial wheel scrolling spring (silky glide, zero overshoot bounce).
     pub fn scroll(&self) -> Option<Spring> {

@@ -259,19 +259,40 @@ pub enum Field {
     VoicePresetName,
 }
 
-/// Active tab inside the Coda Voice Mixer (`What::Voice`).
+/// Top-level screen inside the compact Coda Voice Mixer (`What::Voice`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum VoicePage {
+    #[default]
+    Mixer,
+    Fx,
+}
+
+/// Active FX rack tab inside `VoicePage::Fx`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum VoiceTab {
     #[default]
-    Clean,
+    Dynamics,
     Tone,
     Effects,
-    Routing,
 }
 impl VoiceTab {
     #[allow(dead_code)]
-    pub const ALL: [VoiceTab; 4] = [VoiceTab::Clean, VoiceTab::Tone, VoiceTab::Effects, VoiceTab::Routing];
+    pub const ALL: [VoiceTab; 3] = [VoiceTab::Dynamics, VoiceTab::Tone, VoiceTab::Effects];
+}
+
+/// Active cleanup depth filter inside `What::Disk`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DiskMode {
+    #[default]
+    Quick,
+    Deep,
+}
+impl DiskMode {
+    #[allow(dead_code)]
+    pub const ALL: [DiskMode; 2] = [DiskMode::Quick, DiskMode::Deep];
 }
 
 /// Live runtime state of the Coda / VoxMix Voice Mixer (`What::Voice`).
@@ -282,6 +303,7 @@ pub struct VoiceState {
     pub devices: Vec<os::voice::AudioDevice>,
     pub routable_apps: Vec<os::voice::RoutableApp>,
     pub meters: os::voice::VoiceMeters,
+    pub page: VoicePage,
     pub section: VoiceTab,
     pub creating_preset: bool,
     pub error: Option<String>,
@@ -431,6 +453,8 @@ pub enum Slide {
     Magnify,
     // Coda Voice Mixer real-time sliders (0.0..=1.0 mapped to DSP range, lock-free live swap).
     VoiceInputGain,
+    VoiceInputGainDb,
+    VoiceMicPan,
     VoiceMonitorGain,
     VoiceRoutedAppGain,
     VoiceGateThresh,
@@ -442,6 +466,17 @@ pub enum Slide {
     VoiceEqLow,
     VoiceEqMid,
     VoiceEqHigh,
+    VoiceToneWarmth,
+    VoiceTonePresence,
+    VoiceAirHarmonics,
+    VoiceAirRangeKhz,
+    VoiceAirMix,
+    VoiceSubDepth,
+    VoiceSubFreqHz,
+    VoiceSubMix,
+    VoicePingTimeMs,
+    VoicePingFeedback,
+    VoicePingMix,
     VoiceFxMix,
     VoicePitch,
 }
@@ -963,23 +998,37 @@ pub enum Act {
     VoiceSavePresetSubmit,
     /// Cancel inline custom preset creation.
     VoiceSavePresetCancel,
-    /// Delete a user-created custom Voice Mixer preset by ID.
+    /// Delete ANY Voice Mixer preset by ID (as long as at least 1 preset remains).
     VoiceDeletePreset(String),
-    /// Switch Voice Mixer section tab (`Clean`, `Tone`, `Effects`, `Routing`).
+    /// Restore any missing curated starter presets without deleting custom presets.
+    VoiceRestoreDefaultPresets,
+    /// Switch between main Coda Mixer (`VoicePage::Mixer`) and FX Rack (`VoicePage::Fx`).
+    VoiceSetPage(VoicePage),
+    /// Switch Voice Mixer FX Rack tab (`Dynamics`, `Tone`, `Effects`).
     VoiceSetTab(VoiceTab),
-    /// Apply a live DSP tweak to `cfg.voice.dsp`, push lock-free `engine.update_live`, and debounce-save.
+    /// Apply a live DSP tweak to `cfg.voice.dsp`, push lock-free `engine.update_from_core`, and debounce-save.
     VoiceSetDsp(VoiceDspChange),
-    /// Toggle live sidetone monitor (hear yourself).
+    /// Toggle mic bus send (`0=A1, 1=A2, 2=B1, 3=B2`).
+    VoiceToggleBus(u8),
+    /// Toggle mic channel mute.
+    VoiceToggleMicMute,
+    /// Toggle mic mono sum.
+    VoiceToggleMicMono,
+    /// Toggle routed app send bus (`0=A1, 1=B1`).
+    VoiceToggleAppBus(u8),
+    /// Select output device endpoint for bus (`0=A1, 1=A2, 2=B1, 3=B2`).
+    VoiceSelectOutput { bus: u8, id: String },
+    /// Toggle live sidetone monitor (A1 bus alias).
     VoiceToggleMonitor,
     /// Set monitor sidetone gain (`0.0..=2.0`).
     VoiceSetMonitorGain(f32),
-    /// Set mic input gain (`0.0..=2.0`).
+    /// Set mic input gain (`0.0..=2.0` linear, mapped to dB).
     VoiceSetInputGain(f32),
     /// Select WASAPI capture (microphone) endpoint ID.
     VoiceSelectInput(String),
-    /// Select virtual output endpoint ID (VB-Cable / virtual audio driver).
+    /// Select virtual output endpoint ID (B1 alias).
     VoiceSelectVirtualOut(String),
-    /// Select monitor output endpoint ID.
+    /// Select monitor output endpoint ID (A1 alias).
     VoiceSelectMonitorOut(String),
     /// Select (or clear) the single running app routed into the virtual output.
     VoiceSelectRoutedApp(Option<String>),
@@ -989,6 +1038,8 @@ pub enum Act {
     VoiceRefreshDevices,
     /// Open VB-Cable / Virtual Audio Cable setup page when no virtual output is installed.
     VoiceInstallVirtualCable,
+    /// Switch Storage Disk Cleanup depth filter (`Quick` vs `Deep`).
+    DiskSetMode(DiskMode),
     /// Toggle one granular Disk Cleanup target ID inside `What::Disk`.
     DiskToggleTarget(String),
     /// Select or deselect all Disk Cleanup targets inside `What::Disk`.
@@ -1641,6 +1692,8 @@ pub struct State {
     pub disk_clean_result: Option<os::disk::CleanupReport>,
     /// Smooth `0.0 -> 1.0` spring animating the dot-matrix sweep when opening `What::Disk`.
     pub disk_reveal: lumo_motion::Animated,
+    /// Active Quick vs Deep disk cleanup filter (`What::Disk`).
+    pub disk_mode: DiskMode,
     /// Native Coda / VoxMix Voice Mixer runtime state (`engine` is `None` while disabled!).
     pub voice: VoiceState,
     /// Magnetic grid snap preview while dragging the solo floating Live Activity pill (`Side::Live`).
@@ -1915,6 +1968,7 @@ impl State {
             disk_clean_label: String::new(),
             disk_clean_result: None,
             disk_reveal: lumo_motion::Animated::new(1.0),
+            disk_mode: DiskMode::Quick,
             voice: VoiceState::default(),
             live_snap_preview: None,
             panel_anchor: None,

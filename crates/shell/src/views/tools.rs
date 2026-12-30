@@ -212,8 +212,22 @@ fn cleanup_label(kind: CleanupKind) -> &'static str {
         CleanupKind::ThumbnailCache => tr("Thumbnail cache"),
         CleanupKind::CrashDumps => tr("Crash dumps"),
         CleanupKind::DeliveryOpt => tr("Delivery optimization"),
+        CleanupKind::WindowsUpdate => tr("Windows Update cache"),
+        CleanupKind::AppCaches => tr("App caches"),
+        CleanupKind::DevCaches => tr("Dev package caches"),
+        CleanupKind::WindowsLogs => tr("Windows logs"),
         CleanupKind::OldInstallers => tr("Old installers (30d+)"),
     }
+}
+
+fn visible_disk_targets(st: &State) -> Vec<&lumo_platform::disk::CleanupTarget> {
+    let want_deep = st.disk_mode == DiskMode::Deep;
+    st.disk_targets.iter().filter(|t| t.deep == want_deep).collect()
+}
+
+fn visible_disk_kinds(st: &State) -> Vec<CleanupKind> {
+    let want_deep = st.disk_mode == DiskMode::Deep;
+    CleanupKind::ALL.into_iter().filter(|k| k.is_deep() == want_deep).collect()
 }
 
 fn division_label(k: lumo_platform::disk::StorageCategoryKind) -> &'static str {
@@ -232,9 +246,14 @@ fn division_label(k: lumo_platform::disk::StorageCategoryKind) -> &'static str {
 
 pub fn disk_size(st: &State, ctx: Ctx) -> (f32, f32) {
     let report_h = if st.disk_clean_result.is_some() || st.disk_report.is_some() { 46.0 } else { 0.0 };
-    let n = st.disk_targets.len().max(CleanupKind::ALL.len());
+    let n = if !st.disk_targets.is_empty() {
+        visible_disk_targets(st).len()
+    } else {
+        visible_disk_kinds(st).len()
+    }
+    .max(5);
     let list_h = (n as f32 * CAT_ROW_H).min(248.0);
-    let h = PAD + 36.0 + 10.0 + 148.0 + 12.0 + 26.0 + list_h + 12.0 + report_h + 44.0 + PAD;
+    let h = PAD + 36.0 + 10.0 + 148.0 + 10.0 + 34.0 + 8.0 + 26.0 + list_h + 12.0 + report_h + 44.0 + PAD;
     (442.0_f32.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
 }
 
@@ -399,17 +418,36 @@ pub fn draw_disk(ui: &mut Ui) {
         }
     }
 
-    // Checklist header + Select all toggle.
+    // Quick | Deep sliding segmented tab (`ui.tab_pill` + `ui.tab_spot` via `ui.segments`).
+    let mode_tabs = [
+        (tr("Quick").to_string(), st.disk_mode == DiskMode::Quick, Act::DiskSetMode(DiskMode::Quick)),
+        (tr("Deep").to_string(), st.disk_mode == DiskMode::Deep, Act::DiskSetMode(DiskMode::Deep)),
+    ];
+    ui.segments(a.cut_top(34.0), &mode_tabs);
+    a.cut_top(8.0);
+
+    // Checklist header + Select all toggle scoped to the active Quick/Deep tab.
     let mut lh = a.cut_top(26.0);
-    let total_targets = st.disk_targets.len().max(CleanupKind::ALL.len());
-    let all_on = total_targets > 0 && st.disk_target_selected.len() >= total_targets;
+    let vis_targets = visible_disk_targets(st);
+    let vis_kinds = visible_disk_kinds(st);
+    let total_targets = if !st.disk_targets.is_empty() { vis_targets.len() } else { vis_kinds.len() };
+    let all_on = if !st.disk_targets.is_empty() {
+        !vis_targets.is_empty() && vis_targets.iter().all(|t| st.disk_target_selected.contains(&t.id))
+    } else {
+        !vis_kinds.is_empty() && vis_kinds.iter().all(|k| st.disk_selected.contains(k))
+    };
     let sa_lbl = if all_on { tr("Deselect all") } else { tr("Select all") };
     let saw = ui.p.measure(sa_lbl, 11.2, 700).ceil() + 18.0;
     let sa_r = lh.cut_right(saw).center(saw, 22.0);
     ui.p.fill(sa_r, 11.0, c.card);
     ui.center(sa_lbl, sa_r, 11.2, 700, c.accent);
     ui.spot(sa_r, sa_lbl, 11.0, Act::DiskSelectAll(!all_on));
-    ui.text(tr("Safe to clean"), lh.inset(4.0, 0.0), 12.2, 700, c.dim);
+    let list_title = if st.disk_mode == DiskMode::Deep {
+        tr("Deeper cleanup")
+    } else {
+        tr("Safe to clean")
+    };
+    ui.text(list_title, lh.inset(4.0, 0.0), 12.2, 700, c.dim);
 
     if st.disk_loading && st.disk_targets.is_empty() && st.disk_summary.is_none() {
         ui.empty(a, g::DISK, tr("Scanning caches…"), "");
@@ -423,7 +461,7 @@ pub fn disk_body(ui: &mut Ui) {
     let mut a = ui.p.area();
 
     if !st.disk_targets.is_empty() {
-        for t in &st.disk_targets {
+        for t in visible_disk_targets(st) {
             let row = a.cut_top(CAT_ROW_H).inset(0.0, 3.0);
             let on = st.disk_target_selected.contains(&t.id);
             let lbl = cleanup_label(t.kind);
@@ -455,7 +493,7 @@ pub fn disk_body(ui: &mut Ui) {
         return;
     }
 
-    for kind in CleanupKind::ALL {
+    for kind in visible_disk_kinds(st) {
         let row = a.cut_top(CAT_ROW_H).inset(0.0, 3.0);
         let on = st.disk_selected.contains(&kind);
         let (sz, count) = st

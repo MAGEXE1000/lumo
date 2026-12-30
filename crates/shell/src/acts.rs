@@ -519,6 +519,12 @@ impl App {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Act::DiskSetMode(mode) => {
+                if self.st.disk_mode != mode {
+                    self.st.disk_mode = mode;
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Act::DiskToggleTarget(id) => {
                 if !self.st.disk_target_selected.remove(&id) {
                     self.st.disk_target_selected.insert(id.clone());
@@ -531,16 +537,28 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::DiskSelectAll(all) => {
-                if all {
-                    self.st.disk_target_selected = if self.st.disk_targets.is_empty() {
-                        lumo_platform::disk::CleanupKind::ALL.into_iter().map(|k| k.id().to_string()).collect()
-                    } else {
-                        self.st.disk_targets.iter().map(|t| t.id.clone()).collect()
-                    };
-                    self.st.disk_selected = lumo_platform::disk::CleanupKind::ALL.into_iter().collect();
+                let want_deep = self.st.disk_mode == DiskMode::Deep;
+                let matching: Vec<(String, lumo_platform::disk::CleanupKind)> = if self.st.disk_targets.is_empty() {
+                    lumo_platform::disk::CleanupKind::ALL
+                        .into_iter()
+                        .filter(|k| k.is_deep() == want_deep)
+                        .map(|k| (k.id().to_string(), k))
+                        .collect()
                 } else {
-                    self.st.disk_target_selected.clear();
-                    self.st.disk_selected.clear();
+                    self.st.disk_targets
+                        .iter()
+                        .filter(|t| t.deep == want_deep)
+                        .map(|t| (t.id.clone(), t.kind))
+                        .collect()
+                };
+                for (id, kind) in matching {
+                    if all {
+                        self.st.disk_target_selected.insert(id);
+                        self.st.disk_selected.insert(kind);
+                    } else {
+                        self.st.disk_target_selected.remove(&id);
+                        self.st.disk_selected.remove(&kind);
+                    }
                 }
                 self.dirty |= topic::VIEW;
             }
@@ -2562,7 +2580,10 @@ impl App {
                 }
             }
             Act::PanelBack => {
-                if let Some(prev) = self.st.panel_back.pop() {
+                if self.panel() == Some(&What::Voice) && self.st.voice.page == VoicePage::Fx {
+                    self.st.voice.page = VoicePage::Mixer;
+                    self.dirty |= topic::VIEW;
+                } else if let Some(prev) = self.st.panel_back.pop() {
                     if self.st.panel_back.is_empty() && !matches!(prev, What::Vault | What::Accounts | What::Shelf | What::Voice) {
                         self.st.panel_anchor = None;
                     }
@@ -2619,10 +2640,19 @@ impl App {
                 self.dirty |= topic::EDIT | topic::VIEW;
             }
             Act::VoiceDeletePreset(id) => {
-                if self.st.cfg.voice.delete_custom_preset(&id) {
+                if self.st.cfg.voice.delete_preset(&id) {
                     self.push_voice_live();
                     self.save_voice_debounced();
                 }
+            }
+            Act::VoiceRestoreDefaultPresets => {
+                self.st.cfg.voice.restore_default_presets();
+                self.save_voice_debounced();
+                self.dirty |= topic::VIEW;
+            }
+            Act::VoiceSetPage(page) => {
+                self.st.voice.page = page;
+                self.dirty |= topic::VIEW;
             }
             Act::VoiceSetTab(tab) => {
                 self.st.voice.section = tab;
@@ -2631,8 +2661,49 @@ impl App {
             Act::VoiceSetDsp(f) => {
                 self.edit_voice_dsp(|d| f(d));
             }
+            Act::VoiceToggleBus(bus) => {
+                match bus {
+                    0 => self.st.cfg.voice.send_a1 ^= true,
+                    1 => self.st.cfg.voice.send_a2 ^= true,
+                    2 => self.st.cfg.voice.send_b1 ^= true,
+                    3 => self.st.cfg.voice.send_b2 ^= true,
+                    _ => {}
+                }
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceToggleMicMute => {
+                self.st.cfg.voice.mic_mute ^= true;
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceToggleMicMono => {
+                self.st.cfg.voice.mic_mono ^= true;
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceToggleAppBus(bus) => {
+                match bus {
+                    0 => self.st.cfg.voice.app_send_a1 ^= true,
+                    1 => self.st.cfg.voice.app_send_b1 ^= true,
+                    _ => {}
+                }
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceSelectOutput { bus, id } => {
+                match bus {
+                    0 => self.st.cfg.voice.out_a1_device = id,
+                    1 => self.st.cfg.voice.out_a2_device = id,
+                    2 => self.st.cfg.voice.out_b1_device = id,
+                    3 => self.st.cfg.voice.out_b2_device = id,
+                    _ => {}
+                }
+                self.restart_voice_if_running();
+                self.save_voice_debounced();
+            }
             Act::VoiceToggleMonitor => {
-                self.st.cfg.voice.monitor_on ^= true;
+                self.st.cfg.voice.send_a1 ^= true;
                 self.push_voice_live();
                 self.save_voice_debounced();
             }
@@ -2642,7 +2713,8 @@ impl App {
                 self.save_voice_debounced();
             }
             Act::VoiceSetInputGain(g) => {
-                self.st.cfg.voice.input_gain = g.clamp(0.0, 2.0);
+                let lin = g.clamp(0.0, 2.0);
+                self.st.cfg.voice.input_gain_db = if lin <= 1e-4 { -24.0 } else { (20.0 * lin.log10()).clamp(-24.0, 18.0) };
                 self.push_voice_live();
                 self.save_voice_debounced();
             }
@@ -2652,12 +2724,12 @@ impl App {
                 self.save_voice_debounced();
             }
             Act::VoiceSelectVirtualOut(id) => {
-                self.st.cfg.voice.virtual_output = id;
+                self.st.cfg.voice.out_b1_device = id;
                 self.restart_voice_if_running();
                 self.save_voice_debounced();
             }
             Act::VoiceSelectMonitorOut(id) => {
-                self.st.cfg.voice.monitor_device = id;
+                self.st.cfg.voice.out_a1_device = id;
                 self.restart_voice_if_running();
                 self.save_voice_debounced();
             }

@@ -960,11 +960,11 @@ pub(super) fn draw_activity_switcher(ui: &mut Ui, a: &mut Rect) -> bool {
     let bar = a.cut_top(34.0);
     ui.p.fill(bar, 12.0, c.well);
     let count = entries.len().min(4);
-    for (entry, cell) in entries.into_iter().take(count).zip(bar.inset(3.0, 3.0).columns(count, 4.0)) {
-        if entry.active {
-            ui.p.fill(cell, 9.0, c.raised);
-            ui.p.stroke(cell, 9.0, 1.0, c.accent.alpha(0.36));
-        }
+    let cells = bar.inset(3.0, 3.0).columns(count, 4.0);
+    if let Some((_, active_cell)) = entries.iter().take(count).zip(&cells).find(|(e, _)| e.active) {
+        ui.tab_pill(0x4143_5449_5649_5459, *active_cell, 9.0, c.raised);
+    }
+    for (entry, cell) in entries.into_iter().take(count).zip(cells) {
         let mut inner = cell.inset(7.0, 0.0);
         let ic = inner.cut_left(16.0).center(15.0, 15.0);
         let bmp = (!entry.icon_key.is_empty() && !entry.icon_key.starts_with("demo:"))
@@ -983,7 +983,7 @@ pub(super) fn draw_activity_switcher(ui: &mut Ui, a: &mut Rect) -> bool {
         inner.cut_left(5.0);
         let short = fit_text_one_line(ui, &entry.label, inner.w, 11.5, if entry.active { 700 } else { 600 });
         ui.text(&short, inner, 11.5, if entry.active { 700 } else { 600 }, if entry.active { c.text } else { c.dim });
-        ui.spot(cell, &entry.label, 9.0, Act::SelectActivity(entry.pick)).role = Role::Radio(entry.active);
+        ui.tab_spot(cell, &entry.label, entry.active, Act::SelectActivity(entry.pick));
     }
     true
 }
@@ -1743,10 +1743,10 @@ fn draw_music_mini(ui: &mut Ui) {
     ui.slider(foot, sv, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
 }
 
-/// Revamped Smooth Tools panel: Focus hero card, Clock/Calendar/Reminders tiles,
-/// Notes & Habits cards, Calculator, Convert, Clipboard, File Shelf, Voice Mixer, Passwords & Accounts rows, and Spaces launcher card.
+/// Sleek, compact Tools panel (`<= 510 DIP`): single-line Focus bar, compact 3-tile row
+/// (`Clock`, `Calendar`, `Reminders`), and a crisp 2-column × 5-row tile grid for all 10 tools.
 pub fn tools_size(_st: &State, ctx: Ctx) -> (f32, f32) {
-    (412.0, 790.0f32.min(ctx.h - 24.0))
+    (420.0_f32.min(ctx.w - 24.0), 506.0_f32.min(ctx.h - 24.0))
 }
 
 pub fn draw_tools(ui: &mut Ui) {
@@ -1754,20 +1754,20 @@ pub fn draw_tools(ui: &mut Ui) {
     let mut a = ui.p.area().inset(15.0, 15.0);
     ui.out.entrance = Some(Entrance::card(0));
 
-    // Header: circular `<` back button + bold "Tools" (bounces cleanly on open).
-    let mut head = a.cut_top(36.0);
+    // Header: circular `<` back button + bold "Tools".
+    let mut head = a.cut_top(34.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Home));
+    let back = head.cut_left(32.0).center(32.0, 32.0);
+    ui.p.circle(back.cx(), back.cy(), 16.0, c.card);
+    ui.p.icon(g::LEFT, back, 15.5, c.text);
+    ui.spot(back, tr("Back"), 16.0, Act::Open(What::Home));
     head.cut_left(10.0);
-    ui.enter_heading("tools:hdr:title", tr("Tools"), head, 18.5, 700, c.text, Align::Left);
+    ui.enter_heading("tools:hdr:title", tr("Tools"), head, 18.0, 800, c.text, Align::Left);
 
-    // Row 1: Focus hero card (`25:00 ready` + large amber ring + active M3 wavy progress when running).
-    let focus_card = a.cut_top(106.0);
+    // Row 1: Sleek single-line Focus timer bar (`54 DIP`).
+    let focus_bar = a.cut_top(54.0);
     a.cut_top(10.0);
-    ui.card(focus_card);
+    ui.card(focus_bar);
     let (frac, secs, status, focus_act, running_now) = match &st.timer {
         Some(t) => {
             let l = t.left().as_secs_f32();
@@ -1777,26 +1777,33 @@ pub fn draw_tools(ui: &mut Ui) {
         }
         None => (0.42, st.cfg.home.focus_minutes * 60, tr("ready"), Act::Focus, false),
     };
-    let fs = ui.spot(focus_card, tr("Focus"), c.card_radius, focus_act);
+    let fs = ui.spot(focus_bar, tr("Focus"), c.card_radius, focus_act);
     if st.timer.is_some() {
         fs.alt = Act::TimerStop;
     }
-    let mut fc = focus_card.inset(18.0, 12.0);
-    let ring = fc.cut_right(66.0);
-    ui.p.ring(ring.cx(), ring.cy(), 27.0, 5.5, frac, c.warn, c.track);
-    ui.text(tr("Focus"), rect(fc.x, fc.y + 1.0, fc.w, 18.0), 13.5, 600, c.dim);
-    let time_s = countdown(secs);
-    let tw = ui.p.measure(&time_s, 32.0, 800).ceil() + 10.0;
-    ui.text(&time_s, rect(fc.x, fc.y + 20.0, tw.min(fc.w), 42.0), 32.0, 800, c.text);
-    if fc.w > tw + 24.0 {
-        ui.text(status, rect(fc.x + tw, fc.y + 38.0, fc.w - tw, 20.0), 13.5, 500, c.dim);
-    }
-    if st.timer.is_some() {
-        let wave_r = rect(fc.x, fc.bottom() - 13.0, (fc.w - 10.0).max(40.0), 12.0);
-        ui.wavy_progress("tools:focus:wave", wave_r, 1.0 - frac, c.warn, c.track, running_now);
-    }
+    let mut fc = focus_bar.inset(12.0, 8.0);
+    let ring = fc.cut_left(34.0).center(34.0, 34.0);
+    ui.p.ring(ring.cx(), ring.cy(), 14.5, 3.6, frac, c.warn, c.track);
+    ui.p.icon(g::TIMER, ring, 13.5, c.warn);
+    fc.cut_left(10.0);
 
-    // Row 2: 3 equal square tiles (Clock, Calendar, Reminders).
+    let play_btn = fc.cut_right(32.0).center(30.0, 30.0);
+    ui.p.circle(play_btn.cx(), play_btn.cy(), 15.0, c.warn);
+    if running_now {
+        ui.p.pause_bars((play_btn.cx(), play_btn.cy()), 4.8, ink_on(c.warn));
+    } else {
+        ui.p.play_triangle((play_btn.cx(), play_btn.cy()), 5.6, ink_on(c.warn));
+    }
+    fc.cut_right(10.0);
+
+    let time_s = countdown(secs);
+    let tw = ui.p.measure(&time_s, 17.5, 800).ceil() + 8.0;
+    ui.right(&time_s, fc.cut_right(tw), 17.5, 800, c.text);
+    fc.cut_right(6.0);
+    ui.text(tr("Focus"), rect(fc.x, fc.y + 1.0, fc.w, 19.0), 14.0, 700, c.text);
+    ui.text(status, rect(fc.x, fc.y + 20.0, fc.w, 15.0), 11.4, 500, c.dim);
+
+    // Row 2: Compact 3-tile row (`Clock`, `Calendar`, `Reminders`, `70 DIP`).
     let today = st.today();
     let cal_sub = format!("{} {}", weekday_short(today.weekday()).trim_end_matches('.'), today.d);
     let clock_sub = match &st.timer {
@@ -1810,168 +1817,25 @@ pub fn draw_tools(ui: &mut Ui) {
         tr("{} open").replace("{}", &open_todos.to_string())
     };
 
-    let row3 = a.cut_top(96.0).columns(3, 9.0);
+    let row3 = a.cut_top(70.0).columns(3, 8.0);
     a.cut_top(10.0);
-    let tiles: [(char, Color, &str, &str, Act); 3] = [
+    let tiles3: [(char, Color, &str, &str, Act); 3] = [
         (g::ALARM, rgb(0xf59e0b), tr("Clock"), &clock_sub, Act::Open(What::Home)),
         (g::CALENDAR, rgb(0xf87171), tr("Calendar"), &cal_sub, Act::Open(What::Notifications)),
         (g::BELL, rgb(0x38bdf8), tr("Reminders"), &rem_sub, Act::Open(What::Home)),
     ];
-    for (tile, (gl, col, title, sub, act)) in row3.into_iter().zip(tiles) {
+    for (tile, (gl, col, title, sub, act)) in row3.into_iter().zip(tiles3) {
         ui.card(tile);
         ui.spot(tile, title, c.card_radius, act);
-        let t = tile.inset(13.0, 12.0);
-        ui.p.icon(gl, rect(t.x, t.y, 24.0, 24.0), 21.0, col);
-        ui.text(title, rect(t.x, t.bottom() - 37.0, t.w, 19.0), 13.8, 700, c.text);
-        ui.text(sub, rect(t.x, t.bottom() - 18.0, t.w, 17.0), 12.0, 500, c.dim);
+        let t = tile.inset(11.0, 9.0);
+        ui.p.icon(gl, rect(t.x, t.y, 20.0, 20.0), 18.0, col);
+        ui.text(&super::ai::fit_line(ui, title, t.w, 12.8, 700), rect(t.x, t.bottom() - 31.0, t.w, 16.0), 12.8, 700, c.text);
+        ui.text(&super::ai::fit_line(ui, sub, t.w, 11.0, 500), rect(t.x, t.bottom() - 15.0, t.w, 14.0), 11.0, 500, c.dim);
     }
 
-    // Row 3: 2 large vertical cards — Notes (46%) and Habits (54%) so habit names + streak badges fit cleanly.
-    let mid = a.cut_top(146.0);
-    a.cut_top(10.0);
-    let gap = 10.0;
-    let notes_w = ((mid.w - gap) * 0.46).round();
-    let notes_r = rect(mid.x, mid.y, notes_w, mid.h);
-    let habits_r = rect(mid.x + notes_w + gap, mid.y, mid.w - notes_w - gap, mid.h);
-
-    // Notes card.
-    ui.card(notes_r);
-    ui.spot(notes_r, tr("Notes"), c.card_radius, Act::Open(What::Notes));
-    let mut nr = notes_r.inset(14.0, 14.0);
-    ui.text(tr("Notes"), nr.cut_top(22.0), 15.0, 700, c.text);
-    nr.cut_top(4.0);
-    if let Some(note) = st.quick_notes.first() {
-        let title = if note.title.trim().is_empty() { tr("Untitled") } else { note.title.trim() };
-        ui.text(title, nr.cut_top(20.0), 13.0, 600, c.text);
-        let preview = note.body.trim().replace('\n', " ");
-        if !preview.is_empty() {
-            ui.para(&preview, nr, 12.2, c.dim);
-        }
-    } else {
-        ui.para(tr("Write something down"), nr, 12.8, c.dim);
-    }
-
-    // Habits card (full-card hover FIRST, nested habit checkboxes SECOND!).
-    ui.card(habits_r);
-    ui.spot(habits_r, tr("Habits"), c.card_radius, Act::Open(What::Habits));
-    let mut hr = habits_r.inset(12.0, 14.0);
-    let h_head = hr.cut_top(22.0);
-    ui.text(tr("Habits"), h_head, 15.0, 700, c.text);
-    hr.cut_top(4.0);
-    if st.habits.is_empty() {
-        ui.para(tr("Start a streak"), hr, 12.8, c.dim);
-    } else {
-        for habit in st.habits.iter().take(3) {
-            let mut row = hr.cut_top(28.0);
-            if row.h < 22.0 {
-                break;
-            }
-            let done = habit.done_on(today);
-            let streak = habit.streak(today);
-            let cb = row.cut_left(18.0).center(16.0, 16.0);
-            ui.out.sprites.push(Sprite {
-                key: format!("tools:habit:{}", habit.id),
-                r: cb,
-                draw: Drawn::CheckDot { checked: done, bg: if done { c.good } else { c.faint }, fg: ink_on(c.good) },
-                magnify: false,
-                delay_ms: 0,
-            });
-            row.cut_left(5.0);
-            if streak > 0 {
-                let s_txt = format!("{streak}");
-                let sw = ui.p.measure(&s_txt, 11.0, 700).ceil() + 14.0;
-                let mut sr = row.cut_right(sw);
-                ui.p.icon(g::FLAME, sr.cut_left(12.0), 12.0, c.warn);
-                ui.text(&s_txt, sr, 11.0, 700, c.warn);
-                row.cut_right(4.0);
-            }
-            ui.text(&habit.name, row, 11.8, 600, if done { c.dim } else { c.text });
-            ui.spot(rect(cb.x - 2.0, row.y, habits_r.right() - cb.x - 10.0, row.h), &habit.name, 8.0, Act::HabitToggle(habit.id)).role = Role::Toggle(done);
-        }
-    }
-
-    // Row 4: 2 clean quick rows opening built-in Calculator (`What::Calc`) & Unit Converter (`What::Convert`).
-    let calc_row = a.cut_top(44.0);
-    let calc_hint = if !st.calc_result.is_empty() {
-        format!("{} = {}", st.calc_expr, st.calc_result)
-    } else {
-        tr("5 × 6, then Enter").to_string()
-    };
-    {
-        ui.spot(calc_row, tr("Calculator"), 12.0, Act::Open(What::Calc));
-        let mut r = calc_row.inset(8.0, 0.0);
-        ui.p.icon(g::CALC, r.cut_left(22.0), 18.0, c.dim);
-        r.cut_left(8.0);
-        let cw = ui.p.measure(tr("Calculator"), 14.2, 700) + 10.0;
-        ui.text(tr("Calculator"), r.cut_left(cw), 14.2, 700, c.text);
-        ui.right(&calc_hint, r, 13.0, 500, c.dim);
-    }
-    ui.p.fill(rect(a.x + 8.0, a.y, a.w - 16.0, 1.0), 0.0, c.line);
-    a.cut_top(1.0);
-
-    let conv_row = a.cut_top(44.0);
-    let conv_sample = match st.convert_preset.kind % 3 {
-        0 => "1 km = 0.621371 mi",
-        1 => "1 kg = 2.20462 lb",
-        _ => "20 °C = 68 °F",
-    };
-    let conv_shown = lumo_core::convert::eval_with_preset(st.draft(Field::Convert), st.convert_preset)
-        .map(|res| res.equation())
-        .unwrap_or_else(|| conv_sample.to_string());
-    {
-        let s = ui.spot(conv_row, tr("Convert"), 12.0, Act::Open(What::Convert));
-        s.alt = Act::ConvertCopy;
-        let mut r = conv_row.inset(8.0, 0.0);
-        ui.p.icon(g::CONVERT, r.cut_left(22.0), 18.0, c.dim);
-        r.cut_left(8.0);
-        let cw = ui.p.measure(tr("Convert"), 14.2, 700) + 10.0;
-        ui.text(tr("Convert"), r.cut_left(cw), 14.2, 700, c.text);
-        ui.right(&conv_shown, r, 13.0, 500, c.dim);
-    }
-    ui.p.fill(rect(a.x + 8.0, a.y, a.w - 16.0, 1.0), 0.0, c.line);
-    a.cut_top(1.0);
-
-    let clip_row = a.cut_top(43.0);
-    let clip_count = st.stash.items.len();
-    let clip_hint = if clip_count == 0 {
-        tr("History & stash").to_string()
-    } else {
-        lumo_core::i18n::plural(clip_count as u64, "item", "items")
-    };
-    {
-        ui.spot(clip_row, tr("Clipboard"), 12.0, Act::Open(What::Clips));
-        let mut r = clip_row.inset(8.0, 0.0);
-        ui.p.icon(g::CLIPBOARD, r.cut_left(22.0), 18.0, c.dim);
-        r.cut_left(8.0);
-        let cw = ui.p.measure(tr("Clipboard"), 14.2, 700) + 10.0;
-        ui.text(tr("Clipboard"), r.cut_left(cw), 14.2, 700, c.text);
-        ui.right(&clip_hint, r, 13.0, 500, c.dim);
-    }
-    ui.p.fill(rect(a.x + 8.0, a.y, a.w - 16.0, 1.0), 0.0, c.line);
-    a.cut_top(1.0);
-
-    let shelf_row = a.cut_top(43.0);
-    let shelf_count = st.shelf.len();
-    let shelf_hint = if shelf_count == 0 {
-        tr("Drop files here").to_string()
-    } else {
-        lumo_core::i18n::plural(shelf_count as u64, "file", "files")
-    };
-    {
-        ui.spot(shelf_row, tr("File Shelf"), 12.0, Act::OpenShelf);
-        let mut r = shelf_row.inset(8.0, 0.0);
-        ui.p.icon(g::SHELF, r.cut_left(22.0), 18.0, if shelf_count > 0 { c.accent } else { c.dim });
-        r.cut_left(8.0);
-        let sw = ui.p.measure(tr("File Shelf"), 14.2, 700) + 10.0;
-        ui.text(tr("File Shelf"), r.cut_left(sw), 14.2, 700, c.text);
-        ui.right(&shelf_hint, r, 13.0, 500, if shelf_count > 0 { c.accent } else { c.dim });
-    }
-    ui.p.fill(rect(a.x + 8.0, a.y, a.w - 16.0, 1.0), 0.0, c.line);
-    a.cut_top(1.0);
-
-    let voice_row = a.cut_top(43.0);
+    // Row 3..7: Crisp 2-column × 5-row compact tile grid (10 tools, uniform 50 DIP height).
     let voice_on = st.cfg.voice.enabled;
-    let voice_hint = if voice_on {
+    let voice_sub = if voice_on {
         let preset_name = st
             .cfg
             .voice
@@ -1983,63 +1847,87 @@ pub fn draw_tools(ui: &mut Ui) {
     } else {
         tr("Off").to_string()
     };
-    {
-        ui.spot(voice_row, tr("Voice Mixer"), 12.0, Act::OpenVoice);
-        let mut r = voice_row.inset(8.0, 0.0);
-        ui.p.icon(g::VOICE_MIXER, r.cut_left(22.0), 18.0, if voice_on { c.good } else { c.dim });
-        r.cut_left(8.0);
-        let vw = ui.p.measure(tr("Voice Mixer"), 14.2, 700) + 10.0;
-        ui.text(tr("Voice Mixer"), r.cut_left(vw), 14.2, 700, c.text);
-        ui.right(&super::ai::fit_line(ui, &voice_hint, r.w, 12.6, 600), r, 12.6, 600, if voice_on { c.good } else { c.dim });
-    }
-    a.cut_top(8.0);
-
-    // Compact 2-column quick action pills: Passwords (`What::Vault`) & Accounts (`What::Accounts`).
-    let pair = a.cut_top(40.0).columns(2, 8.0);
-    let vault_hint = if st.vault.unlocked {
-        tr("Unlocked")
-    } else if !st.cfg.vault.accounts.is_empty() {
-        tr("Locked")
+    let shelf_sub = if st.shelf.is_empty() {
+        tr("Drop files here").to_string()
     } else {
-        tr("Vault")
+        lumo_core::i18n::plural(st.shelf.len() as u64, "file", "files")
     };
-    {
-        ui.card(pair[0]);
-        ui.spot(pair[0], tr("Passwords"), 12.0, Act::OpenVault);
-        let mut r = pair[0].inset(12.0, 0.0);
-        ui.p.icon(g::KEY_ICON, r.cut_left(18.0), 16.5, c.accent);
-        r.cut_left(7.0);
-        let pw_w = ui.p.measure(tr("Passwords"), 13.0, 700).ceil() + 4.0;
-        ui.text(tr("Passwords"), r.cut_left(pw_w.min(r.w)), 13.0, 700, c.text);
-        if r.w >= 34.0 {
-            ui.right(vault_hint, r, 11.2, 500, c.dim);
-        }
+    let clip_sub = if st.stash.items.is_empty() {
+        tr("History & stash").to_string()
+    } else {
+        lumo_core::i18n::plural(st.stash.items.len() as u64, "item", "items")
+    };
+    let vault_sub = if st.vault.unlocked {
+        tr("Unlocked").to_string()
+    } else if !st.cfg.vault.accounts.is_empty() {
+        tr("Locked").to_string()
+    } else {
+        tr("Vault").to_string()
+    };
+    let total_accts = st.cfg.ai.connections.len() + st.cfg.vault.accounts.len() + st.mail_accounts().len();
+    let accts_sub = if total_accts > 0 {
+        format!("{total_accts} {}", tr("Connected"))
+    } else {
+        tr("AI, Vault & Mail").to_string()
+    };
+    let spaces_sub = if st.cfg.spaces.items.is_empty() {
+        tr("Several apps in one go").to_string()
+    } else {
+        lumo_core::i18n::plural(st.cfg.spaces.items.len() as u64, "space", "spaces")
+    };
+    let notes_sub = st
+        .quick_notes
+        .first()
+        .map(|n| if n.title.trim().is_empty() { tr("Untitled").to_string() } else { n.title.trim().to_string() })
+        .unwrap_or_else(|| tr("Write something down").to_string());
+    let habits_done = st.habits.iter().filter(|h| h.done_on(today)).count();
+    let habits_sub = if st.habits.is_empty() {
+        tr("Start a streak").to_string()
+    } else {
+        format!("{habits_done}/{} {}", st.habits.len(), tr("today"))
+    };
+    let calc_sub = if !st.calc_result.is_empty() {
+        format!("= {}", st.calc_result)
+    } else {
+        "5 × 6 = 30".to_string()
+    };
+    let conv_sub = match st.convert_preset.kind % 3 {
+        0 => "km ↔ mi",
+        1 => "kg ↔ lb",
+        _ => "°C ↔ °F",
     }
-    {
-        ui.card(pair[1]);
-        ui.spot(pair[1], tr("Accounts"), 12.0, Act::OpenAccounts(AccountsTab::Ai));
-        let mut r = pair[1].inset(12.0, 0.0);
-        ui.p.icon(g::USER_PLUS, r.cut_left(18.0), 16.5, c.accent);
-        r.cut_left(7.0);
-        let ac_w = ui.p.measure(tr("Accounts"), 13.0, 700).ceil() + 4.0;
-        ui.text(tr("Accounts"), r.cut_left(ac_w.min(r.w)), 13.0, 700, c.text);
-        let total_accts = st.cfg.ai.connections.len() + st.cfg.vault.accounts.len() + st.mail_accounts().len();
-        if total_accts > 0 && r.w >= 24.0 {
-            ui.right(&total_accts.to_string(), r, 11.5, 700, c.dim);
-        }
-    }
-    a.cut_top(10.0);
+    .to_string();
 
-    // Row 5: Bottom Spaces launcher card (`Several apps in one go >`).
-    let spaces_card = a.cut_top(64.0);
-    ui.card(spaces_card);
-    ui.spot(spaces_card, tr("Spaces"), c.card_radius, Act::Open(What::Spaces));
-    let mut sc = spaces_card.inset(16.0, 0.0);
-    ui.p.icon(g::SPACES, sc.cut_left(26.0), 22.0, c.text);
-    sc.cut_left(12.0);
-    ui.p.icon(g::RIGHT, sc.cut_right(16.0), 15.5, c.dim);
-    ui.text(tr("Spaces"), rect(sc.x, sc.y + 11.0, sc.w, 21.0), 14.8, 700, c.text);
-    ui.text(tr("Several apps in one go"), rect(sc.x, sc.y + 33.0, sc.w, 18.0), 12.5, 500, c.dim);
+    let grid_items: [(char, Color, &str, String, Act); 10] = [
+        (g::VOICE_MIXER, if voice_on { c.good } else { c.accent }, tr("Voice Mixer"), voice_sub, Act::OpenVoice),
+        (g::SHELF, rgb(0x38bdf8), tr("File Shelf"), shelf_sub, Act::OpenShelf),
+        (g::CLIPBOARD, rgb(0xa78bfa), tr("Clipboard"), clip_sub, Act::Open(What::Clips)),
+        (g::KEY_ICON, rgb(0x22c55e), tr("Passwords"), vault_sub, Act::OpenVault),
+        (g::USER_PLUS, c.accent, tr("Accounts"), accts_sub, Act::OpenAccounts(AccountsTab::Ai)),
+        (g::SPACES, rgb(0xec4899), tr("Spaces"), spaces_sub, Act::Open(What::Spaces)),
+        (g::NOTES, rgb(0xf59e0b), tr("Notes"), notes_sub, Act::Open(What::Notes)),
+        (g::FLAME, rgb(0xf97316), tr("Habits"), habits_sub, Act::Open(What::Habits)),
+        (g::CALC, rgb(0x60a5fa), tr("Calculator"), calc_sub, Act::Open(What::Calc)),
+        (g::CONVERT, rgb(0x14b8a6), tr("Convert"), conv_sub, Act::Open(What::Convert)),
+    ];
+
+    for (ri, pair) in grid_items.chunks(2).enumerate() {
+        let row = a.cut_top(50.0);
+        if ri < 4 {
+            a.cut_top(8.0);
+        }
+        for (cell, (gl, col, title, sub, act)) in row.columns(2, 8.0).into_iter().zip(pair.iter()) {
+            ui.card(cell);
+            ui.spot(cell, title, c.card_radius, act.clone());
+            let mut r = cell.inset(10.0, 8.0);
+            let badge = r.cut_left(32.0).center(32.0, 32.0);
+            ui.p.fill(badge, 9.0, col.alpha(if c.dark { 0.18 } else { 0.12 }));
+            ui.p.icon(*gl, badge, 16.5, *col);
+            r.cut_left(9.0);
+            ui.text(&super::ai::fit_line(ui, title, r.w, 12.8, 700), rect(r.x, r.y + 1.0, r.w, 17.0), 12.8, 700, c.text);
+            ui.text(&super::ai::fit_line(ui, sub, r.w, 11.0, 500), rect(r.x, r.y + 18.0, r.w, 15.0), 11.0, 500, c.dim);
+        }
+    }
 }
 
 /// Compact Smooth Quick Notes scratchpad, saved locally in `notes.json`.

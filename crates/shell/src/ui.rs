@@ -230,6 +230,9 @@ pub struct Spot {
     pub role: Role,
     /// Corner radius of the hover highlight; `None`: no highlight.
     pub glow: Option<f32>,
+    /// When `true`, `Surface::hover` NEVER draws a generic `Frame` hover rectangle over this spot
+    /// (used for segmented tabs driven by GPU `TabPill` so hover never creates double pills!).
+    pub no_hover_plate: bool,
     /// A slider's value.
     pub value: f32,
     /// Shown in a bubble while hovering.
@@ -272,12 +275,21 @@ pub enum Drawn {
     ToggleThumb {
         col: Color,
     },
-    /// Animated gliding active pill for every segmented control.
+    /// Legacy animated gliding active pill (superseded by GPU underlay `Drawn::TabPill`).
+    #[allow(dead_code)]
     SegmentPill {
         label: String,
         bg: Color,
         fg: Color,
         radius: f32,
+    },
+    /// True GPU DirectComposition underlay sliding pill (`lumo_compose::TabPill`) gliding strictly
+    /// BELOW crisp Direct2D text labels with zero text blur and zero double-pill hover collision.
+    TabPill {
+        key: u64,
+        rect: Rect,
+        rad: f32,
+        color: Color,
     },
     /// Bouncy popping counter / status badge pill (unread notifications, live tags).
     BadgePill {
@@ -439,6 +451,9 @@ impl PartialEq for Drawn {
             (Drawn::ToggleThumb { col: a }, Drawn::ToggleThumb { col: b }) => a == b,
             (Drawn::SegmentPill { label: al, bg: ab, fg: af, radius: ar }, Drawn::SegmentPill { label: bl, bg: bb, fg: bf, radius: br }) => {
                 al == bl && ab == bb && af == bf && ar == br
+            }
+            (Drawn::TabPill { key: ak, rect: ar, rad: ad, color: ac }, Drawn::TabPill { key: bk, rect: br, rad: bd, color: bc }) => {
+                ak == bk && ar == br && (ad - bd).abs() < 0.05 && ac == bc
             }
             (Drawn::BadgePill { text: at, bg: ab, fg: af }, Drawn::BadgePill { text: bt, bg: bb, fg: bf }) => at == bt && ab == bb && af == bf,
             (Drawn::PulseDot { col: a }, Drawn::PulseDot { col: b }) => a == b,
@@ -631,6 +646,8 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// True during static offscreen `--render` so `tab_pill` paints directly under D2D text.
+    pub offscreen: bool,
 }
 
 /// What depends on the screen the view is on.
@@ -652,10 +669,13 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, offscreen: false }
     }
     pub fn with_palette(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, c: Palette) -> Self {
-        Ui { p, st, c, out: Out::default(), ctx }
+        Ui { p, st, c, out: Out::default(), ctx, offscreen: false }
+    }
+    pub fn with_palette_offscreen(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, c: Palette) -> Self {
+        Ui { p, st, c, out: Out::default(), ctx, offscreen: true }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -692,6 +712,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             detail: String::new(),
             role: Role::Button,
             glow: Some(glow),
+            no_hover_plate: false,
             value: 0.0,
             tip: None,
             drag: None,
@@ -815,12 +836,44 @@ impl<'a, 'p> Ui<'a, 'p> {
         s.glow = None;
         s.value = v;
     }
+    /// Emit a true GPU DirectComposition underlay sliding pill (`lumo_compose::TabPill`) that
+    /// glides strictly underneath crisp Direct2D text labels (and paints directly in `--render`).
+    pub fn tab_pill(&mut self, key: u64, active_rect: Rect, rad: f32, color: Color) {
+        if self.offscreen {
+            self.p.fill(active_rect, rad, color);
+        }
+        self.out.sprites.push(Sprite {
+            key: format!("seg:tab:{key}"),
+            r: active_rect,
+            draw: Drawn::TabPill { key, rect: active_rect, rad, color },
+            magnify: false,
+            delay_ms: 0,
+        });
+    }
+    /// Clickable segmented tab spot with `no_hover_plate = true` so the generic hover `Frame`
+    /// never draws a colliding second rectangle over a sliding `TabPill`.
+    pub fn tab_spot(&mut self, r: Rect, label: &str, active: bool, act: Act) -> &mut Spot {
+        let s = self.spot(r, label, 0.0, act);
+        s.role = Role::Radio(active);
+        s.glow = None;
+        s.no_hover_plate = true;
+        s
+    }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
         let outer_r = (r.h / 2.0).min(self.c.control_radius);
         let inner_r = (outer_r - 2.5).max(5.0);
         self.p.fill(r, outer_r, self.c.well);
         let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
-        let key_head = items.first().map_or("", |i| i.0.as_str());
+        // Stable deterministic FNV-1a key per segmented group so the single GPU `TabPill` glides smoothly across clicks.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (lbl, _, _) in items {
+            for b in lbl.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x100000001b3);
+        }
         let pill_bg = match self.c.pack {
             lumo_core::color::Pack::Poster | lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Pebbles => self.c.accent,
             _ => self.c.raised,
@@ -829,20 +882,16 @@ impl<'a, 'p> Ui<'a, 'p> {
             lumo_core::color::Pack::Poster | lumo_core::color::Pack::Graphite | lumo_core::color::Pack::Pebbles => self.c.on_accent,
             _ => self.c.text,
         };
+        if let Some((_, cell)) = items.iter().zip(&cells).find(|(( _, on, _), _)| *on) {
+            self.tab_pill(h, *cell, inner_r, pill_bg);
+        }
         for ((label, on, act), cell) in items.iter().zip(cells) {
             if *on {
-                self.out.sprites.push(Sprite {
-                    key: format!("seg:{key_head}:{}", items.len()),
-                    r: cell,
-                    draw: Drawn::SegmentPill { label: label.clone(), bg: pill_bg, fg: pill_fg, radius: inner_r },
-                    magnify: false,
-                    delay_ms: 0,
-                });
+                self.center(label, cell.inset(4.0, 0.0), 12.5, 700, pill_fg);
             } else {
                 self.center(label, cell.inset(4.0, 0.0), 12.5, 600, self.c.dim);
             }
-            let s = self.spot(cell, label, inner_r, act.clone());
-            s.role = Role::Radio(*on);
+            self.tab_spot(cell, label, *on, act.clone());
         }
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
@@ -1361,6 +1410,8 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             p.fill(r, *radius, *bg);
             p.text(label, r.inset(4.0, 0.0), Ui::style(12.5, 700, *fg, Align::Center));
         }
+        // Rendered strictly underneath D2D text (via GPU `TabPill` live or `Ui::tab_pill` when offscreen).
+        Drawn::TabPill { .. } => {}
         Drawn::BadgePill { text, bg, fg } => {
             p.fill(r, r.h / 2.0, *bg);
             p.text(text, r.inset(2.0, 0.0), Ui::style((r.h * 0.56).clamp(9.5, 11.5), 700, *fg, Align::Center));
@@ -1715,6 +1766,8 @@ fn slider_sprite_key(slide: &Slide) -> String {
         Slide::IconSize => "sld:is".into(),
         Slide::Magnify => "sld:mag".into(),
         Slide::VoiceInputGain => "sld:v:in".into(),
+        Slide::VoiceInputGainDb => "sld:v:indb".into(),
+        Slide::VoiceMicPan => "sld:v:pan".into(),
         Slide::VoiceMonitorGain => "sld:v:mon".into(),
         Slide::VoiceRoutedAppGain => "sld:v:app".into(),
         Slide::VoiceGateThresh => "sld:v:gate".into(),
@@ -1726,6 +1779,17 @@ fn slider_sprite_key(slide: &Slide) -> String {
         Slide::VoiceEqLow => "sld:v:eql".into(),
         Slide::VoiceEqMid => "sld:v:eqm".into(),
         Slide::VoiceEqHigh => "sld:v:eqh".into(),
+        Slide::VoiceToneWarmth => "sld:v:tw".into(),
+        Slide::VoiceTonePresence => "sld:v:tp".into(),
+        Slide::VoiceAirHarmonics => "sld:v:ah".into(),
+        Slide::VoiceAirRangeKhz => "sld:v:ar".into(),
+        Slide::VoiceAirMix => "sld:v:am".into(),
+        Slide::VoiceSubDepth => "sld:v:sd".into(),
+        Slide::VoiceSubFreqHz => "sld:v:sf".into(),
+        Slide::VoiceSubMix => "sld:v:sm".into(),
+        Slide::VoicePingTimeMs => "sld:v:pt".into(),
+        Slide::VoicePingFeedback => "sld:v:pf".into(),
+        Slide::VoicePingMix => "sld:v:pm".into(),
         Slide::VoiceFxMix => "sld:v:fxm".into(),
         Slide::VoicePitch => "sld:v:pit".into(),
     }
@@ -1740,6 +1804,10 @@ fn toggle_sprite_key(label: &str, act: &Act) -> String {
         Act::DiskToggleTarget(id) => format!("tog:diskt:{id}"),
         Act::VoiceTogglePower => "tog:voice_pwr".into(),
         Act::VoiceToggleMonitor => "tog:voice_mon".into(),
+        Act::VoiceToggleBus(b) => format!("tog:voice_bus:{b}"),
+        Act::VoiceToggleMicMute => "tog:voice_mute".into(),
+        Act::VoiceToggleMicMono => "tog:voice_mono".into(),
+        Act::VoiceToggleAppBus(b) => format!("tog:voice_appbus:{b}"),
         Act::UninstallToggleForce => "tog:uninst_force".into(),
         Act::UninstallToggleRecycle => "tog:uninst_recycle".into(),
         Act::UninstallToggleRemnant(idx) => format!("tog:uninst_rem:{idx}"),

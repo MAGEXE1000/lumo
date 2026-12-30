@@ -766,7 +766,18 @@ impl App {
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
             Slide::Magnify => self.set(|c| c.bar.magnify_scale = ((Bar::MAGNIFY_MIN + (Bar::MAGNIFY_MAX - Bar::MAGNIFY_MIN) * v) * 50.0).round() / 50.0),
             Slide::VoiceInputGain => {
-                self.st.cfg.voice.input_gain = (v * 2.0).clamp(0.0, 2.0);
+                let lin = (v * 2.0).clamp(0.0, 2.0);
+                self.st.cfg.voice.input_gain_db = if lin <= 1e-4 { -24.0 } else { (20.0 * lin.log10()).clamp(-24.0, 18.0) };
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Slide::VoiceInputGainDb => {
+                self.st.cfg.voice.input_gain_db = (-24.0 + v * 42.0).clamp(-24.0, 18.0);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Slide::VoiceMicPan => {
+                self.st.cfg.voice.mic_pan = (-1.0 + v * 2.0).clamp(-1.0, 1.0);
                 self.push_voice_live();
                 self.save_voice_debounced();
             }
@@ -789,6 +800,17 @@ impl App {
             Slide::VoiceEqLow => self.edit_voice_dsp(|d| d.eq_low_db = -12.0 + v * 24.0),
             Slide::VoiceEqMid => self.edit_voice_dsp(|d| d.eq_mid_db = -12.0 + v * 24.0),
             Slide::VoiceEqHigh => self.edit_voice_dsp(|d| d.eq_high_db = -12.0 + v * 24.0),
+            Slide::VoiceToneWarmth => self.edit_voice_dsp(|d| d.voice_tone_warmth = -1.0 + v * 2.0),
+            Slide::VoiceTonePresence => self.edit_voice_dsp(|d| d.voice_tone_presence = v),
+            Slide::VoiceAirHarmonics => self.edit_voice_dsp(|d| d.air_exciter_harmonics = v),
+            Slide::VoiceAirRangeKhz => self.edit_voice_dsp(|d| d.air_exciter_range_khz = 2.0 + v * 10.0),
+            Slide::VoiceAirMix => self.edit_voice_dsp(|d| d.air_exciter_mix = v),
+            Slide::VoiceSubDepth => self.edit_voice_dsp(|d| d.sub_bass_depth = v),
+            Slide::VoiceSubFreqHz => self.edit_voice_dsp(|d| d.sub_bass_freq_hz = 40.0 + v * 120.0),
+            Slide::VoiceSubMix => self.edit_voice_dsp(|d| d.sub_bass_mix = v),
+            Slide::VoicePingTimeMs => self.edit_voice_dsp(|d| d.ping_pong_time_ms = 60.0 + v * 740.0),
+            Slide::VoicePingFeedback => self.edit_voice_dsp(|d| d.ping_pong_feedback = v * 0.85),
+            Slide::VoicePingMix => self.edit_voice_dsp(|d| d.ping_pong_mix = v),
             Slide::VoiceFxMix => self.edit_voice_dsp(|d| d.fx_mix = v),
             Slide::VoicePitch => self.edit_voice_dsp(|d| d.pitch_semitones = -12.0 + v * 24.0),
         }

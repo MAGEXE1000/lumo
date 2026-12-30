@@ -3,9 +3,10 @@
 //! - `scan_disk_breakdown()` computes real `C:\` category divisions (`Apps`, `System`,
 //!   `Media & Games`, `Downloads & Docs`, `Caches & Temp`, `Recycle Bin`, `Other`, `Free`) in
 //!   parallel under a strict time budget (`< 450 ms`) with caching.
-//! - `scan_cleanup_targets()` + `run_cleanup()` safely calculate and free User Temp, Windows Temp,
-//!   Recycle Bin, Browser Caches, DirectX/GPU Shader Caches, Windows Thumbnails, Crash Dumps,
-//!   Delivery Optimization Cache, and optional Old Downloads Installers (`> 30 days`, unchecked by default).
+//! - `scan_cleanup_targets()` + `run_cleanup()` safely calculate and free 8 Quick targets
+//!   (`UserTemp`, `WindowsTemp`, `RecycleBin`, `BrowserCaches`, `ShaderCache`, `ThumbnailCache`,
+//!   `CrashDumps`, `DeliveryOpt`) and 5 Deep opt-in targets (`WindowsUpdate`, `AppCaches`,
+//!   `DevCaches`, `WindowsLogs`, `OldInstallers`).
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +23,7 @@ use windows::Win32::UI::Shell::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CleanupKind {
+    // Quick (safe everyday cleanup, `deep = false`)
     RecycleBin,
     UserTemp,
     WindowsTemp,
@@ -30,11 +32,16 @@ pub enum CleanupKind {
     ThumbnailCache,
     CrashDumps,
     DeliveryOpt,
+    // Deep (power-user reclamation, `deep = true`, opt-in / unchecked by default)
+    WindowsUpdate,
+    AppCaches,
+    DevCaches,
+    WindowsLogs,
     OldInstallers,
 }
 
 impl CleanupKind {
-    pub const ALL: [CleanupKind; 9] = [
+    pub const ALL: [CleanupKind; 13] = [
         CleanupKind::UserTemp,
         CleanupKind::WindowsTemp,
         CleanupKind::RecycleBin,
@@ -43,6 +50,10 @@ impl CleanupKind {
         CleanupKind::ThumbnailCache,
         CleanupKind::CrashDumps,
         CleanupKind::DeliveryOpt,
+        CleanupKind::WindowsUpdate,
+        CleanupKind::AppCaches,
+        CleanupKind::DevCaches,
+        CleanupKind::WindowsLogs,
         CleanupKind::OldInstallers,
     ];
 
@@ -56,6 +67,10 @@ impl CleanupKind {
             CleanupKind::ThumbnailCache => "thumbnails",
             CleanupKind::CrashDumps => "crash-dumps",
             CleanupKind::DeliveryOpt => "delivery-opt",
+            CleanupKind::WindowsUpdate => "windows-update",
+            CleanupKind::AppCaches => "app-caches",
+            CleanupKind::DevCaches => "dev-caches",
+            CleanupKind::WindowsLogs => "windows-logs",
             CleanupKind::OldInstallers => "old-installers",
         }
     }
@@ -70,12 +85,27 @@ impl CleanupKind {
             CleanupKind::ThumbnailCache => "Thumbnail cache",
             CleanupKind::CrashDumps => "Crash dumps",
             CleanupKind::DeliveryOpt => "Delivery optimization",
+            CleanupKind::WindowsUpdate => "Windows Update cache",
+            CleanupKind::AppCaches => "App caches",
+            CleanupKind::DevCaches => "Dev package caches",
+            CleanupKind::WindowsLogs => "Windows logs",
             CleanupKind::OldInstallers => "Old installers (30d+)",
         }
     }
 
+    pub const fn is_deep(self) -> bool {
+        matches!(
+            self,
+            CleanupKind::WindowsUpdate
+                | CleanupKind::AppCaches
+                | CleanupKind::DevCaches
+                | CleanupKind::WindowsLogs
+                | CleanupKind::OldInstallers
+        )
+    }
+
     pub const fn default_checked(self) -> bool {
-        !matches!(self, CleanupKind::OldInstallers)
+        !self.is_deep()
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -176,6 +206,7 @@ pub struct CleanupTarget {
     pub bytes: u64,
     pub file_count: u64,
     pub default_checked: bool,
+    pub deep: bool,
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -246,6 +277,7 @@ fn firefox_cache_dirs(local: &Path) -> Vec<PathBuf> {
 
 fn dirs_for(kind: CleanupKind) -> Vec<PathBuf> {
     let local = env_path("LOCALAPPDATA");
+    let roaming = env_path("APPDATA");
     let user = env_path("USERPROFILE");
     let win = env_path("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     match kind {
@@ -260,18 +292,42 @@ fn dirs_for(kind: CleanupKind) -> Vec<PathBuf> {
             p.is_dir().then_some(p).into_iter().collect()
         }
         CleanupKind::BrowserCaches => {
-            let Some(local) = local else { return vec![] };
             let mut out = Vec::new();
-            for rel in [
-                r"Google\Chrome\User Data",
-                r"Microsoft\Edge\User Data",
-                r"BraveSoftware\Brave-Browser\User Data",
-                r"BraveSoftware\Brave-Browser-Nightly\User Data",
-                r"BraveSoftware\Brave-Browser-Beta\User Data",
-            ] {
-                out.extend(chromium_cache_dirs(local.join(rel)));
+            if let Some(ref local) = local {
+                for rel in [
+                    r"Google\Chrome\User Data",
+                    r"Microsoft\Edge\User Data",
+                    r"BraveSoftware\Brave-Browser\User Data",
+                    r"BraveSoftware\Brave-Browser-Nightly\User Data",
+                    r"BraveSoftware\Brave-Browser-Beta\User Data",
+                    r"Vivaldi\User Data",
+                ] {
+                    out.extend(chromium_cache_dirs(local.join(rel)));
+                }
+                for opera in [
+                    r"Opera Software\Opera Stable\Cache",
+                    r"Opera Software\Opera GX Stable\Cache",
+                    r"Opera Software\Opera Stable\System Cache",
+                    r"Opera Software\Opera GX Stable\System Cache",
+                ] {
+                    let p = local.join(opera);
+                    if p.is_dir() {
+                        out.push(p);
+                    }
+                }
+                out.extend(firefox_cache_dirs(local));
             }
-            out.extend(firefox_cache_dirs(&local));
+            if let Some(ref roaming) = roaming {
+                for opera in [
+                    r"Opera Software\Opera Stable\Cache",
+                    r"Opera Software\Opera GX Stable\Cache",
+                ] {
+                    let p = roaming.join(opera);
+                    if p.is_dir() {
+                        out.push(p);
+                    }
+                }
+            }
             out
         }
         CleanupKind::ShaderCache => {
@@ -299,14 +355,25 @@ fn dirs_for(kind: CleanupKind) -> Vec<PathBuf> {
         CleanupKind::CrashDumps => {
             let mut out = Vec::new();
             if let Some(l) = &local {
-                let d = l.join("CrashDumps");
-                if d.is_dir() {
-                    out.push(d);
+                for rel in [
+                    "CrashDumps",
+                    r"Microsoft\Windows\WER\ReportArchive",
+                    r"Microsoft\Windows\WER\ReportQueue",
+                ] {
+                    let d = l.join(rel);
+                    if d.is_dir() {
+                        out.push(d);
+                    }
                 }
             }
-            let mini = win.join("Minidump");
-            if mini.is_dir() {
-                out.push(mini);
+            for sys_d in [
+                win.join("Minidump"),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive"),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportQueue"),
+            ] {
+                if sys_d.is_dir() {
+                    out.push(sys_d);
+                }
             }
             out
         }
@@ -315,6 +382,76 @@ fn dirs_for(kind: CleanupKind) -> Vec<PathBuf> {
             let p2 = PathBuf::from(r"C:\ProgramData\Microsoft\Windows\DeliveryOptimization\Cache");
             [p, p2].into_iter().filter(|d| d.is_dir()).collect()
         }
+        CleanupKind::WindowsUpdate => {
+            let p = win.join(r"SoftwareDistribution\Download");
+            p.is_dir().then_some(p).into_iter().collect()
+        }
+        CleanupKind::AppCaches => {
+            let mut out = Vec::new();
+            let electron_subs = ["Cache\\Cache_Data", "Cache", "Code Cache", "GPUCache", "DawnCache"];
+            if let Some(ref roaming) = roaming {
+                for app in ["discord", "discordcanary", "discordptb", "Slack", "Code", "Code - Insiders", "Cursor"] {
+                    let root = roaming.join(app);
+                    if !root.is_dir() {
+                        continue;
+                    }
+                    for sub in electron_subs {
+                        let d = root.join(sub);
+                        if d.is_dir() {
+                            out.push(d);
+                        }
+                    }
+                }
+            }
+            if let Some(ref local) = local {
+                for rel in [
+                    r"Spotify\Data",
+                    r"Spotify\Browser\Cache",
+                    r"Spotify\Storage",
+                    r"Packages\SpotifyAB.SpotifyMusic_zpdnekdrzrea0\LocalCache\Spotify\Data",
+                ] {
+                    let d = local.join(rel);
+                    if d.is_dir() {
+                        out.push(d);
+                    }
+                }
+            }
+            out
+        }
+        CleanupKind::DevCaches => {
+            let mut out = Vec::new();
+            if let Some(ref local) = local {
+                for rel in ["npm-cache", r"pip\Cache", r"NuGet\v3-cache", r"Yarn\Cache", r"pnpm-store\v3"] {
+                    let d = local.join(rel);
+                    if d.is_dir() {
+                        out.push(d);
+                    }
+                }
+            }
+            if let Some(ref roaming) = roaming {
+                let d = roaming.join("npm-cache");
+                if d.is_dir() {
+                    out.push(d);
+                }
+            }
+            if let Some(ref u) = user {
+                for rel in [r".cargo\registry\cache", r".nuget\packages\.tools"] {
+                    let d = u.join(rel);
+                    if d.is_dir() {
+                        out.push(d);
+                    }
+                }
+            }
+            out
+        }
+        CleanupKind::WindowsLogs => [
+            win.join(r"Logs\CBS"),
+            win.join(r"Logs\DISM"),
+            win.join("Panther"),
+        ]
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .collect(),
         CleanupKind::OldInstallers => user
             .map(|u| u.join("Downloads"))
             .filter(|d| d.is_dir())
@@ -333,16 +470,25 @@ fn is_old_installer_file(path: &Path, meta: &std::fs::Metadata, cutoff: SystemTi
         .extension()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "exe" | "msi") {
+    if !matches!(ext.as_str(), "exe" | "msi" | "msix") {
         return false;
     }
     meta.modified().is_ok_and(|m| m <= cutoff)
+}
+
+fn is_log_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "log" | "etl" | "cab" | "txt")
 }
 
 #[derive(Clone, Copy)]
 enum FileFilter {
     All,
     ThumbOnly,
+    LogsOnly,
     OldInstaller(SystemTime),
 }
 
@@ -364,7 +510,7 @@ fn scan_dir_bounded(dir: &Path, filter: FileFilter, depth: u8, budget: &mut usiz
             continue;
         }
         if ft.is_dir() {
-            if matches!(filter, FileFilter::All) {
+            if matches!(filter, FileFilter::All | FileFilter::LogsOnly) {
                 let (b, c) = scan_dir_bounded(&path, filter, depth - 1, budget, deadline);
                 bytes = bytes.saturating_add(b);
                 count = count.saturating_add(c);
@@ -374,6 +520,7 @@ fn scan_dir_bounded(dir: &Path, filter: FileFilter, depth: u8, budget: &mut usiz
             let keep = match filter {
                 FileFilter::All => true,
                 FileFilter::ThumbOnly => is_thumb_cache_file(&path),
+                FileFilter::LogsOnly => is_log_file(&path),
                 FileFilter::OldInstaller(cutoff) => is_old_installer_file(&path, &m, cutoff),
             };
             if keep {
@@ -396,16 +543,19 @@ fn clean_dir_contents(dir: &Path, filter: FileFilter, depth: u8, report: &mut Cl
             continue;
         }
         if ft.is_dir() {
-            if !matches!(filter, FileFilter::All) {
+            if !matches!(filter, FileFilter::All | FileFilter::LogsOnly) {
                 continue;
             }
             clean_dir_contents(&path, filter, depth - 1, report);
-            let _ = std::fs::remove_dir(&path);
+            if matches!(filter, FileFilter::All) {
+                let _ = std::fs::remove_dir(&path);
+            }
         } else if ft.is_file() {
             let Ok(m) = entry.metadata() else { continue };
             let keep = match filter {
                 FileFilter::All => true,
                 FileFilter::ThumbOnly => is_thumb_cache_file(&path),
+                FileFilter::LogsOnly => is_log_file(&path),
                 FileFilter::OldInstaller(cutoff) => is_old_installer_file(&path, &m, cutoff),
             };
             if !keep {
@@ -425,6 +575,7 @@ fn clean_dir_contents(dir: &Path, filter: FileFilter, depth: u8, report: &mut Cl
 fn filter_for(kind: CleanupKind) -> FileFilter {
     match kind {
         CleanupKind::ThumbnailCache => FileFilter::ThumbOnly,
+        CleanupKind::WindowsLogs => FileFilter::LogsOnly,
         CleanupKind::OldInstallers => {
             let cutoff = SystemTime::now().checked_sub(Duration::from_secs(30 * 86_400)).unwrap_or(SystemTime::UNIX_EPOCH);
             FileFilter::OldInstaller(cutoff)
@@ -433,7 +584,7 @@ fn filter_for(kind: CleanupKind) -> FileFilter {
     }
 }
 
-/// Fast multi-threaded scan of all safe Disk Cleanup targets (strict time guard).
+/// Fast multi-threaded scan of all safe Disk Cleanup targets (8 Quick + 5 Deep, strict time guard).
 pub fn scan_cleanup_targets() -> Vec<CleanupTarget> {
     let deadline = Instant::now() + Duration::from_millis(420);
     let kinds = CleanupKind::ALL;
@@ -463,6 +614,7 @@ pub fn scan_cleanup_targets() -> Vec<CleanupTarget> {
                         bytes,
                         file_count,
                         default_checked: kind.default_checked(),
+                        deep: kind.is_deep(),
                     }
                 })
             })
@@ -753,8 +905,19 @@ mod tests {
 
         let targets = scan_cleanup_targets();
         assert_eq!(targets.len(), CleanupKind::ALL.len());
-        let old = targets.iter().find(|t| t.kind == CleanupKind::OldInstallers).unwrap();
-        assert!(!old.default_checked, "Old installers must be unchecked by default for safety");
-        assert!(targets.iter().find(|t| t.kind == CleanupKind::UserTemp).unwrap().default_checked);
+        assert_eq!(targets.iter().filter(|t| !t.deep).count(), 8);
+        assert_eq!(targets.iter().filter(|t| t.deep).count(), 5);
+        for t in &targets {
+            if t.deep {
+                assert!(!t.default_checked, "Deep target {:?} must be opt-in / unchecked by default", t.kind);
+            } else {
+                assert!(t.default_checked, "Quick target {:?} should be checked by default", t.kind);
+            }
+        }
+        assert!(targets.iter().any(|t| t.kind == CleanupKind::WindowsUpdate && t.deep));
+        assert!(targets.iter().any(|t| t.kind == CleanupKind::AppCaches && t.deep));
+        assert!(targets.iter().any(|t| t.kind == CleanupKind::DevCaches && t.deep));
+        assert!(targets.iter().any(|t| t.kind == CleanupKind::WindowsLogs && t.deep));
+        assert!(targets.iter().any(|t| t.kind == CleanupKind::OldInstallers && t.deep));
     }
 }

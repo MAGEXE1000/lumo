@@ -1181,10 +1181,14 @@ impl App {
             }
             Tick::DiskReveal => {
                 if self.panel() == Some(&What::Disk) {
-                    self.dirty |= topic::VIEW;
-                    if !self.st.disk_reveal.settled(Instant::now()) {
+                    let now = Instant::now();
+                    let val = self.st.disk_reveal.value(now);
+                    if val >= 0.998 || self.st.disk_reveal.settled(now) {
+                        self.st.disk_reveal.set(1.0);
+                    } else {
                         self.later(Tick::DiskReveal, 16);
                     }
+                    self.dirty |= topic::VIEW;
                 }
             }
         }
@@ -1635,8 +1639,7 @@ impl App {
                 }
                 st.disk_targets = targets;
                 st.disk_loading = false;
-                let need_reveal = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Disk) && st.disk_reveal.target() < 0.99;
-                if need_reveal {
+                if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Disk) {
                     self.animate_disk_reveal();
                 }
                 self.dirty |= topic::STATS | topic::VIEW;
@@ -4982,18 +4985,9 @@ impl App {
     }
 
     /// Build the current WASAPI/DSP routing config for `lumo_platform::voice::VoiceEngine`.
+    /// Build the current WASAPI/DSP multi-bus routing config for `lumo_platform::voice::VoiceEngine`.
     pub fn build_voice_route(&self) -> os::voice::VoiceRouteConfig {
-        let v = &self.st.cfg.voice;
-        os::voice::VoiceRouteConfig {
-            input_device_id: v.input_device.clone(),
-            virtual_output_id: v.virtual_output.clone(),
-            monitor_device_id: v.monitor_device.clone(),
-            monitor_on: v.monitor_on,
-            monitor_gain: v.monitor_gain,
-            routed_app_exe: v.routed_app.clone(),
-            routed_app_gain: v.routed_app_gain,
-            dsp: os::voice::VoiceDspParams::from_core(&v.dsp, v.input_gain),
-        }
+        os::voice::VoiceRouteConfig::from_core(&self.st.cfg.voice)
     }
 
     /// Lazy-allocate and start the Coda Voice Mixer audio engine (zero threads when disabled!).
@@ -5015,7 +5009,7 @@ impl App {
         self.dirty |= topic::SOUND | topic::VIEW;
     }
 
-    /// Restart `VoiceEngine` when routing endpoints (mic / virtual out / monitor out / routed app) change.
+    /// Restart `VoiceEngine` when routing endpoints (mic / A1 / A2 / B1 / B2 / routed app) change.
     pub fn restart_voice_if_running(&mut self) {
         if self.st.cfg.voice.enabled {
             self.stop_voice_engine();
@@ -5023,12 +5017,10 @@ impl App {
         }
     }
 
-    /// Push live DSP/gain parameters lock-free into a running `VoiceEngine` (zero glitches mid-call!).
+    /// Push live DSP/bus/gain parameters lock-free into a running `VoiceEngine` (zero glitches mid-call!).
     pub fn push_voice_live(&mut self) {
-        let v = &self.st.cfg.voice;
         if let Some(eng) = self.st.voice.engine.as_ref() {
-            let dsp = os::voice::VoiceDspParams::from_core(&v.dsp, v.input_gain);
-            eng.update_live(dsp, v.monitor_on, v.monitor_gain, v.routed_app_gain);
+            eng.update_from_core(&self.st.cfg.voice);
         }
         self.dirty |= topic::SOUND | topic::VIEW;
     }
@@ -5048,7 +5040,7 @@ impl App {
         self.after(Tick::Save, 450);
     }
 
-    /// Sweep the glowing Dot-Matrix Storage Division Bar smoothly from `0.0 -> 1.0`.
+    /// Sweep the glowing Dot-Matrix Storage Division Bar smoothly from `0.0 -> 1.0` over ~650 ms.
     pub fn animate_disk_reveal(&mut self) {
         let now = Instant::now();
         if self.motion.reduced {
@@ -5056,7 +5048,7 @@ impl App {
             self.cancel(Tick::DiskReveal);
         } else {
             self.st.disk_reveal.set(0.0);
-            self.st.disk_reveal.go(now, 1.0, self.motion.panel());
+            self.st.disk_reveal.go(now, 1.0, Some(lumo_motion::Spring::new(11.0, 0.96)));
             self.later(Tick::DiskReveal, 16);
         }
         self.dirty |= topic::VIEW;

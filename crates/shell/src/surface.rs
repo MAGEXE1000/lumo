@@ -4,7 +4,7 @@ use crate::state::{Field, State, What};
 use crate::ui::{draw_slider_overlay, draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use lumo_compose::glass::{fade, go, scale, zoom};
-use lumo_compose::parts::{enter_visual, glide, soft_edges, AiOrbitRing, AiThinkingDots, Caret, Countdown, Frame, Lens, Marquee, MoonFill, RingGauge, SliderBar, Wave, WavyBar};
+use lumo_compose::parts::{enter_visual, glide, soft_edges, AiOrbitRing, AiThinkingDots, Caret, Countdown, Frame, Lens, Marquee, MoonFill, RingGauge, SliderBar, TabPill, Wave, WavyBar};
 use lumo_compose::play;
 use lumo_compose::{DustVanish, Entrance, Gfx, Glass, GlassStyle, Layer, Shape};
 use lumo_core::color::Color;
@@ -57,6 +57,9 @@ pub enum Place {
 struct Body {
     clip: ContainerVisual,
     scroller: ContainerVisual,
+    /// Dedicated underlay container strictly BELOW `strips_host` so GPU `TabPill` glides under crisp D2D text.
+    sprites_under: ContainerVisual,
+    strips_host: ContainerVisual,
     sprites_host: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
     /// Per-strip view declarations kept in sync with `strips` and merged into `out` so a multi-strip
@@ -159,6 +162,10 @@ impl Body {
         clip.SetClip(&c.CreateInsetClip()?)?;
         let scroller = c.CreateContainerVisual()?;
         clip.Children()?.InsertAtTop(&scroller)?;
+        let sprites_under = c.CreateContainerVisual()?;
+        scroller.Children()?.InsertAtTop(&sprites_under)?;
+        let strips_host = c.CreateContainerVisual()?;
+        scroller.Children()?.InsertAtTop(&strips_host)?;
         let sprites_host = c.CreateContainerVisual()?;
         scroller.Children()?.InsertAtTop(&sprites_host)?;
         let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
@@ -172,6 +179,8 @@ impl Body {
         Ok(Body {
             clip,
             scroller,
+            sprites_under,
+            strips_host,
             sprites_host,
             strips: BTreeMap::new(),
             strip_outs: BTreeMap::new(),
@@ -228,10 +237,11 @@ impl Body {
         let k = cx.scale;
         let (from, to) = self.strip_range(k);
         let kids = self.scroller.Children()?;
+        let strip_kids = self.strips_host.Children()?;
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
             if !keep {
-                let _ = kids.Remove(&l.visual);
+                let _ = strip_kids.Remove(&l.visual);
                 l.release();
             }
             keep
@@ -263,7 +273,7 @@ impl Body {
                 if self.limit() > 0.0 {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
-                kids.InsertAtBottom(&l.visual)?;
+                strip_kids.InsertAtTop(&l.visual)?;
             }
         }
         self.last_range = Some((from, to));
@@ -307,7 +317,20 @@ impl Body {
         let body_size = rect(0.0, 0.0, self.area.w * k, self.total * k);
         let list = std::mem::take(&mut self.out.sprites);
         let allow_enter = !self.entered;
-        sync_sprites(cx, &pal, &mut self.sprites, &mut self.gone, &mut self.dust, &self.sprites_host, &self.sprites_host, body_size, None, &list, allow_enter)?;
+        sync_sprites(
+            cx,
+            &pal,
+            &mut self.sprites,
+            &mut self.gone,
+            &mut self.dust,
+            &self.sprites_under,
+            &self.sprites_host,
+            &self.sprites_host,
+            body_size,
+            None,
+            &list,
+            allow_enter,
+        )?;
         self.entered = true;
         self.out.sprites = list;
         Ok(())
@@ -436,6 +459,7 @@ struct Live {
     moon: Option<MoonFill>,
     ai_orbit: Option<AiOrbitRing>,
     ai_dots: Option<AiThinkingDots>,
+    tab_pill: Option<TabPill>,
 }
 
 /// Start a subtle infinite GPU breathing pulse on a live indicator dot (0% CPU).
@@ -468,6 +492,7 @@ fn sync_sprites(
     map: &mut HashMap<String, Live>,
     gone: &mut Vec<(ContainerVisual, Visual, Instant)>,
     dust: &mut Vec<(ContainerVisual, DustVanish, Instant)>,
+    host_under: &ContainerVisual,
     host_in: &ContainerVisual,
     host_above: &ContainerVisual,
     area: Rect,
@@ -499,7 +524,8 @@ fn sync_sprites(
         | Drawn::ClipCard { .. }
         | Drawn::SuccessCheck { .. }
         | Drawn::AiOrbit { .. }
-        | Drawn::AiDots { .. } => h / 2.0,
+        | Drawn::AiDots { .. }
+        | Drawn::TabPill { .. } => h / 2.0,
         _ => {
             if cx.st.cfg.bar.edge == Edge::Bottom {
                 h
@@ -512,7 +538,13 @@ fn sync_sprites(
         let r = px(s.r, k);
         let was = old.remove(&s.key);
         let fresh = was.is_none();
-        let host = if s.magnify { host_above } else { host_in };
+        let host = if matches!(s.draw, Drawn::TabPill { .. }) {
+            host_under
+        } else if s.magnify {
+            host_above
+        } else {
+            host_in
+        };
         let kids = host.Children()?;
         let mut live = was.unwrap_or_else(|| Live {
             sprite: s.clone(),
@@ -525,6 +557,7 @@ fn sync_sprites(
             moon: None,
             ai_orbit: None,
             ai_dots: None,
+            tab_pill: None,
         });
         let q = r.h / 2.0;
         match &s.draw {
@@ -685,6 +718,16 @@ fn sync_sprites(
                     kids.InsertAtTop(&d.visual)?;
                     d.set_active(run)?;
                     live.ai_dots = Some(d);
+                }
+            }
+            Drawn::TabPill { rad, color, .. } => {
+                if live.tab_pill.is_none() {
+                    let tp = TabPill::new(cx.gfx)?;
+                    kids.InsertAtTop(tp.visual())?;
+                    live.tab_pill = Some(tp);
+                }
+                if let Some(tp) = live.tab_pill.as_mut() {
+                    tp.move_to(cx.gfx, r, *rad * k, *color, cx.motion);
                 }
             }
             _ => {
@@ -869,6 +912,13 @@ fn sync_sprites(
             }
             _ => {}
         }
+        if let Some(mut tp) = l.tab_pill {
+            tp.hide();
+            let v: Visual = tp.visual().cast()?;
+            fade(&v, None, 0.0, out, Duration::ZERO)?;
+            gone.push((l.host, v, Instant::now() + out));
+            continue;
+        }
         let v: Visual = match (&l.pic, &l.dot, &l.ring, &l.slider, &l.wavy, &l.moon, &l.ai_orbit, &l.ai_dots) {
             (Some(pic), _, _, _, _, _, _, _) => {
                 match l.sprite.draw {
@@ -1002,6 +1052,8 @@ pub struct Page {
     pin_above: ContainerVisual,
     root: ContainerVisual,
     above: ContainerVisual,
+    /// Dedicated underlay container strictly BELOW `chrome.visual` so GPU `TabPill` glides under crisp D2D text.
+    sprites_under: ContainerVisual,
     sprites_in: ContainerVisual,
     chrome: Layer,
     size: Rect,
@@ -1058,8 +1110,14 @@ impl Page {
     fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
         let c = &cx.gfx.compositor;
         let (pin_root, pin_above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
-        let (root, above, sprites_in) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let (root, above, sprites_under, sprites_in) = (
+            c.CreateContainerVisual()?,
+            c.CreateContainerVisual()?,
+            c.CreateContainerVisual()?,
+            c.CreateContainerVisual()?,
+        );
         let chrome = cx.gfx.layer()?;
+        root.Children()?.InsertAtTop(&sprites_under)?;
         root.Children()?.InsertAtTop(&chrome.visual)?;
         root.Children()?.InsertAtTop(&sprites_in)?;
         pin_root.Children()?.InsertAtTop(&root)?;
@@ -1071,6 +1129,7 @@ impl Page {
             pin_above,
             root,
             above,
+            sprites_under,
             sprites_in,
             chrome,
             size: Rect::default(),
@@ -1341,7 +1400,20 @@ impl Page {
     fn sprites(&mut self, cx: &Cx, pal: &lumo_core::color::Palette) -> Result<()> {
         let list = std::mem::take(&mut self.out.sprites);
         let allow_enter = !self.entered;
-        sync_sprites(cx, pal, &mut self.sprites, &mut self.gone, &mut self.dust, &self.sprites_in, &self.above, self.size, self.held.as_deref(), &list, allow_enter)?;
+        sync_sprites(
+            cx,
+            pal,
+            &mut self.sprites,
+            &mut self.gone,
+            &mut self.dust,
+            &self.sprites_under,
+            &self.sprites_in,
+            &self.above,
+            self.size,
+            self.held.as_deref(),
+            &list,
+            allow_enter,
+        )?;
         self.entered = true;
         self.out.sprites = list;
         Ok(())
@@ -1498,7 +1570,7 @@ impl Page {
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
         let venom = cx.st.cfg.bar.venom;
-        let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
+        let glow = p.and_then(|p| self.spot(p).filter(|s| !s.no_hover_plate).and_then(|s| Some((p, s.r, s.glow?))));
         let time = cx.motion.content_in().mul_f32(0.6);
         let glide_sp = cx.motion.hover_glide();
         // Resolve the most recent hovered rect in page physical pixels so hover glides seamlessly
@@ -2151,6 +2223,7 @@ mod tests {
             detail: String::new(),
             role: Role::Button,
             glow: Some(12.0),
+            no_hover_plate: false,
             value: 0.0,
             tip: None,
             drag: None,
@@ -2215,6 +2288,7 @@ mod tests {
             detail: String::new(),
             role: Role::Button,
             glow: Some(16.0),
+            no_hover_plate: false,
             value: 0.0,
             tip: None,
             drag: None,
@@ -2229,6 +2303,7 @@ mod tests {
             detail: String::new(),
             role: Role::Button,
             glow: Some(13.0),
+            no_hover_plate: false,
             value: 0.0,
             tip: None,
             drag: None,

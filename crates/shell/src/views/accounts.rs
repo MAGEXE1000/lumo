@@ -283,24 +283,23 @@ fn draw_ai_connect_form(ui: &mut Ui, r: Rect, draft: &AiConnectDraft) {
     ui.text(&format!("{} {}", tr("Connect"), draft.provider.display_name()), top, 14.0, 700, c.text);
     inner.cut_top(8.0);
 
-    // Auth mode chips.
+    // Auth mode segmented tabs (GPU sliding `TabPill` + `tab_spot`).
     let auth_modes: &[AiAuthKind] = match draft.provider {
         AiProvider::Copilot => &[AiAuthKind::GitHubDevice, AiAuthKind::OAuthToken],
         AiProvider::Custom => &[AiAuthKind::CustomUrl, AiAuthKind::ApiKey],
         _ => &[AiAuthKind::LocalAuto, AiAuthKind::ApiKey, AiAuthKind::OAuthToken],
     };
-    let mode_row = inner.cut_top(26.0);
-    let mut mx = mode_row.x;
-    for &m in auth_modes {
-        let on = draft.auth == m;
-        let lbl = auth_label(m);
-        let w = ui.p.measure(lbl, 11.2, 700).ceil() + 20.0;
-        let pill = rect(mx, mode_row.y, w, 24.0);
-        ui.p.fill(pill, 12.0, if on { c.accent } else { c.well });
-        ui.center(lbl, pill, 11.2, if on { 700 } else { 600 }, if on { c.on_accent } else { c.dim });
-        ui.spot(pill, lbl, 12.0, Act::AiConnectAuth(m)).role = Role::Radio(on);
-        mx += w + 6.0;
-    }
+    let mode_items: Vec<(String, bool, Act)> = auth_modes
+        .iter()
+        .map(|&m| (auth_label(m).to_string(), draft.auth == m, Act::AiConnectAuth(m)))
+        .collect();
+    let mode_w = mode_items
+        .iter()
+        .map(|(l, _, _)| ui.p.measure(l, 11.4, 700).ceil() + 24.0)
+        .fold(0.0_f32, f32::max)
+        * mode_items.len() as f32;
+    let mode_row = inner.cut_top(28.0);
+    ui.segments(rect(mode_row.x, mode_row.y, mode_w.min(mode_row.w), mode_row.h), &mode_items);
     inner.cut_top(8.0);
 
     // Label + Handle row.
@@ -436,18 +435,17 @@ fn draw_vault_connect_form(ui: &mut Ui, r: Rect, prov: VaultProvider) {
 
     match prov {
         VaultProvider::Bitwarden => {
-            let modes = [(VaultAuthKind::BitwardenPassword, tr("Email & password")), (VaultAuthKind::BitwardenApiKey, tr("API key"))];
-            let mr = inner.cut_top(26.0);
-            let mut mx = mr.x;
-            for (kind, lbl) in modes {
-                let on = st.vault.add_auth == kind;
-                let w = ui.p.measure(lbl, 11.2, 700).ceil() + 20.0;
-                let pill = rect(mx, mr.y, w, 24.0);
-                ui.p.fill(pill, 12.0, if on { c.accent } else { c.well });
-                ui.center(lbl, pill, 11.2, if on { 700 } else { 600 }, if on { c.on_accent } else { c.dim });
-                ui.spot(pill, lbl, 12.0, Act::VaultAddAuth(kind)).role = Role::Radio(on);
-                mx += w + 6.0;
-            }
+            let mode_items = [
+                (tr("Email & password").to_string(), st.vault.add_auth == VaultAuthKind::BitwardenPassword, Act::VaultAddAuth(VaultAuthKind::BitwardenPassword)),
+                (tr("API key").to_string(), st.vault.add_auth == VaultAuthKind::BitwardenApiKey, Act::VaultAddAuth(VaultAuthKind::BitwardenApiKey)),
+            ];
+            let mr = inner.cut_top(28.0);
+            let mw = mode_items
+                .iter()
+                .map(|(l, _, _)| ui.p.measure(l, 11.4, 700).ceil() + 24.0)
+                .fold(0.0_f32, f32::max)
+                * mode_items.len() as f32;
+            ui.segments(rect(mr.x, mr.y, mw.min(mr.w), mr.h), &mode_items);
             inner.cut_top(8.0);
             let r1 = inner.cut_top(34.0).columns(2, 8.0);
             ui.field(r1[0], Field::VaultLabel, tr("Account label"), None, 12.2);

@@ -225,7 +225,7 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Tools => ("tools".into(), String::new()),
         What::Calc => ("calc".into(), String::new()),
         What::Convert => ("convert".into(), String::new()),
-        What::Disk => ("disk".into(), String::new()),
+        What::Disk => ("disk".into(), format!("{:?}", st.disk_mode)),
         What::Spaces => ("spaces".into(), String::new()),
         What::EditSpace => ("edit-space".into(), String::new()),
         What::Habits => ("habits".into(), String::new()),
@@ -256,7 +256,7 @@ pub fn key(st: &State, w: &What) -> Key {
             format!("{}:{:?}", st.vault.active_account.as_deref().unwrap_or(""), st.vault.adding),
         ),
         What::Accounts => ("accounts".into(), format!("{:?}", st.accounts_tab)),
-        What::Voice => ("voice".into(), format!("{:?}:{}", st.voice.section, st.voice.creating_preset as u8)),
+        What::Voice => ("voice".into(), format!("{:?}:{:?}:{}", st.voice.page, st.voice.section, st.voice.creating_preset as u8)),
         What::Quick(Quick::Main) => (
             "quick-main".into(),
             if st.mixer { "mixer".into() } else { format!("tiles:{}", st.quick_page) },

@@ -1,5 +1,5 @@
-//! Integrated Coda / VoxMix native Rust voice DSP, virtual output, sidetone monitor, and
-//! single-app WASAPI process-loopback routing engine.
+//! Integrated Coda / VoxMix native Rust voice DSP, multi-bus (`A1`/`A2`/`B1`/`B2`) WASAPI
+//! virtual/hardware routing, and single-app WASAPI process-loopback engine.
 //!
 //! Strictly lazy-allocated: zero audio threads and zero DSP memory until `VoiceEngine::start` is called.
 pub mod dsp;
@@ -8,7 +8,8 @@ pub mod presets;
 
 pub use dsp::{db_to_lin, lin_to_db, DspMeterSnapshot, VoiceDspChain, VoiceDspParams, VoiceFxMode};
 pub use engine::{
-    enumerate_devices, enumerate_routable_apps, is_virtual_audio_device, open_virtual_cable_setup,
-    AudioDevice, RoutableApp, VoiceEngine, VoiceMeters, VoiceRouteConfig,
+    default_capture_device, default_hardware_output, enumerate_devices, enumerate_routable_apps,
+    is_virtual_audio_device, open_virtual_cable_setup, preferred_virtual_output, AudioDevice,
+    RoutableApp, VoiceEngine, VoiceLiveControls, VoiceMeters, VoiceRouteConfig,
 };
 pub use presets::{builtin_presets, preset_by_id, BuiltinVoicePreset};

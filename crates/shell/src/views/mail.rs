@@ -577,24 +577,16 @@ fn draw_inbox(ui: &mut Ui, mut a: Rect, c: lumo_core::color::Palette) {
         }
     }
 
-    // Swipeable Category Tabs bar (`Inbox`, `Starred`, `Sent`, `Archive`, `Trash` — also swipeable with WM_MOUSEHWHEEL!).
+    // Swipeable Category Tabs bar (`Inbox`, `Starred`, `Sent`, `Archive`, `Trash` — GPU sliding `TabPill` + `tab_spot`!).
     let tab_bar = a.cut_top(38.0);
     a.cut_top(8.0);
     ui.p.fill(tab_bar, 13.0, c.well);
     let cells = tab_bar.inset(3.0, 3.0).columns(MailFolder::ALL.len(), 3.0);
+    if let Some((_, active_cell)) = MailFolder::ALL.into_iter().zip(&cells).find(|(f, _)| st.mail.folder == *f) {
+        ui.tab_pill(0x4d41_494c_464f_4c44, *active_cell, 10.0, c.raised);
+    }
     for (folder, cell) in MailFolder::ALL.into_iter().zip(cells) {
         let on = st.mail.folder == folder;
-        if on {
-            ui.p.fill(cell, 10.0, c.raised);
-            let bar = rect(cell.cx() - 12.0, cell.bottom() - 2.5, 24.0, 2.5);
-            ui.out.sprites.push(Sprite {
-                key: "mail:tab:active".into(),
-                r: bar,
-                draw: Drawn::Dot(c.accent),
-                magnify: false,
-                delay_ms: 0,
-            });
-        }
         let lbl = tr(folder.label());
         let icon_col = if on {
             if folder == MailFolder::Starred { c.warn } else { c.accent }
@@ -603,7 +595,7 @@ fn draw_inbox(ui: &mut Ui, mut a: Rect, c: lumo_core::color::Palette) {
         };
         ui.p.icon(folder_glyph(folder), rect(cell.x, cell.y + 3.0, cell.w, 16.0), 13.5, icon_col);
         ui.center(lbl, rect(cell.x + 1.0, cell.bottom() - 15.0, cell.w - 2.0, 13.0), 9.8, if on { 700 } else { 600 }, if on { c.text } else { c.dim });
-        ui.spot(cell, lbl, 10.0, Act::MailFolder(folder)).role = Role::Radio(on);
+        ui.tab_spot(cell, lbl, on, Act::MailFolder(folder));
     }
 
     // Compact All / Unread filter strip when not in multi-select mode, OR Multi-Select Action Bar when selecting!

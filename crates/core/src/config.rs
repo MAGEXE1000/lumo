@@ -614,6 +614,36 @@ pub struct VoiceDspSettings {
     pub pitch_semitones: f32,
     /// Master output limiter ceiling in dBFS (`-6.0..=-0.1`, default `-0.8`).
     pub limiter_ceiling_db: f32,
+    /// Coda Voice Tone (warmth/brightness tilt + vocal presence bell).
+    pub voice_tone_on: bool,
+    /// Voice Tone warmth/brightness tilt (`-1.0..=1.0`, negative = brighter, positive = warmer, default `0.0`).
+    pub voice_tone_warmth: f32,
+    /// Voice Tone 3 kHz vocal clarity presence (`0.0..=1.0`, default `0.35`).
+    pub voice_tone_presence: f32,
+    /// Coda Air Exciter (high-frequency harmonic shimmer).
+    pub air_exciter_on: bool,
+    /// Air Exciter harmonic drive (`0.0..=1.0`, default `0.45`).
+    pub air_exciter_harmonics: f32,
+    /// Air Exciter high-pass cutoff in kHz (`2.0..=12.0`, default `3.5`).
+    pub air_exciter_range_khz: f32,
+    /// Air Exciter wet mix (`0.0..=1.0`, default `0.50`).
+    pub air_exciter_mix: f32,
+    /// Coda Sub-Bass (sub-harmonic octave-down bass enhancer).
+    pub sub_bass_on: bool,
+    /// Sub-Bass depth (`0.0..=1.0`, default `0.40`).
+    pub sub_bass_depth: f32,
+    /// Sub-Bass target frequency in Hz (`40.0..=160.0`, default `95.0`).
+    pub sub_bass_freq_hz: f32,
+    /// Sub-Bass wet mix (`0.0..=1.0`, default `0.45`).
+    pub sub_bass_mix: f32,
+    /// Coda Ping-Pong Delay (stereo alternating L/R echo).
+    pub ping_pong_on: bool,
+    /// Ping-Pong Delay time in ms (`60.0..=800.0`, default `280.0`).
+    pub ping_pong_time_ms: f32,
+    /// Ping-Pong Delay feedback (`0.0..=0.85`, default `0.45`).
+    pub ping_pong_feedback: f32,
+    /// Ping-Pong Delay wet mix (`0.0..=1.0`, default `0.35`).
+    pub ping_pong_mix: f32,
 }
 
 impl Default for VoiceDspSettings {
@@ -645,6 +675,21 @@ impl VoiceDspSettings {
             fx_mix: 0.85,
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
+            voice_tone_on: false,
+            voice_tone_warmth: 0.0,
+            voice_tone_presence: 0.35,
+            air_exciter_on: false,
+            air_exciter_harmonics: 0.45,
+            air_exciter_range_khz: 3.5,
+            air_exciter_mix: 0.50,
+            sub_bass_on: false,
+            sub_bass_depth: 0.40,
+            sub_bass_freq_hz: 95.0,
+            sub_bass_mix: 0.45,
+            ping_pong_on: false,
+            ping_pong_time_ms: 280.0,
+            ping_pong_feedback: 0.45,
+            ping_pong_mix: 0.35,
         }
     }
 
@@ -670,6 +715,21 @@ impl VoiceDspSettings {
             fx_mix: 0.85,
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.6,
+            voice_tone_on: true,
+            voice_tone_warmth: 0.35,
+            voice_tone_presence: 0.45,
+            air_exciter_on: true,
+            air_exciter_harmonics: 0.35,
+            air_exciter_range_khz: 4.2,
+            air_exciter_mix: 0.35,
+            sub_bass_on: true,
+            sub_bass_depth: 0.30,
+            sub_bass_freq_hz: 85.0,
+            sub_bass_mix: 0.25,
+            ping_pong_on: false,
+            ping_pong_time_ms: 280.0,
+            ping_pong_feedback: 0.45,
+            ping_pong_mix: 0.35,
         }
     }
 
@@ -695,6 +755,21 @@ impl VoiceDspSettings {
             fx_mix: 0.85,
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
+            voice_tone_on: true,
+            voice_tone_warmth: -0.20,
+            voice_tone_presence: 0.60,
+            air_exciter_on: false,
+            air_exciter_harmonics: 0.45,
+            air_exciter_range_khz: 3.5,
+            air_exciter_mix: 0.50,
+            sub_bass_on: false,
+            sub_bass_depth: 0.40,
+            sub_bass_freq_hz: 95.0,
+            sub_bass_mix: 0.45,
+            ping_pong_on: false,
+            ping_pong_time_ms: 280.0,
+            ping_pong_feedback: 0.45,
+            ping_pong_mix: 0.35,
         }
     }
 
@@ -720,6 +795,21 @@ impl VoiceDspSettings {
             fx_mix: 0.92,
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
+            voice_tone_on: false,
+            voice_tone_warmth: 0.0,
+            voice_tone_presence: 0.35,
+            air_exciter_on: false,
+            air_exciter_harmonics: 0.45,
+            air_exciter_range_khz: 3.5,
+            air_exciter_mix: 0.50,
+            sub_bass_on: false,
+            sub_bass_depth: 0.40,
+            sub_bass_freq_hz: 95.0,
+            sub_bass_mix: 0.45,
+            ping_pong_on: false,
+            ping_pong_time_ms: 280.0,
+            ping_pong_feedback: 0.45,
+            ping_pong_mix: 0.35,
         }
     }
 
@@ -740,6 +830,17 @@ impl VoiceDspSettings {
         self.fx_mix = clamp(self.fx_mix, 0.0, 1.0, 0.85);
         self.pitch_semitones = clamp(self.pitch_semitones, -12.0, 12.0, 0.0);
         self.limiter_ceiling_db = clamp(self.limiter_ceiling_db, -6.0, -0.1, -0.8);
+        self.voice_tone_warmth = clamp(self.voice_tone_warmth, -1.0, 1.0, 0.0);
+        self.voice_tone_presence = clamp(self.voice_tone_presence, 0.0, 1.0, 0.35);
+        self.air_exciter_harmonics = clamp(self.air_exciter_harmonics, 0.0, 1.0, 0.45);
+        self.air_exciter_range_khz = clamp(self.air_exciter_range_khz, 2.0, 12.0, 3.5);
+        self.air_exciter_mix = clamp(self.air_exciter_mix, 0.0, 1.0, 0.50);
+        self.sub_bass_depth = clamp(self.sub_bass_depth, 0.0, 1.0, 0.40);
+        self.sub_bass_freq_hz = clamp(self.sub_bass_freq_hz, 40.0, 160.0, 95.0);
+        self.sub_bass_mix = clamp(self.sub_bass_mix, 0.0, 1.0, 0.45);
+        self.ping_pong_time_ms = clamp(self.ping_pong_time_ms, 60.0, 800.0, 280.0);
+        self.ping_pong_feedback = clamp(self.ping_pong_feedback, 0.0, 0.85, 0.45);
+        self.ping_pong_mix = clamp(self.ping_pong_mix, 0.0, 1.0, 0.35);
     }
 }
 
@@ -785,24 +886,50 @@ pub struct VoiceMixerConfig {
     pub enabled: bool,
     /// Active preset ID remembered across restarts.
     pub active_preset: String,
-    /// Curated starter presets plus user-created custom presets.
+    /// Curated starter presets plus user-created custom presets (any preset can be deleted while `len > 1`).
     pub presets: Vec<VoicePreset>,
     /// Selected WASAPI capture (microphone) endpoint ID (empty = system default capture).
     pub input_device: String,
-    /// Selected virtual audio output endpoint ID (e.g. VB-Cable / Coda Virtual Output).
-    pub virtual_output: String,
-    /// Selected monitor (speakers/headphones) render endpoint ID (empty = system default render).
-    pub monitor_device: String,
-    /// Live sidetone monitor enabled.
-    pub monitor_on: bool,
-    /// Monitor sidetone gain (`0.0..=2.0`, default `0.75`).
+    /// Hardware Output Bus A1 (Speakers / Headphones monitor; migrates legacy `monitor_device`).
+    #[serde(alias = "monitor_device")]
+    pub out_a1_device: String,
+    /// Optional Hardware Output Bus A2.
+    pub out_a2_device: String,
+    /// Virtual Output Bus B1 (`Coda Virtual Mic` / `CABLE Input`; migrates legacy `virtual_output`).
+    #[serde(alias = "virtual_output")]
+    pub out_b1_device: String,
+    /// Optional Virtual Output Bus B2.
+    pub out_b2_device: String,
+    /// Route processed mic to Hardware Bus A1 (sidetone monitor; migrates legacy `monitor_on`).
+    #[serde(alias = "monitor_on")]
+    pub send_a1: bool,
+    /// Route processed mic to Hardware Bus A2.
+    pub send_a2: bool,
+    /// Route processed mic to Virtual Bus B1 (default `true` so apps hear your virtual mic immediately!).
+    pub send_b1: bool,
+    /// Route processed mic to Virtual Bus B2.
+    pub send_b2: bool,
+    /// Mute processed mic channel.
+    pub mic_mute: bool,
+    /// Sum capture mic to mono before stereo DSP (default `true`).
+    pub mic_mono: bool,
+    /// Mic stereo pan (`-1.0..=1.0`, default `0.0`).
+    pub mic_pan: f32,
+    /// Microphone input gain in dB (`-24.0..=18.0`, default `0.0`).
+    pub input_gain_db: f32,
+    /// Legacy linear `input_gain` from `v0.7.0` (auto-migrated into `input_gain_db` on load, never re-serialized).
+    #[serde(default, skip_serializing)]
+    pub input_gain: Option<f32>,
+    /// Monitor (A1/A2) output gain (`0.0..=2.0`, default `0.75`).
     pub monitor_gain: f32,
-    /// Microphone input gain (`0.0..=2.0`, default `1.0`).
-    pub input_gain: f32,
-    /// Single-app audio routing: optional running audio app key/exe name mixed into virtual output.
+    /// Single-app audio routing: optional running audio app key/exe name mixed into buses.
     pub routed_app: Option<String>,
     /// Routed app mix gain (`0.0..=1.5`, default `0.80`).
     pub routed_app_gain: f32,
+    /// Route the selected app to Hardware Bus A1 (default `false`).
+    pub app_send_a1: bool,
+    /// Route the selected app to Virtual Bus B1 (default `true`).
+    pub app_send_b1: bool,
     /// Live edited DSP parameters persisted automatically across restarts.
     pub dsp: VoiceDspSettings,
     /// True when `dsp` has live overrides differing from the active preset baseline.
@@ -816,13 +943,24 @@ impl Default for VoiceMixerConfig {
             active_preset: "clean-studio".into(),
             presets: VoicePreset::defaults(),
             input_device: String::new(),
-            virtual_output: String::new(),
-            monitor_device: String::new(),
-            monitor_on: false,
+            out_a1_device: String::new(),
+            out_a2_device: String::new(),
+            out_b1_device: String::new(),
+            out_b2_device: String::new(),
+            send_a1: false,
+            send_a2: false,
+            send_b1: true,
+            send_b2: false,
+            mic_mute: false,
+            mic_mono: true,
+            mic_pan: 0.0,
+            input_gain_db: 0.0,
+            input_gain: None,
             monitor_gain: 0.75,
-            input_gain: 1.0,
             routed_app: None,
             routed_app_gain: 0.80,
+            app_send_a1: false,
+            app_send_b1: true,
             dsp: VoiceDspSettings::clean_studio(),
             custom_overrides: false,
         }
@@ -830,6 +968,11 @@ impl Default for VoiceMixerConfig {
 }
 
 impl VoiceMixerConfig {
+    /// Linear multiplier equivalent of `input_gain_db` (`0 dB -> 1.0`).
+    pub fn input_gain_linear(&self) -> f32 {
+        10.0_f32.powf(self.input_gain_db / 20.0)
+    }
+
     /// Switch to preset `id`, loading its DSP settings and clearing `custom_overrides`.
     pub fn select_preset(&mut self, id: &str) -> bool {
         let Some(p) = self.presets.iter().find(|p| p.id == id) else {
@@ -845,7 +988,7 @@ impl VoiceMixerConfig {
     pub fn save_custom_preset(&mut self, name: &str) -> String {
         let clean = name.trim();
         let label = if clean.is_empty() { "Custom Preset" } else { clean };
-        if let Some(existing) = self.presets.iter_mut().find(|p| p.custom && p.name.eq_ignore_ascii_case(label)) {
+        if let Some(existing) = self.presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(label)) {
             existing.dsp = self.dsp;
             self.active_preset = existing.id.clone();
             self.custom_overrides = false;
@@ -874,10 +1017,13 @@ impl VoiceMixerConfig {
         id
     }
 
-    /// Delete a user-created custom preset (starter presets cannot be deleted).
-    pub fn delete_custom_preset(&mut self, id: &str) -> bool {
+    /// Delete ANY preset (starter or custom) as long as at least 1 preset remains.
+    pub fn delete_preset(&mut self, id: &str) -> bool {
+        if self.presets.len() <= 1 {
+            return false;
+        }
         let before = self.presets.len();
-        self.presets.retain(|p| !(p.custom && p.id == id));
+        self.presets.retain(|p| p.id != id);
         if self.presets.len() == before {
             return false;
         }
@@ -889,6 +1035,20 @@ impl VoiceMixerConfig {
             }
         }
         true
+    }
+
+    /// Backwards-compatible alias for `delete_preset`.
+    pub fn delete_custom_preset(&mut self, id: &str) -> bool {
+        self.delete_preset(id)
+    }
+
+    /// Restore any missing curated starter presets without deleting custom presets.
+    pub fn restore_default_presets(&mut self) {
+        for def in VoicePreset::defaults() {
+            if !self.presets.iter().any(|p| p.id == def.id) {
+                self.presets.push(def);
+            }
+        }
     }
 
     /// Reset live `dsp` back to the active preset baseline.
@@ -917,8 +1077,15 @@ impl VoiceMixerConfig {
         if !self.presets.iter().any(|p| p.id == self.active_preset) {
             self.active_preset = self.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "clean-studio".into());
         }
+        // Seamless v0.7.0 linear `input_gain` -> v0.7.1 `input_gain_db` migration.
+        if let Some(lin) = self.input_gain.take() {
+            if self.input_gain_db == 0.0 && lin.is_finite() && (lin - 1.0).abs() > 1e-4 {
+                self.input_gain_db = if lin <= 1e-4 { -24.0 } else { (20.0 * lin.log10()).clamp(-24.0, 18.0) };
+            }
+        }
+        self.input_gain_db = if self.input_gain_db.is_finite() { self.input_gain_db.clamp(-24.0, 18.0) } else { 0.0 };
+        self.mic_pan = if self.mic_pan.is_finite() { self.mic_pan.clamp(-1.0, 1.0) } else { 0.0 };
         self.monitor_gain = if self.monitor_gain.is_finite() { self.monitor_gain.clamp(0.0, 2.0) } else { 0.75 };
-        self.input_gain = if self.input_gain.is_finite() { self.input_gain.clamp(0.0, 2.0) } else { 1.0 };
         self.routed_app_gain = if self.routed_app_gain.is_finite() { self.routed_app_gain.clamp(0.0, 1.5) } else { 0.80 };
         if self.routed_app.as_deref().is_some_and(|s| s.trim().is_empty()) {
             self.routed_app = None;
@@ -2356,21 +2523,37 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(c.voice.presets.len(), 4);
         assert_eq!(c.voice.routed_app, None);
 
-        // 2. Customize floating live pill + Voice Mixer devices, routed app, live tweaks, and custom preset.
+        // 2. Customize floating live pill + Voice Mixer A1/A2/B1/B2 buses, Coda effects, routed app, and presets.
         c.bar.live_pos = LiveFloatPos { edge: FloatEdge::Top, slot: -3 };
         c.voice.enabled = true;
         c.voice.input_device = "mic-usb-01".into();
-        c.voice.virtual_output = "vb-cable-in".into();
-        c.voice.monitor_device = "headphones-01".into();
-        c.voice.monitor_on = true;
+        c.voice.out_a1_device = "headphones-01".into();
+        c.voice.out_a2_device = "speakers-02".into();
+        c.voice.out_b1_device = "coda-virtual-mic".into();
+        c.voice.out_b2_device = "vb-cable-b".into();
+        c.voice.send_a1 = true;
+        c.voice.send_a2 = false;
+        c.voice.send_b1 = true;
+        c.voice.send_b2 = true;
+        c.voice.mic_mute = false;
+        c.voice.mic_mono = false;
+        c.voice.mic_pan = -0.25;
+        c.voice.input_gain_db = 4.5;
         c.voice.monitor_gain = 0.85;
-        c.voice.input_gain = 1.15;
         c.voice.routed_app = Some("spotify.exe".into());
         c.voice.routed_app_gain = 0.65;
+        c.voice.app_send_a1 = true;
+        c.voice.app_send_b1 = true;
         assert!(c.voice.select_preset("broadcast-warm"));
         assert_eq!(c.voice.dsp.eq_low_db, 4.0);
+        assert!(c.voice.dsp.voice_tone_on);
+        assert!(c.voice.dsp.air_exciter_on);
         c.voice.dsp.fx = VoiceFx::Deep;
         c.voice.dsp.pitch_semitones = -3.5;
+        c.voice.dsp.sub_bass_on = true;
+        c.voice.dsp.sub_bass_depth = 0.62;
+        c.voice.dsp.ping_pong_on = true;
+        c.voice.dsp.ping_pong_time_ms = 340.0;
         c.voice.custom_overrides = true;
         let custom_id = c.voice.save_custom_preset("Late Night Pod");
         assert!(!c.voice.custom_overrides);
@@ -2384,22 +2567,44 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(rt.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: -3 });
         assert_eq!(rt.voice, c.voice);
 
-        // Deleting a starter preset is ignored; deleting a custom preset succeeds and falls back cleanly.
+        // ANY preset (including starter presets!) can be deleted as long as at least 1 remains; restore brings starters back.
         let mut d = rt.clone();
-        assert!(!d.voice.delete_custom_preset("clean-studio"));
-        assert!(d.voice.delete_custom_preset(&custom_id));
+        assert!(d.voice.delete_preset("clean-studio"));
         assert_eq!(d.voice.presets.len(), 4);
-        assert_eq!(d.voice.active_preset, "clean-studio");
+        assert!(d.voice.delete_preset(&custom_id));
+        assert_eq!(d.voice.presets.len(), 3);
+        assert_eq!(d.voice.active_preset, "broadcast-warm");
+        // Cannot delete the final remaining preset.
+        let ids: Vec<String> = d.voice.presets.iter().map(|p| p.id.clone()).collect();
+        assert!(d.voice.delete_preset(&ids[0]));
+        assert!(d.voice.delete_preset(&ids[1]));
+        assert!(!d.voice.delete_preset(&ids[2]));
+        assert_eq!(d.voice.presets.len(), 1);
+        d.voice.restore_default_presets();
+        assert_eq!(d.voice.presets.len(), 4);
 
-        // 3. Out-of-range values are clamped cleanly by `Config::repair()`.
+        // 3. Seamless v0.7.0 config migration (`virtual_output` -> `out_b1_device`, `monitor_device` -> `out_a1_device`,
+        // `monitor_on` -> `send_a1`, linear `input_gain` -> `input_gain_db`).
+        let migrated = Config::parse(
+            "[voice]\nvirtual_output = \"vb-cable-in\"\nmonitor_device = \"sony-xm5\"\nmonitor_on = true\ninput_gain = 2.0\n",
+        );
+        assert_eq!(migrated.voice.out_b1_device, "vb-cable-in");
+        assert_eq!(migrated.voice.out_a1_device, "sony-xm5");
+        assert!(migrated.voice.send_a1);
+        assert!(migrated.voice.send_b1);
+        assert!((migrated.voice.input_gain_db - 6.02).abs() < 0.05);
+        assert_eq!(migrated.voice.input_gain, None);
+
+        // 4. Out-of-range values are clamped cleanly by `Config::repair()`.
         let repaired = Config::parse(
-            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain = -5.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -40.0\nlimiter_ceiling_db = 2.0\n",
+            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain_db = -99.0\nmic_pan = 9.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -40.0\nlimiter_ceiling_db = 2.0\nvoice_tone_warmth = -9.0\nvoice_tone_presence = 4.0\nair_exciter_range_khz = 99.0\nsub_bass_freq_hz = 10.0\nping_pong_time_ms = 2000.0\nping_pong_feedback = 1.5\n",
         );
         assert_eq!(repaired.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: 4 });
         assert_eq!(repaired.voice.presets.len(), 4);
         assert_eq!(repaired.voice.active_preset, "clean-studio");
         assert_eq!(repaired.voice.monitor_gain, 2.0);
-        assert_eq!(repaired.voice.input_gain, 0.0);
+        assert_eq!(repaired.voice.input_gain_db, -24.0);
+        assert_eq!(repaired.voice.mic_pan, 1.0);
         assert_eq!(repaired.voice.routed_app, None);
         assert_eq!(repaired.voice.routed_app_gain, 1.5);
         assert_eq!(repaired.voice.dsp.high_pass_hz, 240.0);
@@ -2408,6 +2613,12 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(repaired.voice.dsp.compressor_ratio, 12.0);
         assert_eq!(repaired.voice.dsp.pitch_semitones, -12.0);
         assert_eq!(repaired.voice.dsp.limiter_ceiling_db, -0.1);
+        assert_eq!(repaired.voice.dsp.voice_tone_warmth, -1.0);
+        assert_eq!(repaired.voice.dsp.voice_tone_presence, 1.0);
+        assert_eq!(repaired.voice.dsp.air_exciter_range_khz, 12.0);
+        assert_eq!(repaired.voice.dsp.sub_bass_freq_hz, 40.0);
+        assert_eq!(repaired.voice.dsp.ping_pong_time_ms, 800.0);
+        assert_eq!(repaired.voice.dsp.ping_pong_feedback, 0.85);
     }
 
     #[test]

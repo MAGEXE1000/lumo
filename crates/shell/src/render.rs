@@ -203,11 +203,19 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             return Some(vec![]);
         }
         "voice" => {
-            seed_demo_voice(st, false);
+            seed_demo_voice(st, VoicePage::Mixer, VoiceTab::Dynamics);
+            What::Voice
+        }
+        "voice-fx" => {
+            seed_demo_voice(st, VoicePage::Fx, VoiceTab::Dynamics);
+            What::Voice
+        }
+        "voice-tone" => {
+            seed_demo_voice(st, VoicePage::Fx, VoiceTab::Tone);
             What::Voice
         }
         "voice-effects" => {
-            seed_demo_voice(st, true);
+            seed_demo_voice(st, VoicePage::Fx, VoiceTab::Effects);
             What::Voice
         }
         "ai" => {
@@ -342,13 +350,17 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Convert
         }
         "disk" => {
-            seed_demo_disk(st);
+            seed_demo_disk(st, DiskMode::Quick);
+            What::Disk
+        }
+        "disk-deep" => {
+            seed_demo_disk(st, DiskMode::Deep);
             What::Disk
         }
         "call" => {
             st.live_call = Some(demo_call());
             st.call_levels = os::audio::CallLevels { you: 0.62, others: 0.44, mic_muted: false, call_muted: false };
-            seed_demo_voice(st, false);
+            seed_demo_voice(st, VoicePage::Mixer, VoiceTab::Dynamics);
             What::Call
         }
         "recording" => {
@@ -1146,7 +1158,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     let pal = st.palette_for(w);
     let mut out = Out::default();
     p.inner(r, |p| {
-        let mut ui = Ui::with_palette(p, st, ctx, pal);
+        let mut ui = Ui::with_palette_offscreen(p, st, ctx, pal);
         views::draw(&mut ui, w);
         out = ui.out;
         for s in &out.sprites {
@@ -1183,7 +1195,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
         if let Some((r, h)) = out.body {
             p.clip(r);
             p.inner(rect(r.x, r.y, r.w, h), |p| {
-                let mut ui = Ui::with_palette(p, st, ctx, pal);
+                let mut ui = Ui::with_palette_offscreen(p, st, ctx, pal);
                 views::body(&mut ui, w);
                 let o = ui.out;
                 for s in &o.sprites {
@@ -1976,19 +1988,30 @@ fn seed_demo_vault(st: &mut State, unlocked: bool) {
     };
 }
 
-fn seed_demo_voice(st: &mut State, effects_tab: bool) {
+fn seed_demo_voice(st: &mut State, page: VoicePage, tab: VoiceTab) {
     st.cfg.voice.enabled = true;
-    st.cfg.voice.active_preset = if effects_tab { "fun-radio".into() } else { "clean-studio".into() };
-    let _ = st.cfg.voice.select_preset(&st.cfg.voice.active_preset.clone());
-    st.cfg.voice.input_device = "mic:shure-mv7".into();
-    st.cfg.voice.virtual_output = "virt:vb-cable".into();
-    st.cfg.voice.monitor_device = "out:sony-wh1000".into();
-    st.cfg.voice.monitor_on = true;
+    let preset = match tab {
+        VoiceTab::Tone => "broadcast-warm",
+        VoiceTab::Effects => "fun-radio",
+        VoiceTab::Dynamics => "clean-studio",
+    };
+    st.cfg.voice.active_preset = preset.into();
+    let _ = st.cfg.voice.select_preset(preset);
+    if tab == VoiceTab::Effects {
+        st.cfg.voice.dsp.ping_pong_on = true;
+    }
+    st.cfg.voice.input_device = "mic:realtek".into();
+    st.cfg.voice.out_a1_device = "out:speakers".into();
+    st.cfg.voice.out_b1_device = "virt:coda-mic".into();
+    st.cfg.voice.send_a1 = true;
+    st.cfg.voice.send_b1 = true;
     st.cfg.voice.monitor_gain = 0.72;
-    st.cfg.voice.input_gain = 1.08;
+    st.cfg.voice.input_gain_db = 2.5;
     st.cfg.voice.routed_app = Some("Spotify.exe".into());
     st.cfg.voice.routed_app_gain = 0.68;
-    st.voice.section = if effects_tab { VoiceTab::Effects } else { VoiceTab::Clean };
+    st.cfg.voice.app_send_b1 = true;
+    st.voice.page = page;
+    st.voice.section = tab;
     st.voice.meters = os::voice::VoiceMeters {
         in_db: -18.4,
         out_db: -13.8,
@@ -1996,12 +2019,15 @@ fn seed_demo_voice(st: &mut State, effects_tab: bool) {
         gate_open: true,
         running: true,
         routed_app_active: true,
+        bus_active: [true, false, true, false],
     };
     st.voice.devices = vec![
-        os::voice::AudioDevice { id: "mic:shure-mv7".into(), name: "Shure MV7 USB Mic".into(), is_input: true, is_default: true, is_virtual: false },
-        os::voice::AudioDevice { id: "mic:headset".into(), name: "HyperX Cloud Mic".into(), is_input: true, is_default: false, is_virtual: false },
+        os::voice::AudioDevice { id: "mic:realtek".into(), name: "Microphone (Realtek(R) Audio)".into(), is_input: true, is_default: true, is_virtual: false },
+        os::voice::AudioDevice { id: "mic:shure-mv7".into(), name: "Shure MV7 USB Mic".into(), is_input: true, is_default: false, is_virtual: false },
+        os::voice::AudioDevice { id: "virt:coda-mic".into(), name: "Coda Virtual Mic".into(), is_input: false, is_default: false, is_virtual: true },
         os::voice::AudioDevice { id: "virt:vb-cable".into(), name: "CABLE Input (VB-Audio Virtual Cable)".into(), is_input: false, is_default: false, is_virtual: true },
-        os::voice::AudioDevice { id: "out:sony-wh1000".into(), name: "Sony WH-1000XM5".into(), is_input: false, is_default: true, is_virtual: false },
+        os::voice::AudioDevice { id: "out:speakers".into(), name: "Speakers (Realtek(R) Audio)".into(), is_input: false, is_default: true, is_virtual: false },
+        os::voice::AudioDevice { id: "out:sony-wh1000".into(), name: "Sony WH-1000XM5".into(), is_input: false, is_default: false, is_virtual: false },
     ];
     st.voice.routable_apps = vec![
         os::voice::RoutableApp { pid: 4120, exe: "Spotify.exe".into(), name: "Spotify".into(), active: true },
@@ -2010,10 +2036,11 @@ fn seed_demo_voice(st: &mut State, effects_tab: bool) {
     ];
 }
 
-fn seed_demo_disk(st: &mut State) {
+fn seed_demo_disk(st: &mut State, mode: DiskMode) {
     use os::disk::{CleanupKind, CleanupTarget, DiskBreakdown, StorageCategoryKind as K, StorageDivision};
     const GB: u64 = 1024 * 1024 * 1024;
     const MB: u64 = 1024 * 1024;
+    st.disk_mode = mode;
     st.disk_reveal.set(1.0);
     st.disk_breakdown = Some(DiskBreakdown {
         drive_label: "C:\\".into(),
@@ -2031,16 +2058,29 @@ fn seed_demo_disk(st: &mut State) {
             StorageDivision { kind: K::Free, label: K::Free.label().into(), bytes: 296 * GB, color_hex: K::Free.color_hex() },
         ],
     });
+    let mk = |kind: CleanupKind, bytes: u64, files: u64| CleanupTarget {
+        id: kind.id().into(),
+        kind,
+        label: kind.label().into(),
+        bytes,
+        file_count: files,
+        default_checked: kind.default_checked(),
+        deep: kind.is_deep(),
+    };
     st.disk_targets = vec![
-        CleanupTarget { id: CleanupKind::UserTemp.id().into(), kind: CleanupKind::UserTemp, label: CleanupKind::UserTemp.label().into(), bytes: 642 * MB, file_count: 318, default_checked: true },
-        CleanupTarget { id: CleanupKind::WindowsTemp.id().into(), kind: CleanupKind::WindowsTemp, label: CleanupKind::WindowsTemp.label().into(), bytes: 215 * MB, file_count: 94, default_checked: true },
-        CleanupTarget { id: CleanupKind::RecycleBin.id().into(), kind: CleanupKind::RecycleBin, label: CleanupKind::RecycleBin.label().into(), bytes: 1_420 * MB, file_count: 26, default_checked: true },
-        CleanupTarget { id: CleanupKind::BrowserCaches.id().into(), kind: CleanupKind::BrowserCaches, label: CleanupKind::BrowserCaches.label().into(), bytes: 890 * MB, file_count: 1420, default_checked: true },
-        CleanupTarget { id: CleanupKind::ShaderCache.id().into(), kind: CleanupKind::ShaderCache, label: CleanupKind::ShaderCache.label().into(), bytes: 412 * MB, file_count: 68, default_checked: true },
-        CleanupTarget { id: CleanupKind::ThumbnailCache.id().into(), kind: CleanupKind::ThumbnailCache, label: CleanupKind::ThumbnailCache.label().into(), bytes: 118 * MB, file_count: 22, default_checked: true },
-        CleanupTarget { id: CleanupKind::CrashDumps.id().into(), kind: CleanupKind::CrashDumps, label: CleanupKind::CrashDumps.label().into(), bytes: 284 * MB, file_count: 7, default_checked: true },
-        CleanupTarget { id: CleanupKind::DeliveryOpt.id().into(), kind: CleanupKind::DeliveryOpt, label: CleanupKind::DeliveryOpt.label().into(), bytes: 530 * MB, file_count: 19, default_checked: true },
-        CleanupTarget { id: CleanupKind::OldInstallers.id().into(), kind: CleanupKind::OldInstallers, label: CleanupKind::OldInstallers.label().into(), bytes: 1_960 * MB, file_count: 11, default_checked: false },
+        mk(CleanupKind::UserTemp, 642 * MB, 318),
+        mk(CleanupKind::WindowsTemp, 215 * MB, 94),
+        mk(CleanupKind::RecycleBin, 1_420 * MB, 26),
+        mk(CleanupKind::BrowserCaches, 890 * MB, 1420),
+        mk(CleanupKind::ShaderCache, 412 * MB, 68),
+        mk(CleanupKind::ThumbnailCache, 118 * MB, 22),
+        mk(CleanupKind::CrashDumps, 284 * MB, 7),
+        mk(CleanupKind::DeliveryOpt, 530 * MB, 19),
+        mk(CleanupKind::WindowsUpdate, 2_480 * MB, 64),
+        mk(CleanupKind::AppCaches, 1_640 * MB, 2150),
+        mk(CleanupKind::DevCaches, 3_120 * MB, 4820),
+        mk(CleanupKind::WindowsLogs, 420 * MB, 88),
+        mk(CleanupKind::OldInstallers, 1_960 * MB, 11),
     ];
     st.disk_target_selected = st.disk_targets.iter().filter(|t| t.default_checked).map(|t| t.id.clone()).collect();
     st.disk_selected = st.disk_targets.iter().filter(|t| t.default_checked).map(|t| t.kind).collect();
