@@ -607,6 +607,19 @@ pub fn band_cascade(
     scale(v, Some(0.96), 1.0, spring, delay)
 }
 
+/// Immediately stop any running `band_cascade` animations on `v` and snap it to exact integer
+/// pixel `Offset.Y = base_y_px`, `Scale = (1, 1, 1)`, `Opacity = 1.0`.
+/// Prevents DirectComposition animations from holding stale pre-resize band offsets!
+pub fn stop_band_cascade(v: &Visual, base_y_px: f32) -> Result<()> {
+    let _ = v.StopAnimation(h!("Offset.Y"));
+    let _ = v.StopAnimation(h!("Scale.X"));
+    let _ = v.StopAnimation(h!("Scale.Y"));
+    let _ = v.StopAnimation(h!("Opacity"));
+    v.SetOffset(Vector3 { X: 0.0, Y: base_y_px, Z: 0.0 })?;
+    v.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+    v.SetOpacity(1.0)
+}
+
 /// Tactile bouncy hover scale grow/settle for interactive cards (e.g. Timer / To-do cards).
 pub fn hover_scale(v: &Visual, hovered: bool, target_scale: f32, spring: Option<Spring>) -> Result<()> {
     let to = if hovered { target_scale.clamp(1.0, 1.08) } else { 1.0 };

@@ -16,13 +16,16 @@ const HANGUP_RED: Color = rgb(0xe5534b);
 const VOICE_GREEN: Color = rgb(0x2ed573);
 
 fn body_content_height(st: &State, recording: bool) -> f32 {
+    let switcher_h = if st.live_activities().len() >= 2 { 34.0 + 10.0 } else { 0.0 };
+    let top_card = if recording { 184.0 } else { 214.0 };
+    let head_and_card = switcher_h + 30.0 + 10.0 + top_card + 12.0;
     let voice_h = if recording { 0.0 } else { 54.0 + 12.0 };
     let inputs = st.sound.input_devices.len().max(1) as f32 * DEV_ROW + 4.0;
     if recording {
-        28.0 + inputs + 6.0
+        head_and_card + 28.0 + inputs + 6.0
     } else {
         let outputs = st.sound.devices.len().max(1) as f32 * DEV_ROW + 4.0;
-        voice_h + 28.0 + inputs + 12.0 + 28.0 + outputs + 6.0
+        head_and_card + voice_h + 28.0 + inputs + 12.0 + 28.0 + outputs + 6.0
     }
 }
 
@@ -31,15 +34,11 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         return (W, 180.0);
     };
     let rec = live.is_recording() && st.active_call().is_none();
-    let switcher_h = if st.live_activities().len() >= 2 { 34.0 + 10.0 } else { 0.0 };
-    let top_card = if rec { 184.0 } else { 214.0 };
-    // Compact cap (~390 DIP for Call): top essentials + Voice Mixer row visible immediately,
-    // and Speak into / Listen on audio devices cleanly scrollable inside `Body`!
-    let visible_body = if rec { 132.0 } else { 66.0 };
-    let full_h = PAD + switcher_h + 30.0 + 10.0 + top_card + 12.0 + body_content_height(st, rec) + PAD;
-    let compact_h = PAD + switcher_h + 30.0 + 10.0 + top_card + 12.0 + visible_body + PAD;
-    let h = full_h.min(compact_h.max(390.0));
-    (W, h.min(ctx.h - 28.0))
+    // Generous scrollable Call panel (~540 DIP max): shows Call card, Voice Mixer, and Speak into
+    // right away with nothing fixed at the top, naturally shrinking if fewer devices exist!
+    let full_h = PAD + body_content_height(st, rec) + PAD;
+    let max_h = 540.0_f32.min(ctx.h - 28.0);
+    (W, full_h.min(max_h))
 }
 
 fn active_blue(c: lumo_core::color::Palette) -> Color {
@@ -79,21 +78,26 @@ fn draw_action_tile(ui: &mut Ui, r: Rect, glyph: char, label: &str, colors: (Col
 }
 
 pub fn draw(ui: &mut Ui) {
-    let (st, c) = (ui.st, ui.c);
-    let mut a = ui.p.area().inset(PAD, PAD);
-    let Some(live) = st.active_live().cloned() else {
+    let st = ui.st;
+    let a = ui.p.area().inset(PAD, PAD);
+    let Some(live) = st.active_live() else {
         ui.empty(a, g::PHONE, tr("No active call"), "");
         return;
     };
     let rec = live.is_recording() && st.active_call().is_none();
-
     ui.out.entrance = Some(Entrance::card(0));
-    if super::home::draw_activity_switcher(ui, &mut a) {
+    // Nothing stuck fixed at the top: entire Call panel scrolls smoothly together inside `Body`!
+    ui.out.body = Some((a, body_content_height(st, rec).max(a.h)));
+}
+
+fn draw_call_header_and_card(ui: &mut Ui, a: &mut Rect, live: &LiveCall, rec: bool) {
+    let (st, c) = (ui.st, ui.c);
+    if super::home::draw_activity_switcher(ui, a) {
         a.cut_top(10.0);
     }
 
     let head = a.cut_top(30.0);
-    ui.enter_heading("call:hdr:title", if rec { tr("Recording") } else { tr("Call") }, head, 19.0, 700, c.text, lumo_compose::Align::Left);
+    ui.text(if rec { tr("Recording") } else { tr("Call") }, head, 19.0, 700, c.text);
     a.cut_top(10.0);
 
     let card_h = if rec { 184.0 } else { 214.0 };
@@ -169,7 +173,6 @@ pub fn draw(ui: &mut Ui) {
     }
 
     a.cut_top(12.0);
-    ui.out.body = Some((a, body_content_height(st, rec).max(a.h)));
 }
 
 fn draw_voice_quick_card(ui: &mut Ui, r: Rect) {
@@ -273,9 +276,10 @@ fn draw_device_section(ui: &mut Ui, a: &mut Rect, heading: &str, devices: &[Devi
 
 pub fn body(ui: &mut Ui) {
     let st = ui.st;
-    let Some(live) = st.active_live() else { return };
+    let Some(live) = st.active_live().cloned() else { return };
     let rec = live.is_recording() && st.active_call().is_none();
     let mut a = ui.p.area();
+    draw_call_header_and_card(ui, &mut a, &live, rec);
     if !rec {
         draw_voice_quick_card(ui, a.cut_top(54.0));
         a.cut_top(12.0);

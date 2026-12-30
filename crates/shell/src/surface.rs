@@ -1067,10 +1067,12 @@ pub struct Page {
     /// Dedicated underlay container strictly BELOW `chrome_host` so GPU `TabPill` glides under crisp D2D text.
     sprites_under: ContainerVisual,
     sprites_in: ContainerVisual,
-    /// Container holding horizontal GPU chrome bands (`1` band for bar pills/tips, `~84 DIP` bands for panels & menus).
+    /// Container holding horizontal GPU chrome bands (`1` band for bar pills/tips/resized views, `~84 DIP` bands on fresh open).
     chrome_host: ContainerVisual,
     chrome_bands: Vec<(Layer, f32, f32)>,
     bands_entered: bool,
+    /// Physical height (`p.h`) at which `chrome_bands` were initially cascaded; resizing collapses to 1 seamless layer.
+    bands_height: f32,
     size: Rect,
     body: Option<Body>,
     hover: Option<Frame>,
@@ -1151,6 +1153,7 @@ impl Page {
             chrome_host,
             chrome_bands: vec![],
             bands_entered: false,
+            bands_height: 0.0,
             size: Rect::default(),
             body: None,
             hover: None,
@@ -1209,7 +1212,15 @@ impl Page {
         }
         let mut out = Out::default();
         let pal = cx.st.palette_for(w);
-        let want_bands = !matches!(w, What::Island(_) | What::Tip(_) | What::Carried(_)) && at.h > 100.0;
+        let resized_after_enter = self.bands_entered && (self.bands_height - p.h).abs() > 0.5;
+        // On fresh open / page switch, slice panels & menus into ~84 DIP horizontal GPU bands for
+        // staggered inner-content bounce. On any subsequent dynamic resize (e.g. typing in Start search),
+        // collapse immediately to 1 single unified chrome layer and stop all band animations so controls
+        // can NEVER shear, squash, or seam across a shifted band boundary!
+        let want_bands = !matches!(w, What::Island(_) | What::Tip(_) | What::Carried(_))
+            && at.h > 100.0
+            && !resized_after_enter
+            && (!self.bands_entered || self.chrome_bands.len() > 1);
         let band_count = if want_bands {
             ((at.h / CHROME_BAND).ceil() as usize).clamp(1, 8)
         } else {
@@ -1251,11 +1262,12 @@ impl Page {
             })?;
             if fresh_cascade {
                 let _ = play::band_cascade(&layer.visual.cast()?, i, y0_px, p.w, h_px, k, false);
-            } else if moved {
-                layer.visual.SetOffset(Vector3 { X: 0.0, Y: y0_px, Z: 0.0 })?;
+            } else if moved || resized_after_enter {
+                let _ = play::stop_band_cascade(&layer.visual.cast()?, y0_px);
             }
         }
         self.bands_entered = true;
+        self.bands_height = p.h;
         self.out = out;
         self.parts(cx, &pal)?;
         self.sprites(cx, &pal)?;
