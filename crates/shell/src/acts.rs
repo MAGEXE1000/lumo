@@ -729,7 +729,6 @@ impl App {
                     at: util::now(),
                     face: None,
                     link: None,
-                    can_reply: matches!(app, "WhatsApp" | "ZapFast"),
                 };
                 self.enqueue_toast(Toast::new(n, Duration::from_secs(self.st.cfg.alerts.seconds as u64), To::Sender), false);
             }
@@ -1584,17 +1583,8 @@ impl App {
                 }
                 self.forget_pictures(vec![]);
             }
-            Act::StashDelete(id) => {
-                let gone = self.st.stash.remove(id);
-                self.forget_pictures(gone);
-            }
-            Act::StashClear => {
-                let gone = self.st.stash.clear();
-                self.st.clips_selecting = false;
-                self.st.clips_selected.clear();
-                self.forget_pictures(gone);
-                self.st.clip_history.clear_unpinned_async();
-            }
+            Act::StashDelete(id) => self.delete_clips(&[id]),
+            Act::StashClear => self.clear_clips(),
             Act::ClipsToggleSelectMode => {
                 self.st.clips_selecting ^= true;
                 if !self.st.clips_selecting {
@@ -1621,48 +1611,15 @@ impl App {
                 }
                 self.dirty |= topic::LISTS | topic::VIEW;
             }
-            Act::ClipsDelete(id) => {
-                self.st.clips_selected.remove(&id);
-                let gone = self.st.stash.remove(id);
-                self.st.clip_history.delete_async(id);
-                self.forget_pictures(gone);
-            }
+            Act::ClipsDelete(id) => self.delete_clips(&[id]),
             Act::ClipsDeleteSelected => {
                 let ids: Vec<u64> = self.st.clips_selected.drain().collect();
                 self.st.clips_selecting = false;
                 if !ids.is_empty() {
-                    let mut gone = Vec::new();
-                    for id in ids {
-                        gone.extend(self.st.stash.remove(id));
-                        self.st.clip_history.delete_async(id);
-                    }
-                    self.forget_pictures(gone);
+                    self.delete_clips(&ids);
                 } else {
                     self.dirty |= topic::LISTS | topic::VIEW;
                 }
-            }
-            Act::ClipPin(id) => {
-                self.st.clip_history.toggle_pin_async(id);
-                self.dirty |= topic::LISTS | topic::VIEW;
-            }
-            Act::ClipCopy(id) => {
-                if self.st.clip_history.copy_to_clipboard(self.link_host(), id) {
-                    self.close(true);
-                    self.say(tr("Copied"), "");
-                }
-            }
-            Act::ClipPaste(id) => {
-                let prev = self.before();
-                self.close(false);
-                let _ = self.st.clip_history.paste_item(self.link_host(), id, prev);
-            }
-            Act::ClipDelete(id) => {
-                self.st.clip_history.delete_async(id);
-                self.dirty |= topic::LISTS | topic::VIEW;
-            }
-            Act::ClipClear => {
-                self.st.clip_history.clear_unpinned_async();
-                self.dirty |= topic::LISTS | topic::VIEW;
             }
             Act::TodoDone(i) => {
                 if let Some(t) = self.st.todos.get_mut(i) {
@@ -1718,81 +1675,9 @@ impl App {
                 }
                 self.dirty |= topic::NOTES | topic::VIEW;
             }
-            Act::NotifyReplyOpen(note_id) => {
-                let note = self
-                    .st
-                    .notes
-                    .iter()
-                    .find(|n| n.id == note_id)
-                    .or_else(|| self.st.toast.as_ref().filter(|t| t.note.id == note_id).map(|t| &t.note))
-                    .cloned();
-                if let Some(n) = note {
-                    let thread_key = State::note_thread_key(&n);
-                    self.st.reply_target = Some(ReplyTarget {
-                        note_id: n.id,
-                        thread_key,
-                        app: n.app.clone(),
-                        title: n.title.clone(),
-                    });
-                    self.st.reply_sending = false;
-                    self.st.reply_status = None;
-                    self.st.drafts.insert(Field::NotifyReply, TextBox::default());
-                    self.set_field(Some(Field::NotifyReply));
-                    if !self.run.hands_off {
-                        if let Some(h) = self.screen(at.monitor).map(|s| s.input) {
-                            let front = wins::foreground();
-                            if !self.screens.iter().any(|s| s.input == front) {
-                                self.before = front;
-                            }
-                            crate::win::focus_edit(h, true);
-                        }
-                    }
-                    self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
-                }
-            }
-            Act::NotifyReplyCancel => {
-                self.st.reply_target = None;
-                self.st.reply_sending = false;
-                self.st.reply_status = None;
-                self.st.drafts.remove(&Field::NotifyReply);
-                if self.st.field == Some(Field::NotifyReply) {
-                    self.set_field(None);
-                }
-                self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
-            }
-            Act::NotifyReplySend => {
-                let text = self.st.draft(Field::NotifyReply).trim().to_string();
-                let Some(target) = self.st.reply_target.clone() else { return };
-                if text.is_empty() || self.st.reply_sending {
-                    return;
-                }
-                let note = self
-                    .st
-                    .notes
-                    .iter()
-                    .find(|n| n.id == target.note_id)
-                    .or_else(|| self.st.toast.as_ref().filter(|t| t.note.id == target.note_id).map(|t| &t.note))
-                    .cloned();
-                if let Some(n) = note {
-                    // Optimistic 0 ms append scoped strictly to this exact conversation's thread key.
-                    self.st.record_thread_reply_optimistic(&n, text.clone(), util::now());
-                    self.st.drafts.insert(Field::NotifyReply, TextBox::default());
-                    self.st.reply_sending = true;
-                    self.st.reply_status = Some(tr("Sending…").into());
-                    notify::send_reply_async(n, target.thread_key, text, self.link.post(crate::jobs::Msg::ReplyResult));
-                    self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
-                }
-            }
+            Act::NoteDismissGroup(key) => self.dismiss_group(&key),
             Act::NoteDismiss(id) => self.dismiss(id),
-            Act::NotesClear => {
-                self.to.notes(notify::Cmd::Clear);
-                self.st.notes.clear();
-                self.st.expanded_note_groups.clear();
-                self.st.reply_target = None;
-                self.st.toast = None;
-                self.st.toast_queue.clear();
-                self.dirty |= topic::NOTES;
-            }
+            Act::NotesClear => self.clear_all_notes(),
             Act::CopyCode => {
                 if let Some(c) = self.st.code.clone() {
                     if self.copy(&c.digits) {
@@ -2140,17 +2025,6 @@ impl App {
         if self.panel() == Some(&What::Start) {
             self.close(true);
         }
-    }
-    fn dismiss(&mut self, id: u32) {
-        if id != 0 {
-            self.to.notes(notify::Cmd::Remove(id));
-            self.st.notes.retain(|n| n.id != id);
-        }
-        self.st.toast_queue.retain(|t| t.note.id != id || id == 0);
-        if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
-            self.advance_toast();
-        }
-        self.dirty |= topic::NOTES | topic::PILL;
     }
     fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
         // Keyboard users can have their pointer on an entirely different monitor.
@@ -2515,10 +2389,6 @@ impl App {
             }
             Field::GroupName => {
                 self.set_field(None);
-            }
-            Field::NotifyReply => {
-                let at = self.keyboard();
-                self.act(Act::NotifyReplySend, at);
             }
             Field::MailReply => {
                 let at = self.keyboard();

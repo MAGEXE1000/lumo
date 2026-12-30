@@ -1918,7 +1918,7 @@ pub fn draw_tools(ui: &mut Ui) {
     a.cut_top(1.0);
 
     let clip_row = a.cut_top(43.0);
-    let clip_count = if !st.stash.items.is_empty() { st.stash.items.len() } else { st.clip_history.items.len() };
+    let clip_count = st.stash.items.len();
     let clip_hint = if clip_count == 0 {
         tr("History & stash").to_string()
     } else {

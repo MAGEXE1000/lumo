@@ -212,8 +212,6 @@ pub enum Field {
     Habit,
     /// Rename Start menu app group input inside `What::Start`.
     GroupName,
-    /// Inline quick-reply input inside `What::Toast` or `What::Notifications`.
-    NotifyReply,
     /// Quick SMTP reply body input inside `What::Mail` reader.
     MailReply,
     /// Recipient email input for Mail Forward / Resend inside `What::Mail` reader.
@@ -603,12 +601,6 @@ pub enum Act {
     ClipsDeleteSelected,
     /// Delete a single clipboard item in `What::Clips` with vanish animation.
     ClipsDelete(u64),
-    /// Persistent Clipboard History actions (synced with `os::clipboard::History`).
-    ClipPin(u64),
-    ClipCopy(u64),
-    ClipPaste(u64),
-    ClipDelete(u64),
-    ClipClear,
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
@@ -617,12 +609,8 @@ pub enum Act {
     NoteOpen(u32),
     /// Expand or collapse a stacked notification group by group key (`aumid` / `app` lowercase).
     ToggleNoteGroup(String),
-    /// Open inline direct-reply input for notification `note_id` (works in both Toast and Notifications).
-    NotifyReplyOpen(u32),
-    /// Cancel/close the active inline notification reply input.
-    NotifyReplyCancel,
-    /// Send the text in `Field::NotifyReply` to the active `reply_target` messaging app.
-    NotifyReplySend,
+    /// Dismiss an entire stacked notification group in one click (`aumid` / `app` lowercase).
+    NoteDismissGroup(String),
     /// Show a thread of T3 Code.
     Agent(String),
     NoteDismiss(u32),
@@ -703,8 +691,6 @@ pub enum IconRef {
     File(String),
     /// Decoded inline `cid:` or lazily fetched remote image inside an open Mail message.
     MailImage(String),
-    /// Downscaled PNG thumbnail for a persistent Clipboard History image item.
-    ClipThumb(u64),
     /// Lazily rendered procedural wallpaper preview thumbnail (`"horizon"`, `"dunes"`, etc.).
     WallPreset(String),
 }
@@ -932,23 +918,8 @@ pub struct UninstallState {
     pub running: bool,
 }
 
-/// One message in a compact 3-message notification reply thread (`1 before -> sent reply -> 1 after`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThreadMsg {
-    pub sender: String,
-    pub text: String,
-    pub is_self: bool,
-    pub at: i64,
-}
-
-/// Active inline direct-reply target inside `What::Toast` or `What::Notifications`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplyTarget {
-    pub note_id: u32,
-    pub thread_key: String,
-    pub app: String,
-    pub title: String,
-}
+/// How long a deleted email stays tombstoned so in-flight IMAP syncs / disk cache reloads cannot resurrect it.
+pub const MAIL_TOMBSTONE_TTL: Duration = Duration::from_secs(60);
 
 /// State of the native IMAP Mail inbox & Windows Credential Manager setup flow.
 #[derive(Clone, Default)]
@@ -971,6 +942,9 @@ pub struct MailState {
     pub messages_by_folder: HashMap<os::mail::MailFolder, Vec<os::mail::Message>>,
     /// Folders that have completed at least one real IMAP sync (distinguishes synced-empty from uncached).
     pub folder_synced: HashSet<os::mail::MailFolder>,
+    /// Pending-delete tombstones `(account_lowercase, folder, uid) -> deleted_at` (60s TTL) so
+    /// in-flight `Synced` / `FolderSynced` responses or disk cache reloads NEVER resurrect deleted mail.
+    pub deleted_tombstones: HashMap<(String, os::mail::MailFolder, u32), Instant>,
     pub total_inbox: u32,
     pub unread_only: bool,
     pub open_uid: Option<u32>,
@@ -997,6 +971,11 @@ pub struct MailState {
     pub last_sync: Option<i64>,
 }
 impl MailState {
+    fn folder_matches_delete(deleted_in: os::mail::MailFolder, candidate: os::mail::MailFolder) -> bool {
+        candidate == deleted_in
+            || (deleted_in == os::mail::MailFolder::Inbox && candidate == os::mail::MailFolder::Starred)
+            || (deleted_in == os::mail::MailFolder::Starred && candidate == os::mail::MailFolder::Inbox)
+    }
     pub fn unread_count(&self) -> usize {
         if let Some(inbox) = self.messages_by_folder.get(&os::mail::MailFolder::Inbox) {
             inbox.iter().filter(|m| m.unread).count()
@@ -1004,16 +983,79 @@ impl MailState {
             self.messages.iter().filter(|m| m.folder == os::mail::MailFolder::Inbox && m.unread).count()
         }
     }
-    /// Store freshly synced messages for `folder` and update the active list if `self.folder == folder`.
+    /// Record pending-delete tombstones for `(account, uids)` in `folder` and prune them from all
+    /// affected in-memory folder caches immediately.
+    pub fn mark_deleted(&mut self, account: &str, folder: os::mail::MailFolder, uids: &[u32], now: Instant) {
+        let acct = account.trim().to_ascii_lowercase();
+        for &uid in uids {
+            self.deleted_tombstones.insert((acct.clone(), folder, uid), now);
+            if folder == os::mail::MailFolder::Inbox {
+                self.deleted_tombstones.insert((acct.clone(), os::mail::MailFolder::Starred, uid), now);
+            } else if folder == os::mail::MailFolder::Starred {
+                self.deleted_tombstones.insert((acct.clone(), os::mail::MailFolder::Inbox, uid), now);
+            }
+            self.selected.remove(&uid);
+        }
+        let matches = |m: &os::mail::Message| {
+            uids.contains(&m.uid) && (acct.is_empty() || m.account.eq_ignore_ascii_case(&acct))
+        };
+        if Self::folder_matches_delete(folder, self.folder) {
+            self.messages.retain(|m| !matches(m));
+        }
+        for (&f, list) in &mut self.messages_by_folder {
+            if Self::folder_matches_delete(folder, f) {
+                list.retain(|m| !matches(m));
+            }
+        }
+        if folder != os::mail::MailFolder::Trash {
+            self.folder_synced.remove(&os::mail::MailFolder::Trash);
+        }
+        if Self::folder_matches_delete(folder, self.folder) && self.open_uid.is_some_and(|u| uids.contains(&u)) {
+            self.clear_reader();
+        }
+    }
+    /// Clear specific delete tombstones when IMAP reports an explicit failure so a refresh recovers truthfully.
+    pub fn clear_deleted(&mut self, account: &str, folder: os::mail::MailFolder, uids: &[u32]) {
+        let acct = account.trim().to_ascii_lowercase();
+        for &uid in uids {
+            self.deleted_tombstones.remove(&(acct.clone(), folder, uid));
+            if folder == os::mail::MailFolder::Inbox {
+                self.deleted_tombstones.remove(&(acct.clone(), os::mail::MailFolder::Starred, uid));
+            } else if folder == os::mail::MailFolder::Starred {
+                self.deleted_tombstones.remove(&(acct.clone(), os::mail::MailFolder::Inbox, uid));
+            }
+        }
+    }
+    /// Filter out any messages suppressed by active 60s delete tombstones at `now`.
+    pub fn filter_deleted_at(
+        &mut self,
+        folder: os::mail::MailFolder,
+        mut msgs: Vec<os::mail::Message>,
+        now: Instant,
+    ) -> Vec<os::mail::Message> {
+        self.deleted_tombstones.retain(|_, at| now.saturating_duration_since(*at) < MAIL_TOMBSTONE_TTL);
+        if self.deleted_tombstones.is_empty() {
+            return msgs;
+        }
+        msgs.retain(|m| {
+            let acct = m.account.trim().to_ascii_lowercase();
+            !self.deleted_tombstones.contains_key(&(acct, folder, m.uid))
+                && !self.deleted_tombstones.contains_key(&(String::new(), folder, m.uid))
+        });
+        msgs
+    }
+    /// Store freshly synced messages for `folder` (tombstone-filtered) and update the active list if `self.folder == folder`.
     pub fn set_folder_messages(&mut self, folder: os::mail::MailFolder, msgs: Vec<os::mail::Message>) {
+        let msgs = self.filter_deleted_at(folder, msgs, Instant::now());
         self.folder_synced.insert(folder);
         if self.folder == folder {
             self.messages = msgs.clone();
         }
         self.messages_by_folder.insert(folder, msgs);
     }
-    /// Seed `folder` immediately from the local disk cache without marking it server-synced.
+    /// Seed `folder` immediately from the local disk cache (tombstone-filtered) without marking it server-synced.
     pub fn seed_cached_folder(&mut self, folder: os::mail::MailFolder, msgs: Vec<os::mail::Message>) {
+        let msgs = self.filter_deleted_at(folder, msgs, Instant::now());
         if msgs.is_empty() || self.messages_by_folder.get(&folder).is_some_and(|v| !v.is_empty()) {
             return;
         }
@@ -1157,12 +1199,6 @@ pub struct State {
     pub toast_queue: VecDeque<Toast>,
     /// Expanded stacked notification group keys inside `What::Notifications`.
     pub expanded_note_groups: HashSet<String>,
-    /// Active inline direct-reply target inside `What::Toast` or `What::Notifications`.
-    pub reply_target: Option<ReplyTarget>,
-    pub reply_sending: bool,
-    pub reply_status: Option<String>,
-    /// Compact 3-message reply threads keyed by notification `group_key`: `[1 before, your reply, 1 after]`.
-    pub note_threads: HashMap<String, VecDeque<ThreadMsg>>,
     /// Active on-demand Uninstaller & Force Uninstaller state (`What::Uninstall`).
     pub uninstall: Option<UninstallState>,
     /// The threads of T3 Code, once they are known.
@@ -1211,8 +1247,6 @@ pub struct State {
     pub habits: Vec<Habit>,
     pub active_note: Option<u64>,
     pub stash: Stash,
-    /// Persistent Clipboard History (`%LOCALAPPDATA%\Smooth\clipboard.json` + `clips\` thumbnails).
-    pub clip_history: os::clipboard::History,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
     /// Aggregated live local AI agent status & usage limits (Antigravity, Claude, Codex, T3 Code).
@@ -1393,10 +1427,6 @@ impl State {
             toast: None,
             toast_queue: VecDeque::new(),
             expanded_note_groups: HashSet::new(),
-            reply_target: None,
-            reply_sending: false,
-            reply_status: None,
-            note_threads: HashMap::new(),
             uninstall: None,
             code: None,
             shot: None,
@@ -1429,7 +1459,6 @@ impl State {
             habits: vec![],
             active_note: None,
             stash: Default::default(),
-            clip_history: Default::default(),
             screen: Default::default(),
             accounts: vec![],
             ai_status: os::agents::AiStatus::default(),
@@ -1660,14 +1689,6 @@ impl State {
     /// Look up a decoded inline (`"cid:<id>"`) or lazy remote image bitmap for the currently open email.
     pub fn mail_image(&self, key: &str) -> Option<Rc<Bitmap>> {
         self.mail.images.get(key).cloned()
-    }
-    /// Look up (or request lazy loading of) the downscaled PNG thumbnail for clipboard history item `id`.
-    pub fn clip_thumb(&self, id: u64) -> Option<Rc<Bitmap>> {
-        let item = self.clip_history.items.iter().find(|i| i.id == id)?;
-        if let os::clipboard::HistoryKind::Image { path, .. } = &item.kind {
-            return self.icon(&format!("{}{path}", crate::icons::CLIP_THUMB));
-        }
-        None
     }
     /// Active brightness OSD level (`0.0..=1.0`) if currently showing.
     pub fn brightness_level(&self) -> Option<f32> {
@@ -2078,81 +2099,6 @@ impl State {
             n.app.trim().to_ascii_lowercase()
         }
     }
-    /// Strict per-conversation thread key (`<app_key>::<sender_or_group_title>`) so replies and
-    /// follow-up messages from one person/group NEVER bleed into another chat in the same app.
-    pub fn note_thread_key(n: &os::notify::Note) -> String {
-        let app_key = Self::note_group_key(n);
-        let sender = n.title.trim().to_ascii_lowercase();
-        if sender.is_empty() {
-            app_key
-        } else {
-            format!("{app_key}::{sender}")
-        }
-    }
-    /// Record an incoming notification into `note_threads[note_thread_key(n)]` ONLY when a reply
-    /// thread is already active for that exact conversation (never duplicating an un-replied single
-    /// message!). Keeps `[1 incoming before, your sent reply, 1 incoming after]` (`<= 3` messages).
-    pub fn record_thread_incoming(&mut self, n: &os::notify::Note) {
-        let key = Self::note_thread_key(n);
-        if key.is_empty() {
-            return;
-        }
-        let Some(entry) = self.note_threads.get_mut(&key) else {
-            return;
-        };
-        let sender = if !n.title.trim().is_empty() { n.title.trim().to_string() } else { n.app.trim().to_string() };
-        let text = if !n.body.trim().is_empty() { n.body.trim().to_string() } else { n.title.trim().to_string() };
-        if text.is_empty() {
-            return;
-        }
-        if entry.back().is_some_and(|last| !last.is_self && last.sender == sender && last.text == text) {
-            return;
-        }
-        let msg = ThreadMsg { sender, text, is_self: false, at: n.at };
-        if let Some(self_idx) = entry.iter().rposition(|m| m.is_self) {
-            // Preserve `[1 before (if present), your reply, latest incoming after]` (<= 3 items).
-            let before = (self_idx > 0).then(|| entry[self_idx - 1].clone());
-            let mine = entry[self_idx].clone();
-            entry.clear();
-            if let Some(b) = before {
-                entry.push_back(b);
-            }
-            entry.push_back(mine);
-            entry.push_back(msg);
-        }
-    }
-    /// Optimistically record the user's sent reply into `note_threads[note_thread_key(n)]` at `0 ms`
-    /// right after the original incoming notification message (`[incoming before, your sent reply]`).
-    pub fn record_thread_reply_optimistic(&mut self, n: &os::notify::Note, text: String, at: i64) {
-        let key = Self::note_thread_key(n);
-        let trimmed = text.trim();
-        if key.is_empty() || trimmed.is_empty() {
-            return;
-        }
-        let sender = if !n.title.trim().is_empty() { n.title.trim().to_string() } else { n.app.trim().to_string() };
-        let orig_body = if !n.body.trim().is_empty() { n.body.trim().to_string() } else { n.title.trim().to_string() };
-        let entry = self.note_threads.entry(key).or_default();
-        let before = entry.iter().rfind(|m| !m.is_self).cloned().or_else(|| {
-            (!orig_body.is_empty()).then_some(ThreadMsg { sender, text: orig_body, is_self: false, at: n.at })
-        });
-        entry.clear();
-        if let Some(b) = before {
-            entry.push_back(b);
-        }
-        entry.push_back(ThreadMsg { sender: smooth_core::i18n::tr("You").into(), text: trimmed.to_string(), is_self: true, at });
-    }
-    /// Roll back the optimistic self-reply entry if `Msg::ReplyResult` reports failure so failed
-    /// replies never appear as delivered.
-    pub fn rollback_thread_reply(&mut self, thread_key: &str, text: &str) {
-        if let Some(entry) = self.note_threads.get_mut(thread_key) {
-            if entry.back().is_some_and(|m| m.is_self && m.text == text.trim()) {
-                entry.pop_back();
-            }
-            if !entry.iter().any(|m| m.is_self) {
-                self.note_threads.remove(thread_key);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2235,7 +2181,7 @@ mod tests {
         st.live_call.as_mut().unwrap().dismissed = true;
         assert_eq!(st.activity_pill(), None);
         st.live_call.as_mut().unwrap().dismissed = false;
-        let note = os::notify::Note { id: 1, app: "Xbox".into(), aumid: "Xbox".into(), title: "Party".into(), body: "Joined".into(), at: 1, face: None, link: None, can_reply: false };
+        let note = os::notify::Note { id: 1, app: "Xbox".into(), aumid: "Xbox".into(), title: "Party".into(), body: "Joined".into(), at: 1, face: None, link: None };
         st.toast = Some(Toast::new(note, Duration::from_secs(5), To::Sender));
         // Default anchor is BottomRight -> standalone toast, Pill 2 keeps upcoming event.
         assert!(st.standalone_toast().is_some());
@@ -2251,7 +2197,7 @@ mod tests {
     }
     #[test]
     fn toast_remaining_clamps_cleanly() {
-        let note = os::notify::Note { id: 1, app: "Mail".into(), aumid: "Mail".into(), title: "Hi".into(), body: "Body".into(), at: 1, face: None, link: None, can_reply: false };
+        let note = os::notify::Note { id: 1, app: "Mail".into(), aumid: "Mail".into(), title: "Hi".into(), body: "Body".into(), at: 1, face: None, link: None };
         let t = Toast::new(note.clone(), Duration::from_secs(10), To::Sender);
         let (frac_now, left_now) = t.remaining(t.until - Duration::from_secs(5));
         assert!((frac_now - 0.5).abs() < 0.01 && left_now == Duration::from_secs(5));
@@ -2279,7 +2225,7 @@ mod tests {
     #[test]
     fn screenshot_always_routes_to_standalone_toast_never_pill() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let n = os::notify::Note { id: 0, app: "Screenshot".into(), aumid: String::new(), title: "Screenshot".into(), body: "Copied".into(), at: 1, face: None, link: None, can_reply: false };
+        let n = os::notify::Note { id: 0, app: "Screenshot".into(), aumid: String::new(), title: "Screenshot".into(), body: "Copied".into(), at: 1, face: None, link: None };
         st.toast = Some(Toast::shot(42, n, Duration::from_secs(6)));
         // Even if the user selected `InPill`, screenshots stay in standalone `Slot::Toast` and never hijack Pill 2!
         for anchor in [NotifyAnchor::BottomRight, NotifyAnchor::InPill] {
@@ -2290,44 +2236,45 @@ mod tests {
     }
 
     #[test]
-    fn notification_reply_thread_isolates_conversations_and_avoids_single_duplication() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let mk = |id, title: &str, body: &str, at| os::notify::Note {
-            id,
-            app: "WhatsApp".into(),
-            aumid: "WhatsApp".into(),
-            title: title.into(),
-            body: body.into(),
-            at,
-            face: None,
-            link: None,
-            can_reply: true,
+    fn mail_delete_tombstones_block_inflight_sync_and_cross_folder_resurrection() {
+        let mk = |uid: u32, folder: os::mail::MailFolder| os::mail::Message {
+            account: "Me@Gmail.com".into(),
+            uid,
+            from_name: "Alice".into(),
+            from_email: "alice@example.com".into(),
+            subject: format!("Mail #{uid}"),
+            snippet: "Hello".into(),
+            at: 1_767_000_000 + uid as i64,
+            unread: true,
+            starred: uid == 10,
+            folder,
         };
-        let maya1 = mk(1, "Maya", "Still on for lunch?", 100);
-        let alex1 = mk(2, "Alex", "Check the PR when you can", 105);
-        // Un-replied notifications do NOT populate note_threads (no duplicate single message).
-        st.record_thread_incoming(&maya1);
-        st.record_thread_incoming(&alex1);
-        assert!(st.note_threads.is_empty());
+        let mut mail = MailState::default();
+        mail.set_folder_messages(os::mail::MailFolder::Inbox, vec![mk(10, os::mail::MailFolder::Inbox), mk(11, os::mail::MailFolder::Inbox)]);
+        mail.set_folder_messages(os::mail::MailFolder::Starred, vec![mk(10, os::mail::MailFolder::Starred)]);
+        mail.set_folder_messages(os::mail::MailFolder::Sent, vec![mk(10, os::mail::MailFolder::Sent)]);
+        let t0 = Instant::now();
 
-        // Sending an optimistic reply creates a thread strictly scoped to Maya's conversation key.
-        st.record_thread_reply_optimistic(&maya1, "Yep, see you at 12:30!".into(), 110);
-        let maya_key = State::note_thread_key(&maya1);
-        let alex_key = State::note_thread_key(&alex1);
-        assert_ne!(maya_key, alex_key);
-        assert!(!st.note_threads.contains_key(&alex_key));
+        // Deleting UID 10 in Inbox immediately removes it from Inbox & Starred without touching Sent's UID space.
+        mail.mark_deleted("me@gmail.com", os::mail::MailFolder::Inbox, &[10], t0);
+        assert_eq!(mail.messages.iter().map(|m| m.uid).collect::<Vec<_>>(), vec![11]);
+        assert!(mail.messages_by_folder[&os::mail::MailFolder::Starred].is_empty());
+        assert_eq!(mail.messages_by_folder[&os::mail::MailFolder::Sent].len(), 1);
 
-        // Incoming message from Alex MUST NOT bleed into Maya's thread!
-        st.record_thread_incoming(&mk(3, "Alex", "Still waiting", 115));
-        assert_eq!(st.note_threads[&maya_key].len(), 2);
+        // An in-flight pre-delete Synced / FolderSynced or disk-cache reload MUST NOT resurrect UID 10!
+        let stale_inbox = vec![mk(10, os::mail::MailFolder::Inbox), mk(11, os::mail::MailFolder::Inbox)];
+        let kept_now = mail.filter_deleted_at(os::mail::MailFolder::Inbox, stale_inbox.clone(), t0 + Duration::from_secs(15));
+        assert_eq!(kept_now.iter().map(|m| m.uid).collect::<Vec<_>>(), vec![11]);
+        let kept_starred = mail.filter_deleted_at(os::mail::MailFolder::Starred, vec![mk(10, os::mail::MailFolder::Starred)], t0 + Duration::from_secs(15));
+        assert!(kept_starred.is_empty());
+        // Calling `set_folder_messages` while tombstoned keeps UID 10 out of Inbox.
+        mail.set_folder_messages(os::mail::MailFolder::Inbox, stale_inbox.clone());
+        assert_eq!(mail.messages.iter().map(|m| m.uid).collect::<Vec<_>>(), vec![11]);
 
-        // Follow-up from Maya appends cleanly into Maya's 3-message thread.
-        st.record_thread_incoming(&mk(4, "Maya", "Awesome, heading out now", 120));
-        let thread = &st.note_threads[&maya_key];
-        assert_eq!(thread.len(), 3);
-        assert_eq!((thread[0].text.as_str(), thread[0].is_self), ("Still on for lunch?", false));
-        assert_eq!((thread[1].text.as_str(), thread[1].is_self), ("Yep, see you at 12:30!", true));
-        assert_eq!((thread[2].text.as_str(), thread[2].is_self), ("Awesome, heading out now", false));
+        // Clearing tombstone on explicit IMAP failure lets subsequent sync recover truthfully.
+        mail.clear_deleted("me@gmail.com", os::mail::MailFolder::Inbox, &[10]);
+        let recovered = mail.filter_deleted_at(os::mail::MailFolder::Inbox, stale_inbox, t0 + Duration::from_secs(20));
+        assert_eq!(recovered.len(), 2);
     }
 
     #[test]

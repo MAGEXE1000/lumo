@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "lumo-setup"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "windows",
  "winresource",

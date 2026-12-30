@@ -1982,7 +1982,7 @@ mod tests {
         }
 
         // Transition to standalone What::Toast with GPU Countdown ring, hover-pause, resume, and same-card swap.
-        let note = smooth_platform::notify::Note { id: 7, app: "Mail".into(), aumid: "Mail".into(), title: "Olek".into(), body: "Lunch?".into(), at: 10, face: None, link: None, can_reply: false };
+        let note = smooth_platform::notify::Note { id: 7, app: "Mail".into(), aumid: "Mail".into(), title: "Olek".into(), body: "Lunch?".into(), at: 10, face: None, link: None };
         st.toast = Some(crate::state::Toast::new(note, Duration::from_secs(6), crate::state::To::Sender));
         let toast_r = rect(1546.0, 912.0, 360.0, 114.0);
         {

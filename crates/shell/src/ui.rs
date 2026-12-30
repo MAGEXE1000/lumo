@@ -897,13 +897,6 @@ impl<'a, 'p> Ui<'a, 'p> {
                     self.p.image_fit_rounded(&b, r, 10.0, 1.0);
                 }
             }
-            IconRef::ClipThumb(id) => {
-                if let Some(b) = self.st.clip_thumb(*id) {
-                    self.p.image_fit_rounded(&b, r, 8.0, 1.0);
-                } else {
-                    self.p.icon(g::PICTURE, r, r.h * 0.45, self.c.faint);
-                }
-            }
             IconRef::WallPreset(preset_id) => {
                 if let Some(b) = self.st.wall_preset_thumb(preset_id) {
                     self.p.image(&b, r, 12.0, 1.0);

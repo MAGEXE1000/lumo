@@ -88,22 +88,13 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
     (f.x.ceil(), h)
 }
 
-fn toast_has_actions(t: &Toast) -> bool {
-    t.note.can_reply && t.shot_id.is_none()
+fn toast_has_actions(_t: &Toast) -> bool {
+    false
 }
 
 /// Dimensions of the notification / screenshot toast card (both standalone `What::Toast` and `Pill::Toast`).
-pub fn toast_size(st: &State) -> (f32, f32) {
-    let Some(t) = st.active_toast().or(st.toast.as_ref()) else {
-        return (376.0, 88.0);
-    };
-    if !toast_has_actions(t) {
-        return (376.0, 88.0);
-    }
-    let bubbles = super::notifications::thread_bubbles(st, &t.note);
-    let thread_h = if !bubbles.is_empty() { 6.0 + bubbles.len() as f32 * 26.0 } else { 0.0 };
-    let status_h = if st.reply_sending || st.reply_status.is_some() { 22.0 } else { 0.0 };
-    (376.0, 88.0 + thread_h + 44.0 + status_h)
+pub fn toast_size(_st: &State) -> (f32, f32) {
+    (376.0, 88.0)
 }
 
 pub fn pill_height(st: &State) -> f32 {
@@ -1522,60 +1513,6 @@ fn draw_toast_card(ui: &mut Ui, a: Rect, toast: &Toast) {
             TextStyle { size: 12.2, weight: 500, align: Align::Left, color: c.dim, wrap: true },
         );
     }
-
-    // Inline strictly per-conversation reply thread + direct reply bar (`State::note_thread_key(n)`).
-    if actions {
-        let replying = st.reply_target.as_ref().is_some_and(|rt| rt.note_id == n.id) || st.field == Some(Field::NotifyReply);
-        let bubbles = super::notifications::thread_bubbles(st, n);
-        if !bubbles.is_empty() {
-            r.cut_top(4.0);
-            let max_bw = (r.w * 0.78).max(96.0);
-            for m in bubbles {
-                let row = r.cut_top(26.0);
-                let w_font = if m.is_self { 600 } else { 500 };
-                let txt = fit_toast_line(ui, &m.text, max_bw - 18.0, 11.4, w_font);
-                let tw = (ui.p.measure(&txt, 11.4, w_font).ceil() + 18.0).min(max_bw);
-                let bh = 22.0;
-                let bubble = if m.is_self {
-                    rect(row.right() - tw, row.cy() - bh * 0.5, tw, bh)
-                } else {
-                    rect(row.x, row.cy() - bh * 0.5, tw, bh)
-                };
-                ui.p.fill(bubble, 11.0, if m.is_self { c.accent } else { c.well });
-                ui.text(&txt, bubble.inset(9.0, 0.0), 11.4, w_font, if m.is_self { c.on_accent } else { c.text });
-            }
-        }
-
-        r.cut_top(6.0);
-        let mut bar = r.cut_top(34.0);
-        if replying {
-            let send_r = bar.cut_right(34.0).center(32.0, 32.0);
-            let has_text = !st.draft(Field::NotifyReply).trim().is_empty();
-            ui.p.circle(send_r.cx(), send_r.cy(), 16.0, if has_text { c.accent } else { c.track });
-            ui.p.icon(g::SEND, send_r, 15.0, if has_text { c.on_accent } else { c.faint });
-            ui.spot(send_r, tr("Send"), 16.0, Act::NotifyReplySend).tip = Some(tr("Send").into());
-            bar.cut_right(6.0);
-            ui.field(bar, Field::NotifyReply, tr("Write a reply…"), None, 12.2);
-        } else {
-            ui.p.fill(bar, 17.0, c.well);
-            ui.p.stroke(bar, 17.0, 1.0, c.line);
-            let mut inner = bar.inset(12.0, 0.0);
-            ui.p.icon(g::REPLY, inner.cut_left(16.0), 14.0, c.accent);
-            inner.cut_left(7.0);
-            ui.p.icon(g::SEND, inner.cut_right(16.0), 13.5, c.faint);
-            ui.text(tr("Reply…"), inner, 12.2, 600, c.dim);
-            ui.spot(bar, tr("Reply"), 17.0, Act::NotifyReplyOpen(n.id));
-        }
-
-        if st.reply_sending {
-            r.cut_top(4.0);
-            ui.wavy_progress("toast:reply:send", r.cut_top(16.0), -1.0, c.accent, c.track, true);
-        } else if let Some(status) = &st.reply_status {
-            r.cut_top(3.0);
-            let s_fit = fit_toast_line(ui, status, r.w, 11.0, 600);
-            ui.text(&s_fit, r.cut_top(14.0), 11.0, 600, c.good);
-        }
-    }
 }
 
 fn fit_toast_line(ui: &Ui, text: &str, max_w: f32, size: f32, weight: u16) -> String {
@@ -1702,7 +1639,7 @@ mod tests {
         st.code.as_mut().unwrap().compact = true;
         assert_eq!(pill_height(&st), rest_h);
         st.code = None;
-        let note = smooth_platform::notify::Note { id: 1, app: "WhatsApp".into(), aumid: "WA".into(), title: "Maya".into(), body: "Lunch?".into(), at: 1, face: None, link: None, can_reply: false };
+        let note = smooth_platform::notify::Note { id: 1, app: "WhatsApp".into(), aumid: "WA".into(), title: "Maya".into(), body: "Lunch?".into(), at: 1, face: None, link: None };
         st.toast = Some(Toast::new(note.clone(), std::time::Duration::from_secs(6), To::Sender));
         // Notifications and screenshot toasts share the clean buttonless 88 DIP card.
         assert_eq!(pill_height(&st), 88.0);
@@ -1752,7 +1689,7 @@ mod tests {
         // 1. Standard non-messaging app: BIG true app icon, no Open/Dismiss buttons.
         let app_bmp = smooth_compose::Bitmap::new(4, 4, vec![255; 64]);
         st.icons.borrow_mut().insert("MSEdge".into(), Some(app_bmp.clone()));
-        let n1 = smooth_platform::notify::Note { id: 10, app: "Edge".into(), aumid: "MSEdge".into(), title: "Download".into(), body: "Ready".into(), at: 100, face: None, link: None, can_reply: false };
+        let n1 = smooth_platform::notify::Note { id: 10, app: "Edge".into(), aumid: "MSEdge".into(), title: "Download".into(), body: "Ready".into(), at: 100, face: None, link: None };
         let t1 = Toast::new(n1.clone(), std::time::Duration::from_secs(6), To::Sender);
         let t1_key = crate::views::key(&st, &What::Toast);
         st.toast = Some(t1);
@@ -1790,7 +1727,6 @@ mod tests {
             at: 100,
             face: Some(smooth_core::toast::Face { path: "maya.png".into(), round: true }),
             link: None,
-            can_reply: false,
         };
         st.toast = Some(Toast::new(n2, std::time::Duration::from_secs(6), To::Sender));
         let k2 = crate::views::key(&st, &What::Toast);

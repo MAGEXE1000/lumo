@@ -293,7 +293,89 @@ pub struct App {
     /// Seen Inbox Mail UIDs so initial sync never spams historical OTP emails into `Pill::Code`.
     seen_mail_otp_uids: HashSet<u32>,
     mail_otp_seeded: bool,
+    /// Shell-side notification tombstones (30s TTL) so in-flight WinRT polls never boomerang dismissed items.
+    pub(crate) note_tombstones: NoteTombstones,
+    /// Brief deleted-clip re-capture guard against stray `WM_CLIPBOARDUPDATE` immediately after deletion.
+    pub(crate) clip_delete_guard: crate::clips::ClipDeleteGuard,
     quit: bool,
+}
+
+const NOTE_TOMBSTONE_TTL: Duration = Duration::from_secs(30);
+
+type NoteSig = (String, String, String, i64);
+
+fn note_sig(n: &notify::Note) -> NoteSig {
+    (
+        n.aumid.trim().to_ascii_lowercase(),
+        n.title.trim().to_string(),
+        n.body.trim().to_string(),
+        n.at,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct NoteTombstones {
+    dismissed_notes: HashMap<u32, Instant>,
+    dismissed_note_sigs: Vec<(NoteSig, Instant)>,
+    /// Set by `Clear all`: `(cleared_unix_secs, deadline)` so stale pre-clear polls never resurrect
+    /// notifications while brand-new notifications arriving after Clear still show immediately.
+    cleared_notes_until: Option<(i64, Instant)>,
+}
+
+impl NoteTombstones {
+    pub fn dismiss(&mut self, id: u32, note: Option<&notify::Note>, now: Instant) {
+        self.prune(now);
+        if id != 0 {
+            self.dismissed_notes.insert(id, now);
+        }
+        if let Some(n) = note {
+            if n.id != 0 {
+                self.dismissed_notes.insert(n.id, now);
+            }
+            let sig = note_sig(n);
+            if !self.dismissed_note_sigs.iter().any(|(s, _)| *s == sig) {
+                self.dismissed_note_sigs.push((sig, now));
+            }
+        }
+    }
+
+    pub fn clear_all(&mut self, existing: &[notify::Note], cleared_unix: i64, now: Instant) {
+        self.prune(now);
+        for n in existing {
+            self.dismiss(n.id, Some(n), now);
+        }
+        self.cleared_notes_until = Some((cleared_unix, now + NOTE_TOMBSTONE_TTL));
+    }
+
+    pub fn is_suppressed(&self, n: &notify::Note, now: Instant) -> bool {
+        if n.id != 0 && self.dismissed_notes.get(&n.id).is_some_and(|at| now.saturating_duration_since(*at) < NOTE_TOMBSTONE_TTL) {
+            return true;
+        }
+        let sig = note_sig(n);
+        if self.dismissed_note_sigs.iter().any(|(s, at)| *s == sig && now.saturating_duration_since(*at) < NOTE_TOMBSTONE_TTL) {
+            return true;
+        }
+        if let Some((cleared_unix, until)) = self.cleared_notes_until {
+            if now < until && n.at <= cleared_unix {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn filter(&mut self, notes: &mut Vec<notify::Note>, new_ids: &mut Vec<u32>, now: Instant) {
+        self.prune(now);
+        notes.retain(|n| !self.is_suppressed(n, now));
+        new_ids.retain(|id| notes.iter().any(|n| n.id == *id));
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.dismissed_notes.retain(|_, at| now.saturating_duration_since(*at) < NOTE_TOMBSTONE_TTL);
+        self.dismissed_note_sigs.retain(|(_, at)| now.saturating_duration_since(*at) < NOTE_TOMBSTONE_TTL);
+        if self.cleared_notes_until.is_some_and(|(_, until)| now >= until) {
+            self.cleared_notes_until = None;
+        }
+    }
 }
 
 pub fn file(name: &str) -> PathBuf {
@@ -327,7 +409,6 @@ impl App {
         st.active_note = st.quick_notes.first().map(|n| n.id);
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
-        st.clip_history = os::clipboard::History::load();
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
@@ -422,6 +503,8 @@ impl App {
             pending_clip_absorb: Vec::new(),
             seen_mail_otp_uids: HashSet::new(),
             mail_otp_seeded: false,
+            note_tombstones: NoteTombstones::default(),
+            clip_delete_guard: crate::clips::ClipDeleteGuard::default(),
             quit: false,
         };
         if !run.trial && !run.hands_off && a.st.cfg.look.window_anim {
@@ -1601,27 +1684,6 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
-            Msg::ReplyResult(res) => {
-                self.st.reply_sending = false;
-                if res.ok {
-                    self.st.reply_status = Some(tr("Sent").into());
-                    if self.st.field == Some(Field::NotifyReply) {
-                        self.set_field(None);
-                    }
-                    // Keep standalone toast alive briefly so the user sees their sent reply in the thread.
-                    if let Some(t) = self.st.toast.as_mut() {
-                        t.paused_left = None;
-                        t.until = Instant::now() + Duration::from_secs(5);
-                    }
-                } else {
-                    self.st.rollback_thread_reply(&res.group_key, &res.text);
-                    if self.st.draft(Field::NotifyReply).trim().is_empty() && !res.text.is_empty() {
-                        self.st.drafts.insert(Field::NotifyReply, TextBox::new(&res.text));
-                    }
-                    self.st.reply_status = Some(res.err.unwrap_or_else(|| tr("Open app to finish").into()));
-                }
-                self.dirty |= topic::NOTES | topic::PILL | topic::EDIT | topic::VIEW;
-            }
             Msg::Pins(v) => {
                 st.taskbar_pins = v.iter().map(|p| p.id.clone()).collect();
                 st.shortcuts = v;
@@ -1898,7 +1960,7 @@ impl App {
                     let banner_aumid = live.activity.icon_key.clone();
                     self.st.live_call = Some(live);
                     if self.st.cfg.alerts.live_calls && self.st.cfg.alerts.call_banners && !self.quiet() && !self.game {
-                        let n = notify::Note { id: 0, app: banner_title.clone(), aumid: banner_aumid, title: banner_title, body: banner_body, at: util::now(), face: None, link: None, can_reply: false };
+                        let n = notify::Note { id: 0, app: banner_title.clone(), aumid: banner_aumid, title: banner_title, body: banner_body, at: util::now(), face: None, link: None };
                         self.enqueue_toast(Toast::new(n, Duration::from_millis(4500), To::Sender), false);
                     }
                 }
@@ -1919,7 +1981,6 @@ impl App {
                             at: util::now(),
                             face: None,
                             link: None,
-                            can_reply: false,
                         };
                         self.enqueue_toast(Toast::new(n, Duration::from_secs(3), To::Sender), false);
                     }
@@ -2783,12 +2844,6 @@ impl App {
         if p.what == What::Clips {
             self.st.clips_selecting = false;
             self.st.clips_selected.clear();
-            self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::CLIP_THUMB));
-        }
-        if p.what == What::Notifications {
-            self.st.reply_target = None;
-            self.st.reply_status = None;
-            self.st.drafts.remove(&Field::NotifyReply);
         }
         if p.what == What::Uninstall && self.st.uninstall.as_ref().is_none_or(|u| !u.running) {
             self.st.uninstall = None;
@@ -2885,8 +2940,9 @@ impl App {
         }
         match e {
             notify::Event::Denied => self.st.notes_denied = true,
-            notify::Event::All(v, new) => {
+            notify::Event::All(mut v, mut new) => {
                 self.st.notes_denied = false;
+                self.note_tombstones.filter(&mut v, &mut new, Instant::now());
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
@@ -2898,6 +2954,81 @@ impl App {
             }
         }
         self.dirty |= topic::NOTES;
+    }
+    /// Dismiss a single notification on the first try: record shell-side tombstones BEFORE
+    /// sending `notify::Cmd::Remove` so any in-flight `Event::All` can never boomerang it back.
+    pub fn dismiss(&mut self, id: u32) {
+        let now = Instant::now();
+        let existing = self
+            .st
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .or_else(|| self.st.toast.as_ref().filter(|t| t.note.id == id).map(|t| &t.note))
+            .or_else(|| self.st.toast_queue.iter().find(|t| t.note.id == id).map(|t| &t.note))
+            .cloned();
+        self.note_tombstones.dismiss(id, existing.as_ref(), now);
+        if id != 0 {
+            self.to.notes(notify::Cmd::Remove(id));
+            self.st.notes.retain(|n| n.id != id);
+        }
+        if let Some(n) = &existing {
+            let group_key = State::note_group_key(n);
+            if !self.st.notes.iter().any(|m| State::note_group_key(m) == group_key) {
+                self.st.expanded_note_groups.remove(&group_key);
+            }
+        }
+        self.st.toast_queue.retain(|t| t.note.id != id || id == 0);
+        if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
+            self.advance_toast();
+        }
+        self.dirty |= topic::NOTES | topic::PILL | topic::VIEW;
+    }
+    /// Dismiss an entire collapsed notification stack (`group_key`) on the first click.
+    pub fn dismiss_group(&mut self, group_key: &str) {
+        let key = group_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut removed: Vec<notify::Note> = self.st.notes.iter().filter(|n| State::note_group_key(n) == key).cloned().collect();
+        if let Some(t) = self.st.toast.as_ref().filter(|t| State::note_group_key(&t.note) == key) {
+            removed.push(t.note.clone());
+        }
+        for t in &self.st.toast_queue {
+            if State::note_group_key(&t.note) == key {
+                removed.push(t.note.clone());
+            }
+        }
+        for n in &removed {
+            self.note_tombstones.dismiss(n.id, Some(n), now);
+            if n.id != 0 {
+                self.to.notes(notify::Cmd::Remove(n.id));
+            }
+        }
+        self.st.notes.retain(|n| State::note_group_key(n) != key);
+        self.st.expanded_note_groups.remove(&key);
+        self.st.toast_queue.retain(|t| State::note_group_key(&t.note) != key);
+        if self.st.toast.as_ref().is_some_and(|t| State::note_group_key(&t.note) == key) {
+            self.advance_toast();
+        }
+        self.dirty |= topic::NOTES | topic::PILL | topic::VIEW;
+    }
+    /// Clear all notifications on the first click with tombstones for every visible note + clear timestamp.
+    pub fn clear_all_notes(&mut self) {
+        let now = Instant::now();
+        let mut all = self.st.notes.clone();
+        if let Some(t) = &self.st.toast {
+            all.push(t.note.clone());
+        }
+        all.extend(self.st.toast_queue.iter().map(|t| t.note.clone()));
+        self.note_tombstones.clear_all(&all, util::now(), now);
+        self.to.notes(notify::Cmd::Clear);
+        self.st.notes.clear();
+        self.st.expanded_note_groups.clear();
+        self.st.toast = None;
+        self.st.toast_queue.clear();
+        self.dirty |= topic::NOTES | topic::PILL | topic::VIEW;
     }
     pub fn quiet(&self) -> bool {
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
@@ -2915,10 +3046,6 @@ impl App {
         // The agents of T3 Code are told about by `agents`, which knows the thread.
         if self.st.cfg.alerts.agents != Agents::Off && self.st.t3().is_some_and(|a| a.id == self.st.sender(&n)) {
             return;
-        }
-        // Keep compact 3-message reply threads updated whenever fresh incoming notifications arrive.
-        if n.id != 0 {
-            self.st.record_thread_incoming(&n);
         }
         let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
         if self.st.cfg.alerts.codes {
@@ -2974,7 +3101,7 @@ impl App {
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
-        let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None, can_reply: false };
+        let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
         self.enqueue_toast(Toast::new(n, Duration::from_secs(self.st.cfg.alerts.seconds as u64), To::Sender), false);
         crate::uia::announce(self, &format!("{title} {body}"));
     }
@@ -3069,7 +3196,7 @@ impl App {
                 let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or(exe, |a| a.id.clone());
                 if !self.st.cfg.alerts.muted.contains(&id) {
                     let app = self.st.app_name(&id);
-                    self.toast(notify::Note { id: 0, app, aumid: id, title, body, at: util::now(), face: None, link: None, can_reply: false });
+                    self.toast(notify::Note { id: 0, app, aumid: id, title, body, at: util::now(), face: None, link: None });
                 }
             }
         }
@@ -3641,9 +3768,6 @@ impl App {
             self.st.mail.clear_reader();
             os::mail::close_sessions();
         }
-        if panel != Some(What::Clips) {
-            self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::CLIP_THUMB));
-        }
         if !matches!(panel, Some(What::Settings(_))) {
             self.st.icons.borrow_mut().retain(|k, _| !k.starts_with(crate::icons::WALL_PRESET));
             self.st.towns.clear();
@@ -4055,27 +4179,27 @@ impl App {
             return;
         }
         let folder = self.st.mail.folder;
+        let now = Instant::now();
+        let fallback_email = self.st.mail_accounts().first().map(|a| a.email.clone()).unwrap_or_default();
         let mut by_acct: HashMap<String, Vec<u32>> = HashMap::new();
         for &uid in &uids {
-            if let Some(m) = self.st.mail.messages.iter().find(|m| m.uid == uid) {
-                by_acct.entry(m.account.clone()).or_default().push(uid);
-            }
-        }
-        // Optimistic immediate removal across both active list and per-folder cache.
-        self.st.mail.messages.retain(|m| !uids.contains(&m.uid));
-        if let Some(list) = self.st.mail.messages_by_folder.get_mut(&folder) {
-            list.retain(|m| !uids.contains(&m.uid));
-        }
-        if folder != os::mail::MailFolder::Trash {
-            self.st.mail.folder_synced.remove(&os::mail::MailFolder::Trash);
-        }
-        for &uid in &uids {
-            self.st.mail.selected.remove(&uid);
-        }
-        if self.st.mail.open_uid.is_some_and(|u| uids.contains(&u)) {
-            self.st.mail.clear_reader();
+            let email = self
+                .st
+                .mail
+                .messages
+                .iter()
+                .find(|m| m.uid == uid)
+                .or_else(|| self.st.mail.messages_by_folder.get(&folder).and_then(|v| v.iter().find(|m| m.uid == uid)))
+                .or_else(|| self.st.mail.messages_by_folder.values().flatten().find(|m| m.uid == uid))
+                .map(|m| m.account.clone())
+                .unwrap_or_else(|| fallback_email.clone());
+            by_acct.entry(email).or_default().push(uid);
         }
         for (email, list) in by_acct {
+            self.st.mail.mark_deleted(&email, folder, &list, now);
+            // Synchronously prune local disk cache before spawning IMAP delete so any immediate
+            // folder switch or reopen reads the already-pruned cache at 0 ms.
+            os::mail::remove_cached_uids(&email, folder, &list);
             if let Some(acct) = self.mail_account_for(&email) {
                 os::mail::delete_messages(acct, folder, list, self.link.post(Msg::Mail));
             }
@@ -4163,6 +4287,7 @@ impl App {
                 self.st.mail.syncing = false;
                 self.st.mail.folder_loading = false;
                 self.st.mail.error = None;
+                let messages = self.st.mail.filter_deleted_at(os::mail::MailFolder::Inbox, messages, Instant::now());
                 self.scan_mail_for_otp(&messages);
                 self.st.mail.set_folder_messages(os::mail::MailFolder::Inbox, messages);
                 self.st.mail.total_inbox = total_inbox;
@@ -4191,6 +4316,7 @@ impl App {
                 self.st.mail.syncing = false;
                 self.st.mail.folder_loading = false;
                 self.st.mail.error = None;
+                let messages = self.st.mail.filter_deleted_at(folder, messages, Instant::now());
                 if folder == os::mail::MailFolder::Inbox {
                     self.scan_mail_for_otp(&messages);
                 }
@@ -4294,18 +4420,15 @@ impl App {
                     }
                 }
             }
-            os::mail::Event::Deleted { folder, uids } => {
-                if let Some(list) = self.st.mail.messages_by_folder.get_mut(&folder) {
-                    list.retain(|m| !uids.contains(&m.uid));
-                }
-                if self.st.mail.folder == folder {
-                    self.st.mail.messages.retain(|m| !uids.contains(&m.uid));
-                    for &uid in &uids {
-                        self.st.mail.selected.remove(&uid);
-                    }
-                    if self.st.mail.open_uid.is_some_and(|u| uids.contains(&u)) {
-                        self.st.mail.clear_reader();
-                    }
+            os::mail::Event::Deleted { account, folder, uids, ok, err } => {
+                if ok {
+                    // Keep the 60s tombstones alive against any still-in-flight pre-delete syncs
+                    // and confirm local state stays pruned cleanly.
+                    self.st.mail.mark_deleted(&account, folder, &uids, Instant::now());
+                } else {
+                    // Deletion failed on the server: clear those tombstones and surface the error honestly.
+                    self.st.mail.clear_deleted(&account, folder, &uids);
+                    self.st.mail.error = err.or_else(|| Some(tr("That did not work").into()));
                 }
             }
             os::mail::Event::ReplySent { uid, ok, err } => {
@@ -4518,5 +4641,76 @@ mod tests {
         // Toggle decision while game is active: Win key opens Start when closed, closes Start when open!
         assert_eq!(crate::input::answer(None, &What::Start, 1, true), crate::input::Answer::Open);
         assert_eq!(crate::input::answer(Some((&What::Start, 1)), &What::Start, 1, true), crate::input::Answer::Close);
+    }
+
+    #[test]
+    fn notification_tombstones_stop_inflight_poll_boomerang_on_dismiss_group_and_clear() {
+        let mk = |id, aumid: &str, title: &str, body: &str, at| notify::Note {
+            id,
+            app: aumid.into(),
+            aumid: aumid.into(),
+            title: title.into(),
+            body: body.into(),
+            at,
+            face: None,
+            link: None,
+        };
+        let n1 = mk(101, "WhatsApp", "Maya", "Lunch?", 1000);
+        let n2 = mk(102, "WhatsApp", "Alex", "On my way", 1002);
+        let n3 = mk(201, "Mail", "Olek", "Slides ready", 1005);
+        let t0 = Instant::now();
+
+        let mut tomb = NoteTombstones::default();
+        // 1. Single dismiss blocks both exact ID and re-emitted content signature with a new ID.
+        tomb.dismiss(n1.id, Some(&n1), t0);
+        let mut incoming = vec![n1.clone(), mk(999, "whatsapp", "Maya", "Lunch?", 1000), n2.clone(), n3.clone()];
+        let mut new_ids = vec![101, 999, 102];
+        tomb.filter(&mut incoming, &mut new_ids, t0 + Duration::from_secs(5));
+        assert_eq!(incoming.iter().map(|n| n.id).collect::<Vec<_>>(), vec![102, 201]);
+        assert_eq!(new_ids, vec![102]);
+
+        // 2. Clear all drops all pre-clear notes from stale in-flight polls while allowing genuinely newer notes!
+        tomb.clear_all(&[n2.clone(), n3.clone()], 1010, t0 + Duration::from_secs(6));
+        let fresh = mk(301, "Mail", "Sam", "Brand new after clear", 1012);
+        let mut stale_poll = vec![n2.clone(), n3.clone(), mk(250, "Mail", "Old unseen", "Before clear", 1009), fresh.clone()];
+        let mut stale_new = vec![250, 301];
+        tomb.filter(&mut stale_poll, &mut stale_new, t0 + Duration::from_secs(8));
+        assert_eq!(stale_poll.iter().map(|n| n.id).collect::<Vec<_>>(), vec![301]);
+        assert_eq!(stale_new, vec![301]);
+
+        // 3. Tombstones expire cleanly after the 30s hold window.
+        let mut after_ttl = vec![n1];
+        let mut after_new = vec![101];
+        tomb.filter(&mut after_ttl, &mut after_new, t0 + Duration::from_secs(37));
+        assert_eq!(after_ttl.len(), 1);
+    }
+
+    #[test]
+    fn clipboard_single_store_delete_and_recapture_guard_never_resurrect() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.stash.push(smooth_core::stash::StashKind::Text("first".into()), 10, None);
+        st.stash.push(smooth_core::stash::StashKind::Text("second".into()), 20, None);
+        st.stash.push(smooth_core::stash::StashKind::Text("third".into()), 30, None);
+        let ids: Vec<u64> = st.stash.find("", smooth_core::stash::Sort::All);
+        assert_eq!(ids.len(), 3);
+
+        // Single delete removes immediately from the sole authoritative store.
+        let removed_kind = st.stash.get(ids[0]).unwrap().kind.clone();
+        st.stash.remove(ids[0]);
+        assert_eq!(st.stash.find("", smooth_core::stash::Sort::All).len(), 2);
+
+        // Stray duplicate WM_CLIPBOARDUPDATE right after delete is suppressed; intentional re-copy later succeeds.
+        let t0 = Instant::now();
+        let mut guard = crate::clips::ClipDeleteGuard::default();
+        guard.record(removed_kind.clone(), t0);
+        assert!(guard.should_suppress(&removed_kind, t0 + Duration::from_millis(400)));
+        assert!(!guard.should_suppress(&removed_kind, t0 + Duration::from_secs(2)));
+
+        // Select-All delete leaves zero items with no secondary clip_history fallback to resurrect them.
+        for id in st.stash.find("", smooth_core::stash::Sort::All) {
+            st.stash.remove(id);
+        }
+        assert!(st.stash.items.is_empty());
+        assert!(st.stash.find("", smooth_core::stash::Sort::All).is_empty());
     }
 }

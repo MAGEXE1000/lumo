@@ -256,7 +256,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     at: utc - 90,
                     face: None,
                     link: None,
-                    can_reply: true,
                 },
             );
             st.notes.insert(
@@ -270,7 +269,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     at: utc - 180,
                     face: None,
                     link: None,
-                    can_reply: true,
                 },
             );
             st.notes.insert(
@@ -284,43 +282,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     at: utc - 420,
                     face: None,
                     link: None,
-                    can_reply: true,
                 },
             );
             st.expanded_note_groups.insert("whatsapp".into());
-            What::Notifications
-        }
-        "notifications-reply" => {
-            let utc = os::util::now();
-            let n1 = os::notify::Note {
-                id: 101,
-                app: "WhatsApp".into(),
-                aumid: "WhatsApp".into(),
-                title: "Maya".into(),
-                body: "Are we still on for lunch at 12:30?".into(),
-                at: utc - 120,
-                face: None,
-                link: None,
-                can_reply: true,
-            };
-            let n2 = os::notify::Note {
-                id: 102,
-                app: "WhatsApp".into(),
-                aumid: "WhatsApp".into(),
-                title: "Maya".into(),
-                body: "Awesome, heading out now!".into(),
-                at: utc - 20,
-                face: None,
-                link: None,
-                can_reply: true,
-            };
-            let thread_key = State::note_thread_key(&n1);
-            st.record_thread_reply_optimistic(&n1, "Yes! See you in 10 minutes".into(), utc - 60);
-            st.record_thread_incoming(&n2);
-            st.notes.insert(0, n2);
-            st.reply_target = Some(ReplyTarget { note_id: 102, thread_key, app: "WhatsApp".into(), title: "Maya".into() });
-            st.drafts.insert(Field::NotifyReply, TextBox::new("Grabbing my jacket now"));
-            st.field = Some(Field::NotifyReply);
             What::Notifications
         }
         "uninstall-done" => {
@@ -478,7 +442,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                         at: os::util::now(),
                         face: None,
                         link: None,
-                        can_reply: false,
                     };
                     st.toast = Some(Toast::shot(s.id, n, Duration::from_secs(6)));
                 }
@@ -493,7 +456,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     at: os::util::now(),
                     face: None,
                     link: None,
-                    can_reply: false,
                 };
                 st.toast = Some(Toast::new(n, Duration::from_secs(6), To::Sender));
             } else {
@@ -534,7 +496,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     at: os::util::now(),
                     face: Some(smooth_core::toast::Face { path: face_path, round: true }),
                     link: None,
-                    can_reply: true,
                 };
                 st.toast = Some(Toast::new(n, Duration::from_secs(6), To::Sender));
                 if name == "toast-multi" {
@@ -547,7 +508,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                         at: os::util::now(),
                         face: None,
                         link: None,
-                        can_reply: true,
                     };
                     st.toast_queue.push_back(Toast::new(n2, Duration::from_secs(6), To::Sender));
                 }
@@ -855,7 +815,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                             at: os::util::now(),
                             face: None,
                             link: None,
-                            can_reply: false,
                         };
                         st.toast = Some(Toast::new(n, Duration::from_secs(6), To::Sender));
                     }
@@ -1430,7 +1389,6 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         at: utc - ago,
         face: None,
         link: None,
-        can_reply: false,
     };
     st.notes = vec![
         note(1, "Mail", "MSEdge", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),

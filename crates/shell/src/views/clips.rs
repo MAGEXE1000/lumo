@@ -1,5 +1,6 @@
 //! What was copied: the list under Win+V with a closer look at what is selected, and the card of a
-//! screenshot that was just taken.
+//! screenshot that was just taken. Reads exclusively from `st.stash` (`stash.json`) as the single
+//! authoritative clipboard store so every deletion succeeds on the 1st click and never resurrects.
 use super::home::ago;
 use crate::icons::BIG;
 use crate::state::*;
@@ -9,7 +10,6 @@ use smooth_core::color::Color;
 use smooth_core::i18n::{plural, tr};
 use smooth_core::stash::{Sort, StashItem, StashKind};
 use smooth_core::{rect, Rect};
-use smooth_platform::clipboard::{HistoryItem, HistoryKind};
 
 const PAD: f32 = 18.0;
 const TOP: f32 = 44.0;
@@ -30,39 +30,6 @@ fn grid(st: &State) -> bool {
     st.sort == Sort::Pictures
 }
 
-fn use_history(st: &State) -> bool {
-    st.clips.is_empty() && !st.clip_history.items.is_empty()
-}
-
-fn filtered_history(st: &State) -> Vec<&HistoryItem> {
-    let q = st.draft(Field::Clips).trim().to_ascii_lowercase();
-    let mut items: Vec<&HistoryItem> = st
-        .clip_history
-        .items
-        .iter()
-        .filter(|i| match st.sort {
-            Sort::All => true,
-            Sort::Pictures => matches!(i.kind, HistoryKind::Image { .. }),
-            Sort::Texts => matches!(i.kind, HistoryKind::Text { .. } | HistoryKind::Url { .. } | HistoryKind::Color { .. }),
-            Sort::Files => matches!(i.kind, HistoryKind::Files { .. }),
-        })
-        .filter(|i| {
-            if q.is_empty() {
-                return true;
-            }
-            match &i.kind {
-                HistoryKind::Text { text } => text.to_ascii_lowercase().contains(&q),
-                HistoryKind::Url { url } => url.to_ascii_lowercase().contains(&q),
-                HistoryKind::Color { hex, raw } => hex.to_ascii_lowercase().contains(&q) || raw.to_ascii_lowercase().contains(&q),
-                HistoryKind::Image { path, .. } => path.to_ascii_lowercase().contains(&q),
-                HistoryKind::Files { paths } => paths.iter().any(|p| p.to_ascii_lowercase().contains(&q)),
-            }
-        })
-        .collect();
-    items.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.at.cmp(&a.at)));
-    items
-}
-
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
@@ -73,11 +40,9 @@ pub fn draw(ui: &mut Ui) {
     ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
     top.cut_right(10.0);
 
-    let from_hist = use_history(st);
-    let hist = if from_hist { filtered_history(st) } else { vec![] };
-    let total_len = if from_hist { hist.len() } else { st.clips.len() };
+    let total_len = st.clips.len();
 
-    // Selection Box multi-select toggle (matching Mail's exact UX, replacing the old Trashcan button!).
+    // Selection Box multi-select toggle (matching Mail's exact UX).
     let sel_btn = top.cut_left(TOP);
     top.cut_left(10.0);
     let sel_on = st.clips_selecting;
@@ -155,9 +120,6 @@ pub fn draw(ui: &mut Ui) {
         a.h
     } else if grid(st) {
         (total_len.div_ceil(COLS) as f32 * CELL + 4.0).max(a.h)
-    } else if from_hist {
-        let hpins = hist.iter().take_while(|i| i.pinned).count();
-        (hist.len() as f32 * ROW + if hpins > 0 { HEAD * if hpins < hist.len() { 2.0 } else { 1.0 } } else { 0.0 }).max(a.h)
     } else {
         let pins = pins(st);
         (st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }).max(a.h)
@@ -169,11 +131,7 @@ pub fn draw(ui: &mut Ui) {
         ui.p.icon(g::CLIPBOARD, side, 34.0, c.faint.alpha(0.55));
         return;
     }
-    if from_hist {
-        if let Some(i) = hist.get(st.selected).or_else(|| hist.first()) {
-            history_closer(ui, i, side);
-        }
-    } else if let Some(i) = st.clips.get(st.selected).or_else(|| st.clips.first()).and_then(|id| st.stash.get(*id)) {
+    if let Some(i) = st.clips.get(st.selected).or_else(|| st.clips.first()).and_then(|id| st.stash.get(*id)) {
         closer(ui, i, side);
     }
 }
@@ -186,6 +144,7 @@ fn sort_name(s: Sort) -> &'static str {
         Sort::Files => tr("Files"),
     }
 }
+
 /// How many of those in the list are kept for good; they come first.
 fn pins(st: &State) -> usize {
     st.clips.iter().take_while(|id| st.stash.get(**id).is_some_and(|i| i.pinned)).count()
@@ -194,11 +153,7 @@ fn pins(st: &State) -> usize {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
-    let from_hist = use_history(st);
-    let hist = if from_hist { filtered_history(st) } else { vec![] };
-    let total_len = if from_hist { hist.len() } else { st.clips.len() };
-
-    if total_len == 0 {
+    if st.clips.is_empty() {
         if !st.draft(Field::Clips).trim().is_empty() {
             return ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Clips));
         }
@@ -208,26 +163,6 @@ pub fn body(ui: &mut Ui) {
             return;
         }
         return ui.empty(a, g::CLIPBOARD, tr("Nothing here yet"), tr("What you copy waits here for you"));
-    }
-
-    if from_hist {
-        if grid(st) {
-            for (n, row_items) in hist.chunks(COLS).enumerate() {
-                for (k, (i, r)) in row_items.iter().zip(a.cut_top(CELL).columns(COLS, 8.0)).enumerate() {
-                    history_cell(ui, i, r, n * COLS + k);
-                }
-            }
-            return;
-        }
-        let hpins = hist.iter().take_while(|i| i.pinned).count();
-        for (n, i) in hist.iter().enumerate() {
-            if hpins > 0 && (n == 0 || n == hpins) {
-                ui.text(if n == 0 { tr("Kept") } else { tr("Recent") }, a.cut_top(HEAD).inset(6.0, 0.0), 12.0, 600, c.faint);
-            }
-            let r = a.cut_top(ROW);
-            history_row(ui, i, r, n);
-        }
-        return;
     }
 
     if grid(st) {
@@ -240,6 +175,7 @@ pub fn body(ui: &mut Ui) {
         }
         return;
     }
+
     let pins = pins(st);
     for (n, id) in st.clips.iter().enumerate() {
         if pins > 0 && (n == 0 || n == pins) {
@@ -252,9 +188,9 @@ pub fn body(ui: &mut Ui) {
     }
 }
 
-/// Emit subtle per-row Pin & Delete overlay sprites + spots right on top of a `Drawn::ClipCard`
-/// inside the `48.0 DIP` reserved right column (zero hover seam, vanishes smoothly with the card).
-fn emit_row_action_buttons(ui: &mut Ui, q: Rect, id: u64, pinned: bool, pin_act: Act) {
+/// Emit subtle per-row Pin & Delete overlay sprites + spots AFTER the full-row `choice` spot so
+/// `.rposition` ALWAYS routes Delete & Pin clicks cleanly on the 1st click without hitting `Paste`.
+fn emit_row_action_buttons(ui: &mut Ui, q: Rect, id: u64, pinned: bool) {
     let c = ui.c;
     let del_r = rect(q.right() - 30.0, q.cy() - 12.0, 24.0, 24.0);
     let pin_r = rect(del_r.x - 24.0, q.cy() - 12.0, 24.0, 24.0);
@@ -276,7 +212,7 @@ fn emit_row_action_buttons(ui: &mut Ui, q: Rect, id: u64, pinned: bool, pin_act:
         magnify: false,
         delay_ms: 0,
     });
-    ui.spot(pin_r, pin_lbl, 12.0, pin_act).tip = Some(pin_lbl.into());
+    ui.spot(pin_r, pin_lbl, 12.0, Act::StashPin(id)).tip = Some(pin_lbl.into());
 
     ui.out.sprites.push(Sprite {
         key: format!("clip:del:{id}"),
@@ -315,8 +251,7 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     s.take = Some(i.id);
 }
 
-/// Trim long clipboard snippet previews to fit `max_w` cleanly with `…` so user-copied paragraphs
-/// render crisply in single-line rows without triggering UI layout truncation warnings.
+/// Trim long clipboard snippet previews to fit `max_w` cleanly with `…`.
 fn fit_preview(ui: &Ui, text: &str, max_w: f32, size: f32, weight: u16) -> String {
     let budget = (max_w - 4.0).max(20.0);
     if ui.p.measure(text, size, weight) <= budget {
@@ -385,9 +320,10 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
         n as u16,
     );
 
+    // Emit full-row spot FIRST, then Pin & Delete action spots SECOND so `.rposition` ALWAYS wins!
     choice(ui, i, q, 13.0, n);
     if !selecting {
-        emit_row_action_buttons(ui, q, i.id, i.pinned, Act::StashPin(i.id));
+        emit_row_action_buttons(ui, q, i.id, i.pinned);
     }
 }
 
@@ -583,246 +519,6 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             }
         }
         _ => tile(ui, i, a.center(96.0, 96.0), 22.0),
-    }
-}
-
-fn history_title(i: &HistoryItem) -> String {
-    match &i.kind {
-        HistoryKind::Text { text } => text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text).trim().to_string(),
-        HistoryKind::Url { url } => url.split_once("://").map_or(url.as_str(), |x| x.1).trim_start_matches("www.").trim_end_matches('/').to_string(),
-        HistoryKind::Color { hex, .. } => hex.clone(),
-        HistoryKind::Image { .. } => tr("Picture").into(),
-        HistoryKind::Files { paths } => {
-            let first = paths.first().map(|f| base(f)).unwrap_or_default();
-            if paths.len() > 1 { format!("{first} +{}", paths.len() - 1) } else { first.to_string() }
-        }
-    }
-}
-
-fn history_about(i: &HistoryItem) -> String {
-    match &i.kind {
-        HistoryKind::Image { w, h, .. } if *w > 0 && *h > 0 => format!("{w} × {h}"),
-        HistoryKind::Color { raw, hex } if !raw.eq_ignore_ascii_case(hex) => raw.clone(),
-        HistoryKind::Url { .. } => tr("Link").into(),
-        HistoryKind::Text { text } => {
-            let n = text.chars().filter(|c| !c.is_whitespace()).count();
-            if n > 60 { plural(n as u64, "character", "characters") } else { String::new() }
-        }
-        HistoryKind::Files { paths } => paths.first().and_then(|f| f.rsplit_once(['\\', '/'])).map(|(d, _)| base(d).to_string()).unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
-fn history_glyph(i: &HistoryItem) -> char {
-    match &i.kind {
-        HistoryKind::Url { .. } => g::LINK,
-        HistoryKind::Color { .. } => g::PICKER,
-        HistoryKind::Image { .. } => g::PICTURE,
-        HistoryKind::Files { .. } => g::FILE,
-        HistoryKind::Text { .. } => g::TEXT,
-    }
-}
-
-fn history_tile(ui: &Ui, i: &HistoryItem, r: Rect, radius: f32) {
-    let c = ui.c;
-    if !ui.p.sees(r) {
-        return;
-    }
-    match &i.kind {
-        HistoryKind::Color { hex, .. } => {
-            if let Some(col) = Color::parse(hex) {
-                ui.p.fill(r, radius, col);
-                ui.p.stroke(r, radius, 1.0, c.line);
-                return;
-            }
-        }
-        HistoryKind::Image { .. } => {
-            ui.picture(&IconRef::ClipThumb(i.id), r);
-            ui.p.stroke(r, radius, 1.0, c.line);
-            return;
-        }
-        HistoryKind::Files { paths } => {
-            let s = (r.h * 0.74).min(34.0);
-            ui.picture(&IconRef::File(paths.first().cloned().unwrap_or_default()), r.center(s, s));
-            return;
-        }
-        _ => {}
-    }
-    ui.p.fill(r, radius, c.track);
-    ui.p.icon(history_glyph(i), r, (r.h * 0.42).min(22.0), c.dim);
-}
-
-fn history_row(ui: &mut Ui, i: &HistoryItem, r: Rect, n: usize) {
-    let st = ui.st;
-    let q = r.inset(2.0, 2.5);
-    let selecting = st.clips_selecting;
-    let checked = st.clips_selected.contains(&i.id);
-    let selected = !selecting && n == st.selected;
-    let when = ago(st, i.at);
-    let when_w = if when.is_empty() { 0.0 } else { ui.p.measure(&when, 11.0, 500).ceil() + 6.0 };
-    let text_w = (q.w - 20.0 - if selecting { 28.0 } else { 0.0 } - 39.0 - if !selecting { 48.0 } else { 0.0 }).max(40.0);
-    let title_w = (text_w - when_w - if i.pinned { 16.0 } else { 0.0 }).max(32.0);
-    let title_s = history_title(i);
-    let shown_title = fit_preview(ui, &title_s, title_w, 13.0, 600);
-    let raw_sub = history_about(i);
-    let shown_sub = if raw_sub.is_empty() { String::new() } else { fit_preview(ui, &raw_sub, text_w, 11.5, 500) };
-    let thumb = st.clip_thumb(i.id);
-    let swatch = match &i.kind {
-        HistoryKind::Color { hex, .. } => Color::parse(hex),
-        _ => None,
-    };
-
-    ui.clip_card_sprite(
-        format!("clip:{}", i.id),
-        q,
-        shown_title,
-        shown_sub,
-        when,
-        history_glyph(i),
-        swatch,
-        thumb,
-        i.pinned,
-        selected,
-        selecting,
-        checked,
-        13.0,
-        n as u16,
-    );
-
-    if selected {
-        ui.out.ring = Some((q, 13.0));
-    }
-    let label = format!("{title_s}, {}", ago(st, i.at));
-    if selecting {
-        ui.spot(q, &label, 13.0, Act::ClipsToggleSelect(i.id)).role = Role::Toggle(checked);
-    } else {
-        ui.spot(q, &label, 13.0, Act::ClipPaste(i.id)).role = Role::Radio(selected);
-        emit_row_action_buttons(ui, q, i.id, i.pinned, Act::ClipPin(i.id));
-    }
-}
-
-fn history_cell(ui: &mut Ui, i: &HistoryItem, r: Rect, n: usize) {
-    let (st, c) = (ui.st, ui.c);
-    let q = rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0);
-    let checked = st.clips_selected.contains(&i.id);
-    let on = !st.clips_selecting && n == st.selected;
-    if on {
-        ui.out.ring = Some((q, 15.0));
-    } else if st.clips_selecting && checked {
-        ui.p.fill(q, 15.0, c.accent.alpha(0.18));
-        ui.p.stroke(q, 15.0, 1.4, c.accent);
-    }
-    let title_s = history_title(i);
-    if st.clips_selecting {
-        ui.spot(q, &format!("{title_s}, {}", ago(st, i.at)), 15.0, Act::ClipsToggleSelect(i.id)).role = Role::Toggle(checked);
-    } else {
-        ui.spot(q, &format!("{title_s}, {}", ago(st, i.at)), 15.0, Act::ClipPaste(i.id)).role = Role::Radio(on);
-    }
-    if !ui.p.sees(q) {
-        return;
-    }
-    let mut a = q.inset(5.0, 5.0);
-    let line = a.cut_bottom(20.0);
-    history_tile(ui, i, a, 11.0);
-    if st.clips_selecting {
-        let cb = rect(a.x + 5.0, a.y + 5.0, 22.0, 22.0);
-        ui.p.fill(cb, 7.0, if checked { c.accent } else { Color::BLACK.alpha(0.55) });
-        ui.p.icon(if checked { g::CHECK_SQUARE } else { g::SQUARE }, cb, 14.0, if checked { c.on_accent } else { Color::WHITE });
-    } else {
-        let del = rect(a.right() - 25.0, a.y + 5.0, 20.0, 20.0);
-        ui.p.fill(del, 10.0, Color::BLACK.alpha(0.55));
-        ui.p.icon(g::DELETE, del, 11.5, Color::WHITE);
-        ui.spot(del, tr("Delete"), 10.0, Act::ClipsDelete(i.id)).tip = Some(tr("Delete").into());
-        if i.pinned {
-            let b = rect(a.x + 5.0, a.y + 5.0, 20.0, 20.0);
-            ui.p.fill(b, 10.0, c.accent);
-            ui.p.icon(g::PIN, b, 10.0, c.on_accent);
-        }
-    }
-    let when = ago(st, i.at);
-    let w = ui.p.measure(&when, 11.0, 400) + 3.0;
-    let mut line = line.inset(4.0, 0.0);
-    ui.right(&when, line.cut_right(w), 11.0, 400, c.faint);
-    let t = fit_preview(ui, &title_s, line.w, 11.5, 400);
-    ui.text(&t, line, 11.5, 400, c.dim);
-}
-
-fn history_closer(ui: &mut Ui, i: &HistoryItem, a: Rect) {
-    let (st, c) = (ui.st, ui.c);
-    ui.card(a);
-    let mut a = a.inset(12.0, 12.0);
-    let mut row = a.cut_bottom(36.0);
-    let mut more = vec![(g::COPY, tr("Only copy"), Act::ClipCopy(i.id))];
-    match &i.kind {
-        HistoryKind::Url { url } => more.push((g::GLOBE, tr("Open link"), Act::Url(url.clone()))),
-        HistoryKind::Image { path, .. } if !path.is_empty() => more.push((g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone()))),
-        HistoryKind::Files { paths } => {
-            if let Some(f) = paths.first() {
-                more.push((g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
-            }
-        }
-        _ => {}
-    }
-    more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::ClipPin(i.id)) } else { (g::PIN, tr("Keep"), Act::ClipPin(i.id)) });
-    more.push((g::DELETE, tr("Delete"), Act::ClipsDelete(i.id)));
-    for (glyph, label, act) in more.into_iter().rev() {
-        ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
-    }
-    row.cut_right(6.0);
-    ui.button(row, None, tr("Paste"), Kind::Primary, Act::ClipPaste(i.id));
-    a.cut_bottom(10.0);
-
-    let facts = [ago(st, i.at), history_about(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-    ui.center(&facts, a.cut_bottom(18.0), 11.5, 400, c.dim);
-    if !matches!(i.kind, HistoryKind::Text { .. }) {
-        ui.center(&history_title(i), a.cut_bottom(22.0), 14.0, 600, c.text);
-    }
-    a.cut_bottom(8.0);
-
-    match &i.kind {
-        HistoryKind::Color { hex, .. } => {
-            let col = Color::parse(hex).unwrap_or(c.accent);
-            ui.p.fill(a, 12.0, col);
-            ui.center(hex, a, 22.0, 700, ink_on(col));
-        }
-        HistoryKind::Url { url } => {
-            let w = a.w - 24.0;
-            let h = ui.p.height(url, 12.5, 400, w).min(120.0);
-            let mut q = a.center(w, 72.0 + 16.0 + 24.0 + 4.0 + h);
-            history_tile(ui, i, q.cut_top(72.0).center(72.0, 72.0), 20.0);
-            q.cut_top(16.0);
-            let site = history_title(i);
-            ui.center(site.split(['/', '?', '#']).next().unwrap_or(&site), q.cut_top(24.0), 17.0, 600, c.text);
-            q.cut_top(4.0);
-            ui.p.clip(q);
-            ui.p.text(url, q, TextStyle { size: 12.5, weight: 400, align: Align::Center, color: c.accent, wrap: true });
-            ui.p.unclip();
-        }
-        HistoryKind::Image { .. } => {
-            if let Some(b) = st.clip_thumb(i.id) {
-                framed(ui, &b, a);
-            } else {
-                ui.p.icon(g::PICTURE, a, 34.0, c.faint);
-            }
-        }
-        HistoryKind::Files { paths } => {
-            for f in paths {
-                if a.h < 30.0 {
-                    break;
-                }
-                let mut r = a.cut_top(30.0);
-                ui.picture(&IconRef::File(f.clone()), r.cut_left(24.0).center(22.0, 22.0));
-                r.cut_left(9.0);
-                ui.text(base(f), r, 12.5, 400, c.text);
-            }
-        }
-        HistoryKind::Text { text } => {
-            let a = a.inset(3.0, 2.0);
-            let t: String = text.trim_matches(['\r', '\n']).replace('\t', "    ").chars().take(1600).collect();
-            ui.p.clip(a);
-            ui.p.text(&t, a, TextStyle { size: 13.0, weight: 400, align: Align::Left, color: c.text, wrap: true });
-            ui.p.unclip();
-        }
     }
 }
 

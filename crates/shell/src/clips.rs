@@ -61,6 +61,31 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
+/// Brief re-capture guard so a stray duplicate `WM_CLIPBOARDUPDATE` immediately after deleting an
+/// item from Lumo Clipboard never resurrects that deleted item.
+const CLIP_DELETE_GUARD: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub(crate) struct ClipDeleteGuard {
+    recent: Vec<(StashKind, Instant)>,
+}
+
+impl ClipDeleteGuard {
+    pub fn record(&mut self, kind: StashKind, now: Instant) {
+        self.prune(now);
+        self.recent.push((kind, now));
+    }
+
+    pub fn should_suppress(&mut self, kind: &StashKind, now: Instant) -> bool {
+        self.prune(now);
+        self.recent.iter().any(|(k, _)| k == kind)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.recent.retain(|(_, at)| now.saturating_duration_since(*at) < CLIP_DELETE_GUARD);
+    }
+}
+
 impl App {
     /// Something was copied somewhere.
     pub fn copied(&mut self, c: Copied) {
@@ -73,6 +98,9 @@ impl App {
         if !self.st.cfg.feeds.clipboard {
             return;
         }
+        if c.picture.is_none() && self.clip_delete_guard.should_suppress(&c.kind, Instant::now()) {
+            return;
+        }
         let shot = c.picture.is_some_and(|p| p.shot);
         // Its editor copies after every stroke. Only the last version is worth keeping.
         let front = wins::foreground();
@@ -83,26 +111,10 @@ impl App {
                 self.forget_pictures(gone);
             }
         }
-        if !self.run.hands_off {
-            match &c.kind {
-                StashKind::Text(t) => {
-                    let _ = self.st.clip_history.push_clip(clipboard::Clip::Text(t.clone()));
-                }
-                StashKind::Files(f) => {
-                    let _ = self.st.clip_history.push_clip(clipboard::Clip::Files(f.clone()));
-                }
-                StashKind::Image(path) => {
-                    if let Ok(bytes) = std::fs::read(path) {
-                        let _ = self.st.clip_history.push_clip(clipboard::Clip::Png(bytes));
-                    }
-                }
-                StashKind::Code { .. } => {}
-            }
-        }
         // Launch curved GPU clipboard copy-droplet flight from exact copy origin into the bar island!
         if !shot && !editing && !self.game && !self.motion.reduced && !self.run.hands_off {
             let preview_bmp = match &c.kind {
-                StashKind::Image(path) => self.st.icon(&format!("{}{path}", crate::icons::CLIP_THUMB)),
+                StashKind::Image(path) => self.st.icon(&format!("preview:{path}")),
                 _ => None,
             };
             let drop_kind = match &c.kind {
@@ -153,6 +165,36 @@ impl App {
         let gone = self.st.stash.push(k, util::now(), p);
         self.forget_pictures(gone);
     }
+    /// Delete one or more clipboard items from the single authoritative `st.stash` store on the
+    /// first try, suppressing any stray `WM_CLIPBOARDUPDATE` re-capture and persisting promptly.
+    pub fn delete_clips(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut gone = Vec::new();
+        for &id in ids {
+            if let Some(item) = self.st.stash.get(id) {
+                self.clip_delete_guard.record(item.kind.clone(), now);
+            }
+            self.st.clips_selected.remove(&id);
+            gone.extend(self.st.stash.remove(id));
+        }
+        self.forget_pictures(gone);
+    }
+    /// Clear all unpinned clipboard items from `st.stash` cleanly in one step.
+    pub fn clear_clips(&mut self) {
+        let now = Instant::now();
+        for item in &self.st.stash.items {
+            if !item.pinned {
+                self.clip_delete_guard.record(item.kind.clone(), now);
+            }
+        }
+        let gone = self.st.stash.clear();
+        self.st.clips_selecting = false;
+        self.st.clips_selected.clear();
+        self.forget_pictures(gone);
+    }
     /// The list has changed, and these pictures are no longer in it.
     pub fn forget_pictures(&mut self, gone: Vec<String>) {
         let ours = file("stash");
@@ -172,12 +214,15 @@ impl App {
         if self.st.shot.is_some_and(|s| self.st.stash.get(s.id).is_none()) {
             self.drop_shot();
         }
+        self.st.clips_selected.retain(|id| self.st.stash.get(*id).is_some());
         if self.panel() == Some(&What::Clips) {
             self.list_clips();
+        } else {
+            self.st.clips = self.st.stash.find(self.st.draft(Field::Clips), self.st.sort);
         }
         self.unsaved.stash = true;
-        self.after(Tick::Save, 500);
-        self.dirty |= topic::LISTS;
+        self.later(Tick::Save, 250);
+        self.dirty |= topic::LISTS | topic::VIEW;
     }
     /// Large pictures come in one by one while somebody goes through the list.
     pub fn thin_out(&mut self) {
@@ -415,7 +460,6 @@ impl App {
             at: util::now(),
             face: None,
             link: None,
-            can_reply: false,
         };
         self.enqueue_toast(Toast::shot(id, note, secs), true);
         self.dirty |= topic::NOTES | topic::LISTS;

@@ -420,7 +420,7 @@ pub fn release_cursor() {
     }
 }
 /// Toggle `WS_EX_NOACTIVATE` on an overlay input window so active inline text fields (like
-/// `Field::NotifyReply` on a floating Toast or Notification panel) can reliably accept foreground
+/// `Field::MailReply` or `Field::Search` on a floating popover) can reliably accept foreground
 /// keyboard focus on click and restore non-activating behavior when editing ends.
 fn set_noactivate(h: isize, noactivate: bool) {
     if h == 0 {

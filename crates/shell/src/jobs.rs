@@ -63,8 +63,6 @@ pub enum Msg {
     Uninstalled(String, String, Result<(), String>),
     /// Structured inspection / progress / completion events from the on-demand Uninstaller.
     Uninstall(os::uninstall::UninstallEvent),
-    /// Async notification direct-reply result (`What::Toast` / `What::Notifications`).
-    ReplyResult(os::notify::ReplyResult),
     Apps(Vec<os::apps::App>),
     /// Installed apps changed on this computer.
     AppsChanged,

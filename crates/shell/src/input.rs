@@ -517,15 +517,15 @@ impl App {
             self.resume_tray_input(h);
         }
         // Using a panel that opened by itself makes it stay, and gives it the keyboard.
-        if self.soft && button == Button::Left && matches!(spot.act, Act::Field(_) | Act::NotifyReplyOpen(_)) {
+        if self.soft && button == Button::Left && matches!(spot.act, Act::Field(_)) {
             self.keep_open(h);
         }
-        // Back from another window to one of ours that stayed open, or clicking ANY editable field /
-        // inline notification reply button on a Toast, Popover, or Sheet: immediately claim focus!
+        // Back from another window to one of ours that stayed open, or clicking ANY editable field
+        // on a Popover or Sheet: immediately claim focus!
         if ((slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_) | What::Uninstall)))
             || (button == Button::Left
                 && matches!(slot, Slot::Toast | Slot::Pop | Slot::Bar(_))
-                && matches!(spot.act, Act::Field(_) | Act::NotifyReplyOpen(_))))
+                && matches!(spot.act, Act::Field(_))))
             && wins::foreground() != h
         {
             self.keep_open(h);
@@ -1089,18 +1089,6 @@ impl App {
                 }
             }
         }
-        // Pause standalone Toast auto-hide while the user types an inline notification reply.
-        if f == Some(Field::NotifyReply) {
-            if let Some(t) = self.st.toast.as_mut() {
-                t.pause(Instant::now());
-            }
-            self.dirty |= topic::NOTES | topic::PILL;
-        } else if prev == Some(Field::NotifyReply) {
-            if let Some(t) = self.st.toast.as_mut() {
-                t.resume(Instant::now());
-            }
-            self.dirty |= topic::NOTES | topic::PILL;
-        }
         self.dirty |= topic::EDIT;
     }
     fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
@@ -1287,7 +1275,7 @@ impl App {
             return;
         }
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
-        if self.shown.panel.is_none() && self.shown.menu.is_none() && self.st.field != Some(Field::NotifyReply) {
+        if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
         }
         let menu = self.shown.menu.is_some();
@@ -1338,9 +1326,6 @@ impl App {
                         self.set_field(None);
                         self.forget_password();
                         self.dirty |= topic::VIEW;
-                    }
-                    Some(Field::NotifyReply) => {
-                        self.act(Act::NotifyReplyCancel, self.keyboard());
                     }
                     Some(Field::MailReply) => {
                         self.st.mail.reply_open = false;
@@ -1430,11 +1415,6 @@ impl App {
     }
     /// The surface that has the keyboard.
     pub fn front(&self) -> Option<(usize, Slot)> {
-        if self.shown.menu.is_none() && self.shown.panel.is_none() && self.st.field == Some(Field::NotifyReply) {
-            let mon = self.shown.toast_monitor.unwrap_or(self.st.main);
-            let n = self.screens.iter().position(|s| s.m.id == mon).or_else(|| (!self.screens.is_empty()).then_some(0))?;
-            return Some((n, Slot::Toast));
-        }
         let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
         let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
         let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());

@@ -12,9 +12,6 @@ pub const FACE: &str = "face:";
 /// Pictures to look at closely: only a few of them are kept.
 pub const BIG: &str = "big:";
 
-/// Persistent clipboard image thumbnail (`clipthumb:<path>`).
-pub const CLIP_THUMB: &str = "clipthumb:";
-
 /// Lazily rendered procedural wallpaper preview (`wallpreset:<preset_id>:<#rrggbb>`).
 pub const WALL_PRESET: &str = "wallpreset:";
 
@@ -31,9 +28,6 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     }
     if let Some(p) = key.strip_prefix(BIG) {
         return image::load(p, crate::jobs::BIG).ok().or_else(|| apps::preview(p, 256));
-    }
-    if let Some(p) = key.strip_prefix(CLIP_THUMB) {
-        return image::load(p, 256).ok();
     }
     if let Some(p) = key.strip_prefix("wall:") {
         return image::load(p, 280).ok();

@@ -3,12 +3,12 @@ use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::Looks;
 use smooth_core::toast::{face_for, lines, link, Face};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::*;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
@@ -25,19 +25,8 @@ pub struct Note {
     pub face: Option<Face>,
     /// Where a click leads, when the notification says so itself.
     pub link: Option<String>,
-    /// Whether inline quick reply is supported (`<input type="text"` in toast XML or messaging app).
-    pub can_reply: bool,
 }
 
-/// Result posted back after an asynchronous notification direct-reply attempt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplyResult {
-    pub note_id: u32,
-    pub group_key: String,
-    pub text: String,
-    pub ok: bool,
-    pub err: Option<String>,
-}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Windows does not let us read them.
@@ -67,24 +56,6 @@ fn stamp() -> Option<(Stamp, Option<Stamp>)> {
     let db = database()?;
     // New entries go to a second file first, which is not always there.
     Some((of(db.clone())?, of(db.with_extension("db-wal"))))
-}
-
-/// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
-/// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
-/// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
-/// from the last time.
-/// Whether toast XML contains an inline text reply `<input type="text" ...>` element or the
-/// sender belongs to a supported messaging app.
-pub fn supports_inline_reply(xml: &str, aumid: &str, app: &str) -> bool {
-    let low_xml = xml.to_ascii_lowercase();
-    if low_xml.contains("<input") && low_xml.contains("type=\"text\"") || low_xml.contains("type='text'") {
-        return true;
-    }
-    if smooth_core::toast::is_messaging_app(aumid, app) {
-        return true;
-    }
-    let hay = format!("{} {}", aumid.to_ascii_lowercase(), app.to_ascii_lowercase());
-    ["yapfast", "vesktop", "equibop", "armcord"].iter().any(|k| hay.contains(k))
 }
 
 /// Extract deep-link URI from `<toast launch="...">`, `n.Tag`, or `n."Group"` when present
@@ -121,7 +92,6 @@ fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
         let mut lines = lines(&xml);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
         let app = known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone());
-        let can_reply = supports_inline_reply(&xml, &sender, &app);
         out.push(Note {
             id: *id,
             app,
@@ -131,7 +101,6 @@ fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
             body: lines.join("\n"),
             at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
             link: extract_deep_link(&xml, &tag, &group),
-            can_reply,
         });
     }
     Some(out)
@@ -152,7 +121,6 @@ fn ask(n: &UserNotification) -> Result<Note> {
     let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
     let app = info.as_ref().and_then(|i| i.DisplayInfo().ok()?.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default();
     let aumid = info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default();
-    let can_reply = supports_inline_reply("", &aumid, &app);
     Ok(Note {
         id: n.Id()?,
         app,
@@ -162,20 +130,101 @@ fn ask(n: &UserNotification) -> Result<Note> {
         at: n.CreationTime()?.UniversalTime / 10_000_000 - 11_644_473_600,
         face: None,
         link: None,
-        can_reply,
     })
 }
 
-/// Removing or clearing a notification through the listener does not always take: Windows keeps handing
-/// the same ones back, so they would reappear. We remember the ids the user got rid of and leave them out
-/// until Windows drops them for good. `present` are the ids it lists now; `cleared` means the user just
-/// cleared everything.
-fn still_gone(gone: &mut HashSet<u32>, present: &[u32], cleared: bool) {
-    if cleared {
-        gone.extend(present.iter().copied());
+/// Content fingerprint used alongside notification IDs so a dismissed notification can never
+/// boomerang if Windows re-emits the same toast with a new ID or lags WAL flushing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NoteSig {
+    aumid: String,
+    title: String,
+    body: String,
+    at: i64,
+}
+
+impl NoteSig {
+    fn of(n: &Note) -> Self {
+        Self {
+            aumid: n.aumid.to_ascii_lowercase(),
+            title: n.title.clone(),
+            body: n.body.clone(),
+            at: n.at,
+        }
     }
-    // Once Windows forgets one, so do we, so a later notification may reuse its id.
-    gone.retain(|id| present.contains(id));
+}
+
+/// Minimum time a dismissed notification ID or content signature stays suppressed even across
+/// transient empty polls or Windows WAL flush races.
+const TOMBSTONE_HOLD: Duration = Duration::from_secs(30);
+
+/// Tracks dismissed notification IDs and content signatures so neither single dismiss nor
+/// Clear-all can ever resurrect a notification on the next `UserNotificationListener` or
+/// `wpndatabase.db` poll.
+#[derive(Default)]
+struct Tombstones {
+    ids: HashMap<u32, Instant>,
+    sigs: HashMap<NoteSig, Instant>,
+}
+
+impl Tombstones {
+    fn dismiss_id(&mut self, id: u32, known: &[Note], now: Instant) {
+        self.ids.insert(id, now);
+        if let Some(n) = known.iter().find(|n| n.id == id) {
+            self.sigs.insert(NoteSig::of(n), now);
+        }
+    }
+
+    fn clear_all(&mut self, known: &[Note], present_ids: &[u32], now: Instant) {
+        for n in known {
+            self.ids.insert(n.id, now);
+            self.sigs.insert(NoteSig::of(n), now);
+        }
+        for &id in present_ids {
+            self.ids.insert(id, now);
+        }
+    }
+
+    /// Reconcile against the current authoritative `present` IDs from `UserNotificationListener`.
+    /// Entries remain suppressed while Windows still reports the ID (even beyond 30s) AND for at
+    /// least `TOMBSTONE_HOLD` (30s) after dismissal so transient empty/partial reads never wipe
+    /// tombstones prematurely!
+    fn reconcile(&mut self, present: &[u32], cleared: bool, now: Instant) {
+        if cleared {
+            for &id in present {
+                self.ids.insert(id, now);
+            }
+        }
+        self.ids.retain(|id, at| present.contains(id) || now.saturating_duration_since(*at) < TOMBSTONE_HOLD);
+        self.sigs.retain(|_, at| now.saturating_duration_since(*at) < TOMBSTONE_HOLD);
+    }
+
+    fn is_suppressed(&self, n: &Note) -> bool {
+        self.ids.contains_key(&n.id) || self.sigs.contains_key(&NoteSig::of(n))
+    }
+
+    fn filter(&self, notes: &mut Vec<Note>) {
+        notes.retain(|n| !self.is_suppressed(n));
+    }
+}
+
+fn remove_from_listener(l: &UserNotificationListener, id: u32) {
+    if l.RemoveNotification(id).is_err() {
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = l.RemoveNotification(id);
+    }
+}
+
+fn clear_listener(l: &UserNotificationListener, ids: &[u32]) {
+    if l.ClearNotifications().is_err() {
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = l.ClearNotifications();
+    }
+    // Some Windows 11 builds leave stubborn notifications behind after `ClearNotifications()`;
+    // explicitly remove each known id as belt-and-suspenders.
+    for &id in ids {
+        let _ = l.RemoveNotification(id);
+    }
 }
 
 pub fn start(post: Post<Event>) -> Sender<Cmd> {
@@ -190,8 +239,8 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
         // What there was at the last look, words or not.
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
-        // The ones the user removed or cleared, kept out until Windows stops listing them.
-        let mut gone: HashSet<u32> = HashSet::new();
+        // Tombstones (id + content signature) kept alive for >= 30s and until Windows drops the id.
+        let mut gone = Tombstones::default();
         // Still to be done, if the look right after it fails.
         let (mut cleared, mut forced) = (false, false);
         let mut looks = Looks::default();
@@ -199,18 +248,61 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             // The change event only works for packaged apps, so look every now and then. Every notification
             // there is costs several calls into another process, so ask first whether anything was written.
             match rx.recv_timeout(Duration::from_millis(1500)) {
-                Ok(Cmd::Remove(id)) => {
-                    let _ = l.RemoveNotification(id);
-                    gone.insert(id);
-                    forced = true;
-                    looks.again();
+                Ok(cmd) => {
+                    // Drain any rapid queued commands (e.g. dismissing several cards quickly) before polling.
+                    let mut batch = vec![cmd];
+                    while let Ok(next) = rx.try_recv() {
+                        batch.push(next);
+                    }
+                    let mut emit_now = false;
+                    for c in batch {
+                        match c {
+                            Cmd::Remove(id) => {
+                                let now_t = Instant::now();
+                                gone.dismiss_id(id, &last, now_t);
+                                remove_from_listener(&l, id);
+                                let before = last.len();
+                                gone.filter(&mut last);
+                                if last.len() != before {
+                                    emit_now = true;
+                                }
+                                forced = true;
+                                looks.again();
+                            }
+                            Cmd::Clear => {
+                                let now_t = Instant::now();
+                                let mut all_ids: Vec<u32> = last.iter().map(|n| n.id).collect();
+                                for &id in &looked {
+                                    if !all_ids.contains(&id) {
+                                        all_ids.push(id);
+                                    }
+                                }
+                                if let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) {
+                                    for n in &list {
+                                        if let Ok(id) = n.Id() {
+                                            if !all_ids.contains(&id) {
+                                                all_ids.push(id);
+                                            }
+                                        }
+                                    }
+                                }
+                                gone.clear_all(&last, &all_ids, now_t);
+                                clear_listener(&l, &all_ids);
+                                if !last.is_empty() {
+                                    last.clear();
+                                    emit_now = true;
+                                }
+                                (cleared, forced) = (true, true);
+                                looks.again();
+                            }
+                            Cmd::Look => looks.again(),
+                        }
+                    }
+                    if emit_now {
+                        seen = Some(last.iter().map(|n| n.id).collect());
+                        post(Event::All(last.clone(), vec![]));
+                    }
                 }
-                Ok(Cmd::Clear) => {
-                    let _ = l.ClearNotifications();
-                    (cleared, forced) = (true, true);
-                    looks.again();
-                }
-                Ok(Cmd::Look) => looks.again(),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(_) => break,
             }
@@ -227,7 +319,14 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 continue;
             };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
-            still_gone(&mut gone, &ids, cleared);
+            let now_t = Instant::now();
+            gone.reconcile(&ids, cleared, now_t);
+            if cleared {
+                // Ensure any late straggler still present right after Clear also gets removed from listener.
+                for &id in &ids {
+                    let _ = l.RemoveNotification(id);
+                }
+            }
             cleared = false;
             if !forced && seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
                 continue;
@@ -251,8 +350,8 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             };
             forced = false;
             now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
-            // Leave out the ones the user got rid of, so a closed panel stays cleared.
-            now.retain(|n| !gone.contains(&n.id));
+            // Leave out every dismissed/cleared notification by ID AND content signature!
+            gone.filter(&mut now);
             now.sort_by_key(|n| std::cmp::Reverse(n.at));
             let ids: HashSet<u32> = now.iter().map(|n| n.id).collect();
             // What was there before we started is not news.
@@ -517,6 +616,14 @@ pub fn focus_conversation(hwnd: isize, sender: &str) -> bool {
     active_conversation_matches(hwnd, sender)
 }
 
+fn is_messaging_app(aumid: &str, app: &str) -> bool {
+    if smooth_core::toast::is_messaging_app(aumid, app) {
+        return true;
+    }
+    let hay = format!("{} {}", aumid.to_ascii_lowercase(), app.to_ascii_lowercase());
+    ["yapfast", "vesktop", "equibop", "armcord"].iter().any(|k| hay.contains(k))
+}
+
 /// Convenience helper for activating a captured `Note` directly and jumping straight to the
 /// exact sender/group conversation inside WhatsApp, Discord, Yapfast, Telegram, Teams, or Slack.
 pub fn activate_note(note: &Note) -> bool {
@@ -526,7 +633,7 @@ pub fn activate_note(note: &Note) -> bool {
         }
     }
     let ok = activate_notification(&note.aumid, &note.app, &note.title, &note.body);
-    if ok && note.can_reply && !note.title.trim().is_empty() {
+    if ok && is_messaging_app(&note.aumid, &note.app) && !note.title.trim().is_empty() {
         let sender = note.title.clone();
         let note_clone = note.clone();
         crate::util::thread("notify-focus-chat", move || {
@@ -558,45 +665,6 @@ fn is_search_or_filter_input(name_low: &str, auto_low: &str) -> bool {
     ]
     .iter()
     .any(|k| name_low.contains(k) || auto_low.contains(k))
-}
-
-fn score_composer_input(name_low: &str, auto_low: &str, win_rect: windows::Win32::Foundation::RECT, el_rect: windows::Win32::Foundation::RECT) -> i32 {
-    if is_search_or_filter_input(name_low, auto_low) {
-        return i32::MIN;
-    }
-    let w = el_rect.right - el_rect.left;
-    let h = el_rect.bottom - el_rect.top;
-    if w < 60 || h < 14 {
-        return i32::MIN;
-    }
-    let win_h = (win_rect.bottom - win_rect.top).max(1) as f32;
-    let rel_y = (el_rect.top - win_rect.top) as f32 / win_h;
-    // Reject inputs at the very top bar (usually search/title inputs).
-    if rel_y < 0.25 {
-        return i32::MIN;
-    }
-    let mut score = (rel_y * 100.0) as i32;
-    if [
-        "message",
-        "type a message",
-        "write a message",
-        "reply",
-        "send a message",
-        "mensaje",
-        "escribe",
-        "chat",
-        "composer",
-        "input",
-    ]
-    .iter()
-    .any(|k| name_low.contains(k) || auto_low.contains(k))
-    {
-        score += 80;
-    }
-    if w >= 200 {
-        score += 20;
-    }
-    score
 }
 
 fn foreground_matches_note(fg: isize, note: &Note) -> bool {
@@ -650,195 +718,95 @@ fn send_vk(vk: u16, ctrl: bool) {
     }
 }
 
-fn send_reply_sync(note: &Note, text: &str) -> std::result::Result<(), String> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-    use windows::Win32::System::Variant::VARIANT;
-    use windows::Win32::UI::Accessibility::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    let msg = text.trim();
-    if msg.is_empty() {
-        return Err("Reply is empty".into());
-    }
-
-    // Activate target messaging app window first (never send keystrokes blindly).
-    if let Some(l) = note.link.as_deref().filter(|s| !s.trim().is_empty()) {
-        let _ = crate::util::open(l);
-    } else if !activate_notification(&note.aumid, &note.app, &note.title, &note.body) {
-        return Err("Could not open app window".into());
-    }
-
-    // Wait briefly (up to 650 ms) for the target app window to reach foreground.
-    let mut target_hwnd = 0isize;
-    for _ in 0..13 {
-        let fg = crate::wins::foreground();
-        if foreground_matches_note(fg, note) {
-            target_hwnd = fg;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if target_hwnd == 0 {
-        return Err("Open app to finish reply".into());
-    }
-
-    // HARD SAFETY GATE: focus & verify the exact sender/group conversation BEFORE ever touching the composer!
-    let sender_label = note.title.trim();
-    if !sender_label.is_empty() && !focus_conversation(target_hwnd, sender_label) {
-        return Err(format!("Open chat with {sender_label} to send"));
-    }
-
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            .map_err(|_| "UI Automation unavailable".to_string())?;
-        let hw = crate::util::hwnd(target_hwnd);
-        let mut wr = RECT::default();
-        if GetWindowRect(hw, &mut wr).is_err() {
-            return Err("Open app to finish reply".into());
-        }
-        let root = uia.ElementFromHandle(hw).map_err(|_| "Open app to finish reply".to_string())?;
-
-        // Find the bottom-most message composer (`Edit` or `Document` with chat semantics), skipping search boxes.
-        let mut best: Option<(i32, IUIAutomationElement)> = None;
-        for ct in [UIA_EditControlTypeId, UIA_DocumentControlTypeId] {
-            let Ok(cond) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct.0)) else { continue };
-            let Ok(list) = root.FindAll(TreeScope_Descendants, &cond) else { continue };
-            let count = list.Length().unwrap_or(0).min(48);
-            for i in 0..count {
-                let Ok(el) = list.GetElement(i) else { continue };
-                let name_low = el.CurrentName().map(|s| s.to_string().to_ascii_lowercase()).unwrap_or_default();
-                let auto_low = el.CurrentAutomationId().map(|s| s.to_string().to_ascii_lowercase()).unwrap_or_default();
-                let Ok(er) = el.CurrentBoundingRectangle() else { continue };
-                let mut score = score_composer_input(&name_low, &auto_low, wr, er);
-                if score > 0 && !sender_label.is_empty() && text_matches_sender(&name_low, sender_label) {
-                    score += 120;
-                }
-                if score > 0 && best.as_ref().is_none_or(|(bs, _)| score > *bs) {
-                    best = Some((score, el));
-                }
-            }
-        }
-
-        let Some((_, composer)) = best else {
-            return Err(if sender_label.is_empty() {
-                "Open chat to send reply".into()
-            } else {
-                format!("Open chat with {sender_label} to send")
-            });
-        };
-
-        // Final foreground & exact-chat verification right before sending!
-        if crate::wins::foreground() != target_hwnd {
-            return Err("Open app to finish reply".into());
-        }
-        if !sender_label.is_empty() && !active_conversation_matches(target_hwnd, sender_label) {
-            return Err(format!("Open chat with {sender_label} to send"));
-        }
-
-        if composer.SetFocus().is_err() {
-            return Err("Open chat to send reply".into());
-        }
-        std::thread::sleep(Duration::from_millis(35));
-
-        let mut inserted = false;
-        if let Ok(vp) = composer.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            if vp.SetValue(&BSTR::from(msg)).is_ok() {
-                inserted = true;
-            }
-        }
-        if !inserted {
-            // Transient clipboard paste preserving previous clipboard contents when available.
-            let prev = crate::clipboard::read(0);
-            let _ = crate::clipboard::write(0, &crate::clipboard::Clip::Text(msg.to_string()));
-            std::thread::sleep(Duration::from_millis(25));
-            if crate::wins::foreground() != target_hwnd {
-                if let Some(old) = prev {
-                    let _ = crate::clipboard::write(0, &old);
-                }
-                return Err("Open app to finish reply".into());
-            }
-            send_vk(b'V' as u16, true);
-            std::thread::sleep(Duration::from_millis(45));
-            if let Some(old) = prev {
-                let _ = crate::clipboard::write(0, &old);
-            }
-        }
-
-        if crate::wins::foreground() != target_hwnd {
-            return Err("Open app to finish reply".into());
-        }
-        send_vk(VK_RETURN.0, false);
-        Ok(())
-    }
-}
-
-/// Send an inline quick reply to a messaging notification off the UI thread.
-/// Verifies foreground ownership of the target app before typing and never sends keystrokes to an unrelated window.
-pub fn send_reply_async(note: Note, group_key: String, text: String, post: Post<ReplyResult>) {
-    crate::util::thread("notify-reply", move || {
-        let note_id = note.id;
-        match send_reply_sync(&note, &text) {
-            Ok(()) => post(ReplyResult { note_id, group_key, text, ok: true, err: None }),
-            Err(e) => post(ReplyResult { note_id, group_key, text, ok: false, err: Some(e) }),
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn cleared_notifications_stay_gone_until_windows_drops_them() {
-        let mut gone = HashSet::new();
-        // The user clears while 1, 2 and 3 are listed: all are remembered.
-        still_gone(&mut gone, &[1, 2, 3], true);
-        assert_eq!(gone, HashSet::from([1, 2, 3]));
-        // Windows keeps handing the same ones back: still left out, so the reopened panel is empty.
-        still_gone(&mut gone, &[3, 2, 1], false);
-        assert_eq!(gone, HashSet::from([1, 2, 3]));
-        // Windows finally drops 2: forgotten, the other two stay out.
-        still_gone(&mut gone, &[1, 3], false);
-        assert_eq!(gone, HashSet::from([1, 3]));
-        // A genuinely new notification is not held back.
-        still_gone(&mut gone, &[1, 3, 4], false);
-        assert!(!gone.contains(&4));
-        // Once they all leave, nothing is remembered and an id may be reused.
-        still_gone(&mut gone, &[], false);
-        assert!(gone.is_empty());
+    fn note(id: u32, title: &str, body: &str, at: i64) -> Note {
+        Note {
+            id,
+            app: "WhatsApp".into(),
+            aumid: "5319275A.WhatsAppDesktop!App".into(),
+            title: title.into(),
+            body: body.into(),
+            at,
+            face: None,
+            link: None,
+        }
     }
 
     #[test]
-    fn one_removed_notification_does_not_come_back() {
-        // The user dismissed 7 while 7 and 8 were listed.
-        let mut gone = HashSet::from([7]);
-        still_gone(&mut gone, &[7, 8], false);
-        assert!(gone.contains(&7), "held back while Windows still lists it");
-        still_gone(&mut gone, &[8], false);
-        assert!(gone.is_empty(), "forgotten once Windows drops it");
+    fn single_dismiss_never_boomerangs_on_transient_empty_or_reassigned_id() {
+        let t0 = Instant::now();
+        let mut tomb = Tombstones::default();
+        let n7 = note(7, "Maya", "See you at 5", 1_700_000_000);
+        let n8 = note(8, "Alex", "Ready?", 1_700_000_010);
+        tomb.dismiss_id(7, &[n7.clone(), n8.clone()], t0);
+
+        // Windows still lists 7 on rapid re-poll -> filtered out.
+        tomb.reconcile(&[7, 8], false, t0 + Duration::from_secs(1));
+        let mut polled = vec![n7.clone(), n8.clone()];
+        tomb.filter(&mut polled);
+        assert_eq!(polled.iter().map(|n| n.id).collect::<Vec<_>>(), vec![8]);
+
+        // Transient empty poll (e.g. WAL lag / listener hiccup) must NOT wipe the tombstone early!
+        tomb.reconcile(&[], false, t0 + Duration::from_secs(2));
+        let mut reappeared = vec![n7.clone(), n8.clone()];
+        tomb.filter(&mut reappeared);
+        assert_eq!(reappeared.iter().map(|n| n.id).collect::<Vec<_>>(), vec![8]);
+
+        // Same content re-emitted under a brand new ID within 30s -> still suppressed by signature!
+        let mut reassigned = vec![note(99, "Maya", "See you at 5", 1_700_000_000), n8.clone()];
+        tomb.filter(&mut reassigned);
+        assert_eq!(reassigned.iter().map(|n| n.id).collect::<Vec<_>>(), vec![8]);
+
+        // After > 30s AND once Windows stops listing 7, tombstone expires cleanly so ID 7 can be reused.
+        tomb.reconcile(&[8], false, t0 + TOMBSTONE_HOLD + Duration::from_secs(1));
+        assert!(!tomb.is_suppressed(&note(7, "Maya", "New message", 1_700_000_500)));
     }
 
     #[test]
-    fn inline_reply_support_and_composer_scoring_skip_search_boxes() {
-        assert!(supports_inline_reply(r#"<toast><actions><input id="tb" type="text"/></actions></toast>"#, "App", "App"));
-        assert!(supports_inline_reply("", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp"));
-        assert!(supports_inline_reply("", "yapfast", "Yapfast"));
-        assert!(!supports_inline_reply("<toast><visual></visual></toast>", "Microsoft.Windows.Shell", "Windows Security"));
+    fn clear_all_survives_lagging_windows_polls_and_transient_empty_reads() {
+        let t0 = Instant::now();
+        let mut tomb = Tombstones::default();
+        let list = vec![
+            note(1, "Maya", "One", 100),
+            note(2, "Alex", "Two", 101),
+            note(3, "Sam", "Three", 102),
+        ];
+        tomb.clear_all(&list, &[1, 2, 3], t0);
 
-        let win = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1200, bottom: 900 };
-        let top_search = windows::Win32::Foundation::RECT { left: 20, top: 40, right: 260, bottom: 76 };
-        let msg_box = windows::Win32::Foundation::RECT { left: 320, top: 820, right: 1120, bottom: 870 };
-        assert_eq!(score_composer_input("find a channel", "", win, top_search), i32::MIN);
-        assert_eq!(score_composer_input("search chats", "", win, msg_box), i32::MIN);
-        assert!(score_composer_input("message #general", "chat-input", win, msg_box) > 150);
+        // Windows keeps handing 1, 2, 3 back right after Clear -> all remain hidden!
+        tomb.reconcile(&[3, 2, 1], true, t0 + Duration::from_millis(500));
+        let mut polled = list.clone();
+        tomb.filter(&mut polled);
+        assert!(polled.is_empty());
 
-        // Sender & deep-link matching (accent-tolerant + group titles)
+        // Transient empty poll followed by stale reappearance of 1 & 3 -> still hidden!
+        tomb.reconcile(&[], false, t0 + Duration::from_secs(2));
+        let mut stragglers = vec![list[0].clone(), list[2].clone(), note(4, "Jordan", "Brand new", 105)];
+        tomb.filter(&mut stragglers);
+        assert_eq!(stragglers.iter().map(|n| n.id).collect::<Vec<_>>(), vec![4]);
+
+        // Even past 30s, if Windows STILL reports id 1, it stays suppressed until Windows drops it!
+        tomb.reconcile(&[1, 4], false, t0 + TOMBSTONE_HOLD + Duration::from_secs(10));
+        let mut still_there = vec![list[0].clone(), note(4, "Jordan", "Brand new", 105)];
+        tomb.filter(&mut still_there);
+        assert_eq!(still_there.iter().map(|n| n.id).collect::<Vec<_>>(), vec![4]);
+
+        // Once Windows finally drops id 1 past 30s, tombstone clears cleanly.
+        tomb.reconcile(&[4], false, t0 + TOMBSTONE_HOLD + Duration::from_secs(12));
+        assert!(tomb.ids.is_empty());
+    }
+
+    #[test]
+    fn sender_matching_and_deep_links_work_after_reply_removal() {
         assert!(text_matches_sender("FIMEÑOS y Estaban · 12:30", "FIMENOS y Estaban"));
         assert!(text_matches_sender("Message @Maya", "Maya"));
         assert!(!text_matches_sender("Message @Alex", "Maya"));
+        assert!(is_messaging_app("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp"));
+        assert!(is_messaging_app("yapfast", "Yapfast"));
+        assert!(!is_messaging_app("Microsoft.Windows.Shell", "Windows Security"));
         assert_eq!(
             extract_deep_link(r#"<toast launch="whatsapp://send?phone=12345"></toast>"#, "", "").as_deref(),
             Some("whatsapp://send?phone=12345")

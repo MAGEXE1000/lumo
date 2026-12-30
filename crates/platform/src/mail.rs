@@ -365,7 +365,7 @@ pub enum Event {
     MarkedMany { folder: MailFolder, uids: Vec<u32>, unread: bool },
     MarkedAllRead { folder: MailFolder, count: usize },
     Starred { folder: MailFolder, uid: u32, starred: bool },
-    Deleted { folder: MailFolder, uids: Vec<u32> },
+    Deleted { account: String, folder: MailFolder, uids: Vec<u32>, ok: bool, err: Option<String> },
     ReplySent { uid: u32, ok: bool, err: Option<String> },
     Forwarded { uid: u32, ok: bool, err: Option<String> },
     Unsubscribed { uid: u32, ok: bool, message: String },
@@ -1134,22 +1134,46 @@ impl Imap {
         self.command(&format!("UID STORE {uid} {op} (\\Flagged)")).map(|_| ())
     }
 
-    fn delete_uids(&mut self, uids: &[u32], trash_mailbox: Option<&str>, permanent: bool) -> std::result::Result<(), String> {
+    fn delete_uids(&mut self, uids: &[u32], folder: MailFolder, trash_mailbox: Option<&str>) -> std::result::Result<(), String> {
         let set = compress_uids(uids);
         if set.is_empty() {
             return Ok(());
         }
-        if !permanent {
-            if let Some(trash) = trash_mailbox {
-                if self.has_capability("MOVE") && self.command(&format!("UID MOVE {set} {}", imap_quote(trash))).is_ok() {
-                    return Ok(());
+        let permanent = folder == MailFolder::Trash;
+        let has_move = !permanent && trash_mailbox.is_some() && self.has_capability("MOVE");
+        let has_uidplus = self.has_capability("UIDPLUS");
+        let plan = build_delete_commands(&set, folder, trash_mailbox, has_move, has_uidplus);
+        if plan.move_cmd.is_some() {
+            // Try RFC 6851 UID MOVE first (best path on Gmail & Outlook); if rejected, fall back cleanly.
+            let mv = plan.move_cmd.as_deref().unwrap();
+            if let Some(unstar) = plan.pre_clear_flag.as_deref() {
+                let _ = self.command(unstar);
+            }
+            if self.command(mv).is_ok() {
+                return Ok(());
+            }
+            let fallback = build_delete_commands(&set, folder, trash_mailbox, false, has_uidplus);
+            for cmd in &fallback.fallback_cmds {
+                self.command(cmd)?;
+            }
+            if let Some(exp) = fallback.expunge_cmd.as_deref() {
+                if self.command(exp).is_err() && exp != "EXPUNGE" {
+                    let _ = self.command("EXPUNGE");
                 }
-                // Universal RFC 3501 fallback: UID COPY to Trash -> mark \Deleted -> EXPUNGE.
-                self.command(&format!("UID COPY {set} {}", imap_quote(trash)))?;
+            }
+            return Ok(());
+        }
+        if let Some(unstar) = plan.pre_clear_flag.as_deref() {
+            let _ = self.command(unstar);
+        }
+        for cmd in &plan.fallback_cmds {
+            self.command(cmd)?;
+        }
+        if let Some(exp) = plan.expunge_cmd.as_deref() {
+            if self.command(exp).is_err() && exp != "EXPUNGE" {
+                let _ = self.command("EXPUNGE");
             }
         }
-        self.command(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"))?;
-        let _ = self.command("EXPUNGE");
         Ok(())
     }
 
@@ -2210,6 +2234,105 @@ fn parse_cache(raw: &str) -> Vec<Message> {
     out
 }
 
+/// Deterministic IMAP command plan for deleting UIDs from `folder`, decoupled from TLS I/O so
+/// Gmail Trash moves, RFC 3501 COPY+STORE+EXPUNGE fallbacks, Starred unflagging, and permanent
+/// Trash expunges are directly unit-tested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeletePlan {
+    /// When deleting from virtual/real Starred, clear `\Flagged` first so Gmail's `[Gmail]/Starred`
+    /// never keeps a phantom starred reference alongside Trash.
+    pre_clear_flag: Option<String>,
+    /// RFC 6851 `UID MOVE` to Trash when `MOVE` capability is advertised and `folder != Trash`.
+    move_cmd: Option<String>,
+    /// Ordered RFC 3501 commands (`UID COPY` to Trash if non-permanent + `UID STORE +FLAGS.SILENT (\Deleted)`).
+    fallback_cmds: Vec<String>,
+    /// `UID EXPUNGE <set>` (RFC 4315 UIDPLUS) when available, else `EXPUNGE`.
+    expunge_cmd: Option<String>,
+}
+
+fn build_delete_commands(
+    uid_set: &str,
+    folder: MailFolder,
+    trash_mailbox: Option<&str>,
+    has_move: bool,
+    has_uidplus: bool,
+) -> DeletePlan {
+    let pre_clear_flag = (folder == MailFolder::Starred)
+        .then(|| format!("UID STORE {uid_set} -FLAGS.SILENT (\\Flagged)"));
+    let expunge = if has_uidplus {
+        format!("UID EXPUNGE {uid_set}")
+    } else {
+        "EXPUNGE".to_string()
+    };
+    if folder != MailFolder::Trash {
+        if let Some(trash) = trash_mailbox.filter(|t| !t.trim().is_empty()) {
+            let quoted = imap_quote(trash);
+            if has_move {
+                return DeletePlan {
+                    pre_clear_flag,
+                    move_cmd: Some(format!("UID MOVE {uid_set} {quoted}")),
+                    fallback_cmds: Vec::new(),
+                    expunge_cmd: None,
+                };
+            }
+            return DeletePlan {
+                pre_clear_flag,
+                move_cmd: None,
+                fallback_cmds: vec![
+                    format!("UID COPY {uid_set} {quoted}"),
+                    format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"),
+                ],
+                expunge_cmd: Some(expunge),
+            };
+        }
+    }
+    DeletePlan {
+        pre_clear_flag,
+        move_cmd: None,
+        fallback_cmds: vec![format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)")],
+        expunge_cmd: Some(expunge),
+    }
+}
+
+/// Immediately prune deleted UIDs from the local `mail_cache.json` disk cache (for `folder`, and
+/// also across Inbox/Starred when deleting from either, since Starred aliases Inbox UIDs on many
+/// servers) so reopening Mail or switching folders can NEVER reload deleted messages from disk!
+fn remove_cached_uids_at(path: &std::path::Path, account: &str, folder: MailFolder, uids: &[u32]) {
+    if uids.is_empty() {
+        return;
+    }
+    let _guard = mail_cache_lock().lock().ok();
+    let Ok(raw) = std::fs::read_to_string(path) else { return };
+    let mut all = parse_cache(&raw);
+    let before = all.len();
+    let acct_low = account.trim().to_ascii_lowercase();
+    all.retain(|m| {
+        if !uids.contains(&m.uid) {
+            return true;
+        }
+        let acct_match = acct_low.is_empty() || m.account.eq_ignore_ascii_case(&acct_low);
+        if !acct_match {
+            return true;
+        }
+        // Always remove from the target folder; also prune cross-referenced Inbox/Starred copies.
+        let folder_match = m.folder == folder
+            || (folder == MailFolder::Inbox && m.folder == MailFolder::Starred)
+            || (folder == MailFolder::Starred && m.folder == MailFolder::Inbox);
+        !folder_match
+    });
+    if all.len() != before {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, serialize_cache(&all));
+    }
+}
+
+/// Public helper to immediately prune deleted UIDs from `%LOCALAPPDATA%\Lumo\mail_cache.json`.
+pub fn remove_cached_uids(account: &str, folder: MailFolder, uids: &[u32]) {
+    remove_cached_uids_at(&mail_cache_path(), account, folder, uids);
+}
+
 fn save_cached_folder_at(path: &std::path::Path, account: &str, folder: MailFolder, msgs: &[Message]) {
     let _guard = mail_cache_lock().lock().ok();
     let mut all = std::fs::read_to_string(path).map(|s| parse_cache(&s)).unwrap_or_default();
@@ -2359,15 +2482,39 @@ pub fn set_starred_sync(account: &Account, password: &str, folder: MailFolder, u
 }
 
 /// Synchronously delete (or move to Trash) one or more UIDs in `folder`.
-/// If `folder == MailFolder::Trash`, messages are permanently expunged.
+/// If `folder == MailFolder::Trash`, messages are permanently expunged (`UID EXPUNGE` / `EXPUNGE`).
+/// Prunes deleted UIDs from `mail_cache.json` immediately so they never resurrect from local cache.
 pub fn delete_messages_sync(account: &Account, password: &str, folder: MailFolder, uids: &[u32]) -> std::result::Result<(), String> {
     if uids.is_empty() {
         return Ok(());
     }
+    let acct = account.email.trim();
+    remove_cached_uids(acct, folder, uids);
     with_session(account, password, |sess| {
-        let map = select_folder_rw(sess, account, folder)?;
-        let permanent = folder == MailFolder::Trash;
-        sess.imap.delete_uids(uids, map.trash.as_deref(), permanent)
+        let mut map = cached_or_discover_folders(&mut sess.imap, account);
+        // If Trash was not cached yet (e.g. cold cache before folder list), refresh discovery once.
+        if folder != MailFolder::Trash && map.trash.is_none() {
+            let fresh = sess.imap.list_folders();
+            if fresh.trash.is_some() {
+                map = fresh;
+                if let Ok(mut guard) = folder_cache().lock() {
+                    guard.insert(account_cache_key(account), map.clone());
+                }
+            }
+        }
+        let target = match folder {
+            MailFolder::Inbox => "INBOX".to_string(),
+            MailFolder::Starred => map.mailbox_for(MailFolder::Starred).unwrap_or("INBOX").to_string(),
+            _ => map
+                .mailbox_for(folder)
+                .ok_or_else(|| format!("Folder {} is not available on this server", folder.label()))?
+                .to_string(),
+        };
+        let _ = sess.select(&target, false, false)?;
+        let res = sess.imap.delete_uids(uids, folder, map.trash.as_deref());
+        // Force a fresh SELECT on next fetch so message sequence numbers stay exact after EXPUNGE/MOVE.
+        sess.selected = None;
+        res
     })
 }
 
@@ -2442,15 +2589,39 @@ pub fn fetch_folder_all(accounts: Vec<Account>, folder: MailFolder, max_per_acco
 }
 
 /// Delete one or more messages asynchronously (moves to Trash; permanently deletes when already in Trash).
+/// Prunes deleted UIDs from `mail_cache.json` immediately before hitting IMAP and always posts
+/// `Event::Deleted { account, folder, uids, ok, err }` so the shell knows cleanly whether IMAP succeeded.
 pub fn delete_messages(account: Account, folder: MailFolder, uids: Vec<u32>, post: Post<Event>) {
+    let acct_email = account.email.trim().to_string();
+    // Prune synchronously before spawning the worker so any immediate folder switch / reopen
+    // reads the already-pruned disk cache at 0 ms.
+    remove_cached_uids(&acct_email, folder, &uids);
     crate::util::thread("mail-delete", move || {
         let Some(password) = load_password(&account.email) else {
-            post(Event::Error("No saved credentials for this account".into()));
+            post(Event::Deleted {
+                account: acct_email,
+                folder,
+                uids,
+                ok: false,
+                err: Some("No saved credentials for this account".into()),
+            });
             return;
         };
         match delete_messages_sync(&account, &password, folder, &uids) {
-            Ok(()) => post(Event::Deleted { folder, uids }),
-            Err(e) => post(Event::Error(e)),
+            Ok(()) => post(Event::Deleted {
+                account: acct_email,
+                folder,
+                uids,
+                ok: true,
+                err: None,
+            }),
+            Err(e) => post(Event::Deleted {
+                account: acct_email,
+                folder,
+                uids,
+                ok: false,
+                err: Some(e),
+            }),
         }
     });
 }
@@ -3790,7 +3961,64 @@ mod tests {
         let loaded = load_cached_folder_at(&cache_file, "me@gmail.com", MailFolder::Inbox);
         assert_eq!(loaded, sample);
         assert!(load_cached_folder_at(&cache_file, "me@gmail.com", MailFolder::Trash).is_empty());
+
+        // Pruning deleted UIDs removes them immediately from Inbox AND Starred without touching other accounts/UIDs.
+        let mut starred_copy = sample[0].clone();
+        starred_copy.folder = MailFolder::Starred;
+        let kept_msg = Message {
+            account: "me@gmail.com".into(),
+            uid: 78,
+            from_name: "Bob".into(),
+            from_email: "bob@example.com".into(),
+            subject: "Keep me".into(),
+            snippet: "Still here".into(),
+            at: 1_767_000_200,
+            unread: false,
+            starred: false,
+            folder: MailFolder::Inbox,
+        };
+        save_cached_folder_at(&cache_file, "me@gmail.com", MailFolder::Inbox, &[sample[0].clone(), kept_msg.clone()]);
+        save_cached_folder_at(&cache_file, "me@gmail.com", MailFolder::Starred, &[starred_copy]);
+        remove_cached_uids_at(&cache_file, "me@gmail.com", MailFolder::Inbox, &[77]);
+        assert_eq!(load_cached_folder_at(&cache_file, "me@gmail.com", MailFolder::Inbox), vec![kept_msg]);
+        assert!(load_cached_folder_at(&cache_file, "me@gmail.com", MailFolder::Starred).is_empty());
         let _ = std::fs::remove_file(&cache_file);
+    }
+
+    #[test]
+    fn imap_delete_plans_cover_gmail_move_copy_fallback_starred_and_permanent_trash() {
+        // 1. Gmail Inbox with MOVE capability -> single RFC 6851 UID MOVE to [Gmail]/Trash.
+        let gmail_move = build_delete_commands("42,45:46", MailFolder::Inbox, Some("[Gmail]/Trash"), true, true);
+        assert_eq!(gmail_move.pre_clear_flag, None);
+        assert_eq!(gmail_move.move_cmd.as_deref(), Some("UID MOVE 42,45:46 \"[Gmail]/Trash\""));
+        assert!(gmail_move.fallback_cmds.is_empty());
+        assert_eq!(gmail_move.expunge_cmd, None);
+
+        // 2. Non-MOVE IMAP server -> UID COPY to Trash + \Deleted + UID EXPUNGE (or EXPUNGE).
+        let copy_fallback = build_delete_commands("42", MailFolder::Inbox, Some("[Gmail]/Trash"), false, true);
+        assert_eq!(copy_fallback.move_cmd, None);
+        assert_eq!(
+            copy_fallback.fallback_cmds,
+            vec![
+                "UID COPY 42 \"[Gmail]/Trash\"".to_string(),
+                "UID STORE 42 +FLAGS.SILENT (\\Deleted)".to_string(),
+            ]
+        );
+        assert_eq!(copy_fallback.expunge_cmd.as_deref(), Some("UID EXPUNGE 42"));
+
+        // 3. Deleting from Starred clears \Flagged AND moves to Trash cleanly.
+        let starred = build_delete_commands("99", MailFolder::Starred, Some("[Gmail]/Trash"), true, true);
+        assert_eq!(starred.pre_clear_flag.as_deref(), Some("UID STORE 99 -FLAGS.SILENT (\\Flagged)"));
+        assert_eq!(starred.move_cmd.as_deref(), Some("UID MOVE 99 \"[Gmail]/Trash\""));
+
+        // 4. Deleting from Trash permanently expunges with UID EXPUNGE (UIDPLUS) or EXPUNGE.
+        let trash_uidplus = build_delete_commands("10:12", MailFolder::Trash, Some("[Gmail]/Trash"), true, true);
+        assert_eq!(trash_uidplus.move_cmd, None);
+        assert_eq!(trash_uidplus.fallback_cmds, vec!["UID STORE 10:12 +FLAGS.SILENT (\\Deleted)".to_string()]);
+        assert_eq!(trash_uidplus.expunge_cmd.as_deref(), Some("UID EXPUNGE 10:12"));
+
+        let trash_rfc3501 = build_delete_commands("10:12", MailFolder::Trash, Some("Trash"), false, false);
+        assert_eq!(trash_rfc3501.expunge_cmd.as_deref(), Some("EXPUNGE"));
     }
 
     #[test]
