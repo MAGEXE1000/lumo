@@ -893,13 +893,13 @@ impl App {
             Slide::VoiceSubFreqHz => self.edit_voice_dsp(|d| d.sub_bass_freq_hz = 40.0 + v * 120.0),
             Slide::VoiceSubMix => self.edit_voice_dsp(|d| d.sub_bass_mix = v),
             Slide::VoicePingTimeMs => self.edit_voice_dsp(|d| d.ping_pong_time_ms = 60.0 + v * 740.0),
-            Slide::VoicePingFeedback => self.edit_voice_dsp(|d| d.ping_pong_feedback = v * 0.85),
+            Slide::VoicePingFeedback => self.edit_voice_dsp(|d| d.ping_pong_feedback = v * 0.92),
             Slide::VoicePingMix => self.edit_voice_dsp(|d| d.ping_pong_mix = v),
             Slide::VoiceFxMix => self.edit_voice_dsp(|d| d.fx_mix = v),
             Slide::VoicePitch => self.edit_voice_dsp(|d| {
                 let s = -40.0 + v * 80.0;
-                d.pitch_semitones = s;
                 d.fun_fx.pitch_semitones = s;
+                d.pitch_semitones = 0.0;
             }),
             Slide::VoiceTonePad => {}
             Slide::VoiceGateHoldMs => self.edit_voice_dsp(|d| d.gate_hold_ms = 5.0 + v * 395.0),

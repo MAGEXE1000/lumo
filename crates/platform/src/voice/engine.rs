@@ -49,7 +49,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 const ENGINE_SR: u32 = 48_000;
 const CHUNK_FRAMES: usize = 256; // 5.33 ms at 48 kHz (matches VoxMix low-latency block size)
-const WASAPI_BUFFER_HNS: i64 = 250_000; // 25 ms shared buffer absorbs scheduler jitter cleanly
+const WASAPI_BUFFER_HNS: i64 = 160_000; // 16 ms shared buffer: crisp low-latency monitor without slapback echo!
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioDevice {
@@ -113,8 +113,10 @@ impl Default for VoiceLiveControls {
 
 impl VoiceLiveControls {
     pub fn from_core(cfg: &lumo_core::config::VoiceMixerConfig) -> Self {
+        let mut dsp = VoiceDspParams::from_core(&cfg.dsp, cfg.input_gain_db);
+        dsp.bypassed = !cfg.fx_enabled;
         Self {
-            dsp: VoiceDspParams::from_core(&cfg.dsp, cfg.input_gain_db),
+            dsp,
             send_a1: cfg.send_a1,
             send_a2: cfg.send_a2,
             send_b1: cfg.send_b1,
@@ -946,7 +948,15 @@ impl CaptureStream {
     unsafe fn open(enumerator: &IMMDeviceEnumerator, dev_id: &str) -> Option<Self> {
         unsafe {
             let dev = if dev_id.trim().is_empty() {
-                enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?
+                let devs = enumerate_devices();
+                if let Some(hw) = default_capture_device(&devs) {
+                    enumerator
+                        .GetDevice(PCWSTR(HSTRING::from(&hw.id).as_ptr()))
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+                        .ok()?
+                } else {
+                    enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?
+                }
             } else {
                 enumerator
                     .GetDevice(PCWSTR(HSTRING::from(dev_id).as_ptr()))
@@ -1040,14 +1050,15 @@ impl RenderBus {
             let buf_frames = client.GetBufferSize().ok()? as usize;
             let render: IAudioRenderClient = client.GetService().ok()?;
 
-            // Pre-fill silence so initial Start() is 100% click-free on every WDM/KS virtual mic & speaker!
-            if let Ok(buf) = render.GetBuffer(buf_frames as u32) {
+            // Pre-fill only 1 chunk (~5.3 ms) of silence so initial Start() is click-free with minimal monitor latency!
+            let prefill = CHUNK_FRAMES.min(buf_frames);
+            if let Ok(buf) = render.GetBuffer(prefill as u32) {
                 let sample_bytes = match fmt.encoding {
                     SampleEncoding::Pcm16 => 2,
                     _ => 4,
                 };
-                std::ptr::write_bytes(buf, 0, buf_frames * fmt.channels * sample_bytes);
-                let _ = render.ReleaseBuffer(buf_frames as u32, 0);
+                std::ptr::write_bytes(buf, 0, prefill * fmt.channels * sample_bytes);
+                let _ = render.ReleaseBuffer(prefill as u32, 0);
             }
             client.Start().ok()?;
 

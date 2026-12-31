@@ -1119,6 +1119,8 @@ pub enum Act {
     OpenVoice,
     /// Start or stop the lazy-allocated Coda Voice Mixer audio engine.
     VoiceTogglePower,
+    /// Master enable/bypass toggle for all Voice FX & DSP processing without stopping the mic engine.
+    VoiceToggleFxMaster,
     /// Switch active Voice Mixer preset (loads DSP settings & pushes lock-free live update).
     VoiceSelectPreset(String),
     /// Open inline custom preset name input in `What::Voice`.

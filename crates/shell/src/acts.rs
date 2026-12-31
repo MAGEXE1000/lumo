@@ -2920,6 +2920,11 @@ impl App {
                 }
                 self.save_voice_debounced();
             }
+            Act::VoiceToggleFxMaster => {
+                self.st.cfg.voice.fx_enabled ^= true;
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
             Act::VoiceSelectPreset(id) => {
                 if self.st.cfg.voice.select_preset(&id) {
                     self.push_voice_live();
@@ -3011,7 +3016,12 @@ impl App {
                     FxField::CompAutoMakeup => d.comp_auto_makeup = val,
                     FxField::EarDestroyer => d.fun_fx.ear_destroyer = val,
                     FxField::Autotune => d.fun_fx.autotune = val,
-                    FxField::PitchShift => d.fun_fx.pitch_shift = val,
+                    FxField::PitchShift => {
+                        d.fun_fx.pitch_shift = val;
+                        if !val {
+                            d.pitch_semitones = 0.0;
+                        }
+                    }
                     FxField::Robot => d.fun_fx.robot = val,
                     FxField::Megaphone => d.fun_fx.megaphone = val,
                     FxField::Reverb => d.fun_fx.reverb = val,
@@ -3037,7 +3047,7 @@ impl App {
                     FxField::PitchSemitones => {
                         let s = val.clamp(-40.0, 40.0);
                         d.fun_fx.pitch_semitones = s;
-                        d.pitch_semitones = s;
+                        d.pitch_semitones = 0.0;
                     }
                     FxField::RobotFreq => d.fun_fx.robot_freq = val.clamp(60.0, 400.0),
                     FxField::RobotMix => d.fun_fx.robot_mix = val.clamp(0.0, 1.0),

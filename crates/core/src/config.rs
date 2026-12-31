@@ -972,7 +972,7 @@ impl VoiceDspSettings {
             tone_x: 0.0,
             tone_y: 0.0,
             fx: VoiceFx::Studio,
-            fx_mix: 0.85,
+            fx_mix: 0.0,
             fun_fx: VoiceFxCfg::default(),
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
@@ -1019,7 +1019,7 @@ impl VoiceDspSettings {
             tone_x: -0.35,
             tone_y: 0.35,
             fx: VoiceFx::Studio,
-            fx_mix: 0.85,
+            fx_mix: 0.0,
             fun_fx: VoiceFxCfg::default(),
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.6,
@@ -1066,7 +1066,7 @@ impl VoiceDspSettings {
             tone_x: 0.25,
             tone_y: 0.20,
             fx: VoiceFx::Studio,
-            fx_mix: 0.85,
+            fx_mix: 0.0,
             fun_fx: VoiceFxCfg::default(),
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
@@ -1112,8 +1112,8 @@ impl VoiceDspSettings {
             eq_high_db: -2.0,
             tone_x: 0.0,
             tone_y: 0.30,
-            fx: VoiceFx::Radio,
-            fx_mix: 0.92,
+            fx: VoiceFx::Studio,
+            fx_mix: 0.0,
             fun_fx: VoiceFxCfg { megaphone: true, megaphone_drive: 0.55, ..VoiceFxCfg::default() },
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
@@ -1154,8 +1154,12 @@ impl VoiceDspSettings {
         self.eq_high_db = clamp(self.eq_high_db, -12.0, 12.0, 2.0);
         self.tone_x = clamp(self.tone_x, -1.0, 1.0, 0.0);
         self.tone_y = clamp(self.tone_y, 0.0, 1.0, 0.0);
-        self.fx_mix = clamp(self.fx_mix, 0.0, 1.0, 0.85);
+        self.fx = VoiceFx::Studio;
+        self.fx_mix = 0.0;
         self.fun_fx.repair();
+        if !self.fun_fx.pitch_shift {
+            self.pitch_semitones = 0.0;
+        }
         self.pitch_semitones = clamp(self.pitch_semitones, -40.0, 40.0, 0.0);
         self.limiter_ceiling_db = clamp(self.limiter_ceiling_db, -6.0, -0.1, -0.8);
         self.voice_tone_warmth = clamp(self.voice_tone_warmth, -1.0, 1.0, 0.0);
@@ -1212,6 +1216,9 @@ impl VoicePreset {
 #[serde(default)]
 pub struct VoiceMixerConfig {
     pub enabled: bool,
+    /// Master bypass toggle for all Voice FX & DSP (`false` = raw clean dry mic pass-through).
+    #[serde(default = "yes")]
+    pub fx_enabled: bool,
     /// Active preset ID remembered across restarts.
     pub active_preset: String,
     /// Curated starter presets plus user-created custom presets (all presets can be deleted cleanly).
@@ -1277,6 +1284,7 @@ impl Default for VoiceMixerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            fx_enabled: true,
             active_preset: "clean-studio".into(),
             presets: VoicePreset::defaults(),
             presets_initialized: true,
@@ -3038,8 +3046,8 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(c.voice.dsp.eq_low_db, 4.0);
         assert!(c.voice.dsp.voice_tone_on);
         assert!(c.voice.dsp.air_exciter_on);
-        c.voice.dsp.fx = VoiceFx::Deep;
-        c.voice.dsp.pitch_semitones = -3.5;
+        c.voice.dsp.fun_fx.pitch_shift = true;
+        c.voice.dsp.fun_fx.pitch_semitones = -3.5;
         c.voice.dsp.sub_bass_on = true;
         c.voice.dsp.sub_bass_depth = 0.62;
         c.voice.dsp.ping_pong_on = true;
@@ -3092,7 +3100,7 @@ sources = ["https://example.com/quota.json"]
 
         // 4. Out-of-range values are clamped cleanly by `Config::repair()`.
         let repaired = Config::parse(
-            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain_db = -99.0\nmic_pan = 9.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -90.0\nlimiter_ceiling_db = 2.0\nvoice_tone_warmth = -9.0\nvoice_tone_presence = 4.0\nair_exciter_range_khz = 99.0\nsub_bass_freq_hz = 10.0\nping_pong_time_ms = 2000.0\nping_pong_feedback = 1.5\n",
+            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain_db = -99.0\nmic_pan = 9.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -90.0\nlimiter_ceiling_db = 2.0\nvoice_tone_warmth = -9.0\nvoice_tone_presence = 4.0\nair_exciter_range_khz = 99.0\nsub_bass_freq_hz = 10.0\nping_pong_time_ms = 2000.0\nping_pong_feedback = 1.5\n[voice.dsp.fun_fx]\npitch_shift = true\npitch_semitones = -90.0\n",
         );
         assert_eq!(repaired.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: 4 });
         assert_eq!(repaired.voice.presets.len(), 4);
@@ -3107,6 +3115,7 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(repaired.voice.dsp.denoise_strength, 1.0);
         assert_eq!(repaired.voice.dsp.compressor_ratio, 12.0);
         assert_eq!(repaired.voice.dsp.pitch_semitones, -40.0);
+        assert_eq!(repaired.voice.dsp.fun_fx.pitch_semitones, -40.0);
         assert_eq!(repaired.voice.dsp.limiter_ceiling_db, -0.1);
         assert_eq!(repaired.voice.dsp.voice_tone_warmth, -1.0);
         assert_eq!(repaired.voice.dsp.voice_tone_presence, 1.0);

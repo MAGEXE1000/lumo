@@ -201,15 +201,6 @@ impl Default for VoiceDspParams {
 impl VoiceDspParams {
     /// Convert directly from `lumo_core::config::VoiceDspSettings` + `input_gain_db` (`-24.0..=18.0`).
     pub fn from_core(s: &lumo_core::config::VoiceDspSettings, input_gain_db: f32) -> Self {
-        let fx_mode = match s.fx {
-            lumo_core::config::VoiceFx::Studio => VoiceFxMode::Studio,
-            lumo_core::config::VoiceFx::Radio => VoiceFxMode::Radio,
-            lumo_core::config::VoiceFx::Deep => VoiceFxMode::Deep,
-            lumo_core::config::VoiceFx::Chipmunk => VoiceFxMode::Chipmunk,
-            lumo_core::config::VoiceFx::Robot => VoiceFxMode::Robot,
-            lumo_core::config::VoiceFx::Megaphone => VoiceFxMode::Megaphone,
-            lumo_core::config::VoiceFx::Cave => VoiceFxMode::Cave,
-        };
         Self {
             bypassed: false,
             input_gain_db: input_gain_db.clamp(-24.0, 18.0),
@@ -244,16 +235,17 @@ impl VoiceDspParams {
             comp_ratio: s.compressor_ratio,
             comp_makeup_db: s.compressor_makeup_db,
             comp_auto_makeup: s.comp_auto_makeup,
-            fx_mode,
-            fx_mix: s.fx_mix,
+            // Legacy single-selector FX is retired so hidden presets can never bleed when all toggles are OFF.
+            fx_mode: VoiceFxMode::Studio,
+            fx_mix: 0.0,
             ear_destroyer: s.fun_fx.ear_destroyer,
             ear_destroyer_amt: s.fun_fx.ear_destroyer_amt,
             autotune: s.fun_fx.autotune,
             autotune_speed: s.fun_fx.autotune_speed,
             autotune_key: s.fun_fx.autotune_key,
             autotune_scale: s.fun_fx.autotune_scale,
-            pitch_shift: s.fun_fx.pitch_shift || s.pitch_semitones.abs() >= 0.05,
-            pitch_semitones: if s.fun_fx.pitch_shift { s.fun_fx.pitch_semitones } else { s.pitch_semitones },
+            pitch_shift: s.fun_fx.pitch_shift,
+            pitch_semitones: s.fun_fx.pitch_semitones,
             robot: s.fun_fx.robot,
             robot_freq: s.fun_fx.robot_freq,
             robot_mix: s.fun_fx.robot_mix,
@@ -784,6 +776,22 @@ impl StftSpectralDenoiser {
         self.ch_r.ola[STFT_N - STFT_HOP..].fill(0.0);
     }
 
+    fn reset(&mut self) {
+        self.ch_l.in_buf.fill(0.0);
+        self.ch_l.ola.fill(0.0);
+        self.ch_l.out_q.fill(0.0);
+        self.ch_l.pos = 0;
+        self.ch_r.in_buf.fill(0.0);
+        self.ch_r.ola.fill(0.0);
+        self.ch_r.out_q.fill(0.0);
+        self.ch_r.pos = 0;
+        self.prev_gain.fill(1.0);
+        self.prev_post_snr.fill(1.0);
+        self.vad_smooth = 0.0;
+        self.vad_hold = 0;
+        self.frames_seen = 0;
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, strength: f32) {
         if !enabled || strength <= 0.01 {
             return;
@@ -1251,6 +1259,13 @@ impl PitchEngine {
         Self { buf_l: vec![0.0; PITCH_LEN], buf_r: vec![0.0; PITCH_LEN], idx: 0, phase: 0.0 }
     }
 
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.idx = 0;
+        self.phase = 0.0;
+    }
+
     #[inline]
     fn read_linear(buf: &[f32], pos: f32) -> f32 {
         let len = PITCH_LEN as f32;
@@ -1263,18 +1278,17 @@ impl PitchEngine {
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], semitones: f32, mix: f32) {
         let semi = semitones.clamp(-40.0, 40.0);
-        if semi.abs() < 0.02 || mix <= 0.005 {
+        if semi.abs() < 0.05 || mix <= 0.005 {
             return;
         }
         let ratio = 2.0_f32.powf(semi / 12.0);
-        // Adaptive grain window: tighter for high-pitch squeaks (smooth fast tracking),
-        // wider for abyssal sub-shifts (prevents rumble flutter at -40 st!).
+        // Tighter grain window keeps vocal shifts single & crisp without chorus-like doubling.
         let win = if semi > 12.0 {
-            900.0_f32
+            760.0_f32
         } else if semi < -12.0 {
-            2200.0_f32
+            1800.0_f32
         } else {
-            1536.0_f32
+            960.0_f32
         };
         let inc = (1.0 - ratio) / win;
         let dry = 1.0 - mix;
@@ -1389,9 +1403,19 @@ impl AutoTuneProcessor {
         (55.0..=900.0).contains(&hz).then_some(hz)
     }
 
+    fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.ring_idx = 0;
+        self.hop_cnt = 0;
+        self.smooth_semi = 0.0;
+        self.shifter.reset();
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, speed: f32, key: u8, scale: u8) {
         if !enabled {
-            self.smooth_semi *= 0.85;
+            if self.smooth_semi != 0.0 || self.hop_cnt != 0 {
+                self.reset();
+            }
             return;
         }
         let len = left.len().min(right.len());
@@ -1414,7 +1438,10 @@ impl AutoTuneProcessor {
                 self.smooth_semi *= if spd > 0.85 { 0.96 } else { 0.90 };
             }
         }
-        self.shifter.process(left, right, self.smooth_semi, 1.0);
+        // Bypass dual-tap shifter when nearly in tune to avoid phasey doubling on dry vocals.
+        if self.smooth_semi.abs() >= 0.08 {
+            self.shifter.process(left, right, self.smooth_semi, 1.0);
+        }
         // Hyperpop crisp hard-formant edge when Autotune > 85%
         if spd > 0.85 {
             let edge = ((spd - 0.85) / 0.15).clamp(0.0, 1.0) * 0.55;
@@ -1627,6 +1654,13 @@ impl DemonChoir {
         buf[i0] + (buf[i1] - buf[i0]) * f
     }
 
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.idx = 0;
+        self.phase = 0.0;
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, depth: f32, mix: f32) {
         let m = mix.clamp(0.0, 1.0);
         if !enabled || m <= 0.005 { return; }
@@ -1672,6 +1706,13 @@ struct JetFlanger {
 impl JetFlanger {
     fn new(sr: f32) -> Self {
         Self { sr: sr.max(8000.0), buf_l: vec![0.0; FLANGER_LEN], buf_r: vec![0.0; FLANGER_LEN], idx: 0, phase: 0.0 }
+    }
+
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.idx = 0;
+        self.phase = 0.0;
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, rate_hz: f32, depth: f32) {
@@ -1761,6 +1802,14 @@ struct PingPongDelay {
 impl PingPongDelay {
     fn new(sr: f32) -> Self {
         Self { sr: sr.max(8000.0), buf_l: vec![0.0; PP_BUF_LEN], buf_r: vec![0.0; PP_BUF_LEN], write_idx: 0, lp_l: 0.0, lp_r: 0.0 }
+    }
+
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.write_idx = 0;
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, time_ms: f32, feedback: f32, mix: f32) {
@@ -1887,6 +1936,38 @@ impl FunFxRack {
             combs_r: [DampedComb::new(sz(1243)), DampedComb::new(sz(1427)), DampedComb::new(sz(1579)), DampedComb::new(sz(1733))],
             ap_l: [Allpass::new(sz(241)), Allpass::new(sz(557))],
             ap_r: [Allpass::new(sz(263)), Allpass::new(sz(587))],
+        }
+    }
+
+    fn reset_all(&mut self) {
+        self.autotune.reset();
+        self.pitch.reset();
+        self.chorus.reset();
+        self.flanger.reset();
+        self.robot_comb_l.fill(0.0);
+        self.robot_comb_r.fill(0.0);
+        self.robot_idx = 0;
+        for c in &mut self.combs_l { c.buf.fill(0.0); c.lp = 0.0; c.idx = 0; }
+        for c in &mut self.combs_r { c.buf.fill(0.0); c.lp = 0.0; c.idx = 0; }
+        for a in &mut self.ap_l { a.buf.fill(0.0); a.idx = 0; }
+        for a in &mut self.ap_r { a.buf.fill(0.0); a.idx = 0; }
+    }
+
+    fn reset_disabled(&mut self, prev: &VoiceDspParams, next: &VoiceDspParams) {
+        if prev.autotune && !next.autotune { self.autotune.reset(); }
+        if prev.pitch_shift && !next.pitch_shift { self.pitch.reset(); }
+        if prev.robot && !next.robot {
+            self.robot_comb_l.fill(0.0);
+            self.robot_comb_r.fill(0.0);
+            self.robot_idx = 0;
+        }
+        if prev.chorus && !next.chorus { self.chorus.reset(); }
+        if prev.flanger && !next.flanger { self.flanger.reset(); }
+        if prev.reverb && !next.reverb {
+            for c in &mut self.combs_l { c.buf.fill(0.0); c.lp = 0.0; c.idx = 0; }
+            for c in &mut self.combs_r { c.buf.fill(0.0); c.lp = 0.0; c.idx = 0; }
+            for a in &mut self.ap_l { a.buf.fill(0.0); a.idx = 0; }
+            for a in &mut self.ap_r { a.buf.fill(0.0); a.idx = 0; }
         }
     }
 
@@ -2067,6 +2148,21 @@ impl VoiceDspChain {
     }
 
     pub fn set_params(&mut self, next: VoiceDspParams) {
+        let prev = self.params;
+        if (!prev.bypassed && next.bypassed) || (prev.bypassed && !next.bypassed) {
+            self.denoiser.reset();
+            self.fun_fx.reset_all();
+            self.ping_pong.reset();
+            self.comp_gr_db = 0.0;
+        } else {
+            if prev.denoise_enabled && !next.denoise_enabled {
+                self.denoiser.reset();
+            }
+            if prev.ping_pong_enabled && !next.ping_pong_enabled {
+                self.ping_pong.reset();
+            }
+            self.fun_fx.reset_disabled(&prev, &next);
+        }
         let hp_dirty = (self.params.high_pass_hz - next.high_pass_hz).abs() > 0.5;
         let xy_dirty = (self.params.tone_x - next.tone_x).abs() > 0.005
             || (self.params.tone_y - next.tone_y).abs() > 0.005;
@@ -2546,5 +2642,73 @@ mod tests {
         assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
         let bounce_energy: f32 = l[5700..6600].iter().map(|x| x * x).sum();
         assert!(bounce_energy > 0.01, "expected ping-pong echo bounce, got energy={bounce_energy}");
+    }
+
+    #[test]
+    fn disabled_pitch_legacy_radio_and_master_bypass_are_strictly_dry() {
+        // 1. pitch_shift=false with stale pitch_semitones=24.0 must NEVER run PitchEngine!
+        let mut s = lumo_core::config::VoiceDspSettings::clean_studio();
+        s.high_pass = false;
+        s.gate_on = false;
+        s.denoise_on = false;
+        s.deesser_on = false;
+        s.compressor_on = false;
+        s.eq_on = false;
+        s.fun_fx.pitch_shift = false;
+        s.pitch_semitones = 24.0;
+        // 2. Hidden legacy VoiceFx::Radio must NEVER bleed when all Fun FX toggles are OFF!
+        s.fx = lumo_core::config::VoiceFx::Radio;
+        s.fx_mix = 1.0;
+
+        let p = VoiceDspParams::from_core(&s, 0.0);
+        assert!(!p.pitch_shift, "stale pitch_semitones must never enable PitchShift");
+        assert_eq!(p.fx_mode, VoiceFxMode::Studio, "legacy fx must stay Studio");
+        assert_eq!(p.fx_mix, 0.0, "legacy fx_mix must stay 0.0");
+
+        let sr = 48_000.0;
+        let mut chain = VoiceDspChain::new(sr);
+        chain.set_params(p);
+        let dry: Vec<f32> = (0..1024).map(|i| (TAU * 330.0 * i as f32 / sr).sin() * 0.25).collect();
+        let (mut l, mut r) = (dry.clone(), dry.clone());
+        chain.process_block(&mut l, &mut r);
+        let max_err = l.iter().zip(&dry).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-5, "disabled FX must pass signal dry, max_err={max_err}");
+
+        // 3. Master bypass (fx_enabled = false) passes signal through bit-identically!
+        let mut bp = VoiceDspParams::clean_studio();
+        bp.bypassed = true;
+        bp.ear_destroyer = true;
+        bp.reverb = true;
+        bp.chorus = true;
+        chain.set_params(bp);
+        let (mut l2, mut r2) = (dry.clone(), dry.clone());
+        chain.process_block(&mut l2, &mut r2);
+        assert_eq!(l2, dry);
+        assert_eq!(r2, dry);
+
+        // 4. Toggling Reverb/Chorus/Ping-Pong/Pitch OFF flushes delay buffers (zero bleed into silence)!
+        let mut wet = VoiceDspParams::from_core(&s, 0.0);
+        wet.reverb = true;
+        wet.reverb_mix = 0.9;
+        wet.chorus = true;
+        wet.chorus_mix = 0.9;
+        wet.ping_pong_enabled = true;
+        wet.ping_pong_mix = 0.9;
+        wet.pitch_shift = true;
+        wet.pitch_semitones = 7.0;
+        chain.set_params(wet);
+        let (mut wl, mut wr) = (dry.clone(), dry.clone());
+        chain.process_block(&mut wl, &mut wr);
+
+        wet.reverb = false;
+        wet.chorus = false;
+        wet.ping_pong_enabled = false;
+        wet.pitch_shift = false;
+        chain.set_params(wet);
+        let mut sil_l = vec![0.0; 1024];
+        let mut sil_r = vec![0.0; 1024];
+        chain.process_block(&mut sil_l, &mut sil_r);
+        let bleed = sil_l.iter().chain(&sil_r).map(|x| x.abs()).fold(0.0_f32, f32::max);
+        assert!(bleed < 1e-6, "turning FX OFF must flush delay buffers with zero bleed, got {bleed}");
     }
 }

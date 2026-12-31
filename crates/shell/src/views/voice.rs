@@ -58,7 +58,6 @@ fn any_fx_active(d: &VoiceDspSettings) -> bool {
         || d.eq_on
         || d.ping_pong_on
         || d.fun_fx.any_active()
-        || d.pitch_semitones.abs() > 0.05
 }
 
 fn active_preset_name(st: &State) -> &str {
@@ -109,7 +108,7 @@ pub fn draw(ui: &mut Ui) {
 fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     let st = ui.st;
     let live_on = st.cfg.voice.enabled;
-    let fx_on = any_fx_active(&st.cfg.voice.dsp);
+    let fx_on = st.cfg.voice.fx_enabled && any_fx_active(&st.cfg.voice.dsp);
 
     // Header: optional `<` Back + calm `g::VOICE_MIXER` + bold `Voice Mixer` + tight balanced `FX` pill + Power toggle.
     let mut head = a.cut_top(34.0);
@@ -169,9 +168,9 @@ fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
 
 fn draw_fx_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     let st = ui.st;
-    let live_on = st.cfg.voice.enabled;
+    let fx_master = st.cfg.voice.fx_enabled;
 
-    // Header: `<` Back (returns to Mixer) + bold "Voice FX" + active preset chip + Power toggle.
+    // Header: `<` Back (returns to Mixer) + bold "Voice FX" + active preset chip + Master FX bypass toggle.
     let mut head = a.cut_top(34.0);
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
@@ -183,8 +182,8 @@ fn draw_fx_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     head.cut_left(10.0);
 
     let pwr_r = head.cut_right(44.0).center(42.0, 24.0);
-    ui.p.toggle_switch(pwr_r, live_on, &c, true);
-    ui.spot(pwr_r, tr("Voice Mixer"), 12.0, Act::VoiceTogglePower).role = Role::Toggle(live_on);
+    ui.p.toggle_switch(pwr_r, fx_master, &c, true);
+    ui.spot(pwr_r, tr("Voice FX"), 12.0, Act::VoiceToggleFxMaster).role = Role::Toggle(fx_master);
     head.cut_right(8.0);
 
     let pname = active_preset_name(st);
@@ -1235,7 +1234,7 @@ fn draw_effects_tab(ui: &mut Ui) {
     draw_fx_card_header(ui, &mut pi, Some(g::EFFECTS_WAND), tr("Ping-Pong"), "", d.ping_pong_on, dsp_act(|s| s.ping_pong_on ^= true));
     pi.cut_top(6.0);
     draw_compact_slider_row(ui, &mut pi, tr("Time"), &format!("{:.0} ms", d.ping_pong_time_ms), norm(d.ping_pong_time_ms, 60.0, 800.0), Slide::VoicePingTimeMs);
-    draw_compact_slider_row(ui, &mut pi, tr("Feedback"), &format!("{}%", (d.ping_pong_feedback * 100.0).round() as i32), norm(d.ping_pong_feedback, 0.0, 0.85), Slide::VoicePingFeedback);
+    draw_compact_slider_row(ui, &mut pi, tr("Feedback"), &format!("{}%", (d.ping_pong_feedback * 100.0).round() as i32), norm(d.ping_pong_feedback, 0.0, 0.92), Slide::VoicePingFeedback);
     draw_compact_slider_row(ui, &mut pi, tr("Mix"), &format!("{}%", (d.ping_pong_mix * 100.0).round() as i32), d.ping_pong_mix.clamp(0.0, 1.0), Slide::VoicePingMix);
 }
 
