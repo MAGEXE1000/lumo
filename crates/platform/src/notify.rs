@@ -41,6 +41,39 @@ pub enum Cmd {
     Clear,
 }
 
+/// Returns `true` for empty, whitespace-only, or hidden system/progress shell ghosts that should
+/// never inflate notification counts or appear as blank cards in Lumo.
+pub fn is_ghost_notification(n: &Note) -> bool {
+    let title = n.title.trim();
+    let body = n.body.trim();
+    if title.is_empty() && body.is_empty() {
+        return true;
+    }
+    let aumid = n.aumid.trim().to_ascii_lowercase();
+    let app = n.app.trim().to_ascii_lowercase();
+    // Filter silent Windows system/progress shells that leave headless toast records in wpndatabase.
+    if title.is_empty()
+        && body.chars().all(|c| c.is_ascii_digit() || matches!(c, '%' | '.' | ' ' | '-' | '/'))
+    {
+        return true;
+    }
+    if (aumid.contains("windows.systemtoast.bgtask")
+        || aumid.contains("windows.systemtoast.printnotification")
+        || aumid.contains("microsoft.windows.shellexperiencehost"))
+        && body.is_empty()
+        && (title.is_empty() || title.eq_ignore_ascii_case(&app))
+    {
+        return true;
+    }
+    false
+}
+
+/// Filter a notification slice in-place, removing ghost/empty entries and duplicate IDs.
+pub fn filter_visible_notes(notes: &mut Vec<Note>) {
+    let mut seen_ids = HashSet::with_capacity(notes.len());
+    notes.retain(|n| !is_ghost_notification(n) && seen_ids.insert(n.id));
+}
+
 /// The list that Windows itself keeps.
 fn database() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
@@ -349,7 +382,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 vec![]
             };
             forced = false;
-            now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
+            filter_visible_notes(&mut now);
             // Leave out every dismissed/cleared notification by ID AND content signature!
             gone.filter(&mut now);
             now.sort_by_key(|n| std::cmp::Reverse(n.at));
@@ -733,6 +766,29 @@ mod tests {
             face: None,
             link: None,
         }
+    }
+
+    #[test]
+    fn ghost_notification_filter_strips_empty_and_progress_shells() {
+        let mut list = vec![
+            note(1, "   ", "", 100),
+            note(2, "", "45%", 101),
+            Note {
+                id: 3,
+                app: "Shell".into(),
+                aumid: "Windows.SystemToast.BgTask".into(),
+                title: "".into(),
+                body: "".into(),
+                at: 102,
+                face: None,
+                link: None,
+            },
+            note(4, "Maya", "Hey!", 103),
+            note(4, "Maya", "Duplicate ID", 104),
+        ];
+        filter_visible_notes(&mut list);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, 4);
     }
 
     #[test]

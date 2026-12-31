@@ -521,6 +521,25 @@ impl App {
 
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
+        if self.st.voice_ptt_capturing {
+            let vk = match button {
+                Button::Middle => Some(0x04_u32),
+                Button::X1 => Some(0x05_u32),
+                Button::X2 => Some(0x06_u32),
+                _ => None,
+            };
+            if let Some(vk) = vk {
+                self.st.voice_ptt_capturing = false;
+                self.st.cfg.voice.ptt_vk = vk;
+                self.push_voice_live();
+                self.save_voice_debounced();
+                self.dirty |= topic::VIEW;
+                return;
+            }
+        }
+        if matches!(button, Button::X1 | Button::X2) {
+            return;
+        }
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
             win::capture(None);
@@ -667,6 +686,7 @@ impl App {
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
                         _ => {}
                     },
+                    Button::X1 | Button::X2 => {}
                 }
             }
             Grab::Press { slot, place, .. } => {
@@ -769,6 +789,18 @@ impl App {
     }
 
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32, y: f32) {
+        if matches!(s, Slide::VoiceTonePad) {
+            let pad = 8.0_f32.min(r.w * 0.15).min(r.h * 0.15);
+            let nx = ((x - (r.x + pad)) / (r.w - 2.0 * pad).max(1.0)).clamp(0.0, 1.0);
+            let ny = 1.0 - ((y - (r.y + pad)) / (r.h - 2.0 * pad).max(1.0)).clamp(0.0, 1.0);
+            let tx = (nx * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let ty = ny.clamp(0.0, 1.0);
+            self.edit_voice_dsp(|d| {
+                d.tone_x = tx;
+                d.tone_y = ty;
+            });
+            return;
+        }
         // Support both vertical fader sliders (e.g. Voice Mixer mic fader: UP = 1.0, DOWN = 0.0)
         // and horizontal sliders seamlessly based on the spot's own rect aspect ratio!
         let v = if r.h > r.w * 1.35 {
@@ -864,7 +896,25 @@ impl App {
             Slide::VoicePingFeedback => self.edit_voice_dsp(|d| d.ping_pong_feedback = v * 0.85),
             Slide::VoicePingMix => self.edit_voice_dsp(|d| d.ping_pong_mix = v),
             Slide::VoiceFxMix => self.edit_voice_dsp(|d| d.fx_mix = v),
-            Slide::VoicePitch => self.edit_voice_dsp(|d| d.pitch_semitones = -12.0 + v * 24.0),
+            Slide::VoicePitch => self.edit_voice_dsp(|d| {
+                let s = -12.0 + v * 24.0;
+                d.pitch_semitones = s;
+                d.fun_fx.pitch_semitones = s;
+            }),
+            Slide::VoiceTonePad => {}
+            Slide::VoiceGateHoldMs => self.edit_voice_dsp(|d| d.gate_hold_ms = 5.0 + v * 395.0),
+            Slide::VoiceGateReleaseMs => self.edit_voice_dsp(|d| d.gate_release_ms = 20.0 + v * 580.0),
+            Slide::VoiceAiNoiseStrength => self.edit_voice_dsp(|d| {
+                d.ai_noise_strength = v;
+                d.denoise_strength = v;
+            }),
+            Slide::VoiceEarDestroyerAmt => self.edit_voice_dsp(|d| d.fun_fx.ear_destroyer_amt = v),
+            Slide::VoiceAutotuneSpeed => self.edit_voice_dsp(|d| d.fun_fx.autotune_speed = v),
+            Slide::VoiceRobotFreq => self.edit_voice_dsp(|d| d.fun_fx.robot_freq = 60.0 + v * 340.0),
+            Slide::VoiceRobotMix => self.edit_voice_dsp(|d| d.fun_fx.robot_mix = v),
+            Slide::VoiceMegaphoneDrive => self.edit_voice_dsp(|d| d.fun_fx.megaphone_drive = v),
+            Slide::VoiceReverbSize => self.edit_voice_dsp(|d| d.fun_fx.reverb_size = v),
+            Slide::VoiceReverbMix => self.edit_voice_dsp(|d| d.fun_fx.reverb_mix = v),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -1462,6 +1512,17 @@ impl App {
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
         self.key_used = false;
+        if self.st.voice_ptt_capturing {
+            self.st.voice_ptt_capturing = false;
+            if k != VK_ESCAPE && k.0 != 0 && k.0 <= 0xFE {
+                self.st.cfg.voice.ptt_vk = k.0 as u32;
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            self.dirty |= topic::VIEW;
+            self.key_used = true;
+            return;
+        }
         if self.composing() {
             return;
         }

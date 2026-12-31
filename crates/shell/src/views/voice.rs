@@ -1,24 +1,29 @@
 //! Clean, calm Coda Voice Mixer (`What::Voice` — Design Law compliant):
 //! - **Screen 1 (`VoicePage::Mixer`)** with GPU-sliding + swipeable **`Input` | `Outputs`** deck:
-//!   - **Input**: Microphone selector, compact deletable preset strip, calm 2-column studio mixer
-//!     (tall vertical Mic Volume fader with embedded live level meter on the left; understated
-//!     `A1 Monitor`, `A2`, `B1 Virtual`, `B2` bus buttons + compact `Mute`/`Mono` & `Pan` on the right).
-//!   - **Outputs**: Clean `A1`, `B1`, `A2`, `B2` output pickers (with `Monitor Gain` when `send_a1`
-//!     is active and `Install virtual cable` only when absent) + compact 1-App Audio Routing.
-//! - **Screen 2 (`VoicePage::Fx`)**: Calm obsidian cards with subtle neutral `c.line` hairlines
-//!   (ZERO neon outlines!), GPU-sliding `Dynamics | Tone | Effects` tabs, fully scrollable.
+//!   - **Input**: Microphone selector, compact **Inverted-T (`⊥`) Tone / Color XY Pad** (`Warm ↔ Bright`,
+//!     vertical `Color`), calm 2-column studio mixer (tall vertical Mic Volume fader with embedded
+//!     live level pulse on the left; `A1 Monitor`, `A2`, `B1 Virtual`, `B2` bus buttons on the right),
+//!     compact **Push-to-Talk (PTT)** row (toggle + key/mouse button capture pill with live emerald glow),
+//!     and deletable Presets strip at the bottom.
+//!   - **Outputs**: Clean `A1`, `B1`, `A2`, `B2` output pickers + compact 1-App Audio Routing.
+//! - **Screen 2 (`VoicePage::Fx`)**: Top Presets strip + GPU-gliding `Dynamics | Tone | Fun FX` tabs,
+//!   calm obsidian cards with subtle neutral `c.line` hairlines, crisp `ui.section_break(y)` gaps,
+//!   upgraded Gate/AI Denoise/Compressor + independent Fun FX (Ear Destroyer, Autotune, Pitch,
+//!   Robot, Megaphone, Cave Reverb, Ping-Pong).
 use super::ai::fit_line;
 use crate::state::*;
 use crate::ui::*;
-use lumo_compose::Align;
-use lumo_core::config::{VoiceDspSettings, VoiceFx};
+use lumo_core::config::VoiceDspSettings;
 use lumo_core::i18n::tr;
 use lumo_core::{rect, Rect};
 use std::rc::Rc;
 
 const W: f32 = 420.0;
-const H: f32 = 500.0;
+const H: f32 = 564.0;
 const PAD: f32 = 16.0;
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const SCALE_LABELS: [&str; 3] = ["Chrom", "Maj", "Min"];
 
 pub fn size(_st: &State, ctx: Ctx) -> (f32, f32) {
     (W.min(ctx.w - 24.0), H.min(ctx.h - 44.0))
@@ -36,7 +41,7 @@ fn tab_label(t: VoiceTab) -> &'static str {
     match t {
         VoiceTab::Dynamics => tr("Dynamics"),
         VoiceTab::Tone => tr("Tone"),
-        VoiceTab::Effects => tr("Effects"),
+        VoiceTab::Effects => tr("Fun FX"),
     }
 }
 
@@ -46,11 +51,13 @@ fn any_fx_active(d: &VoiceDspSettings) -> bool {
         || d.deesser_on
         || d.compressor_on
         || d.voice_tone_on
+        || d.tone_x.abs() > 0.04
+        || d.tone_y > 0.04
         || d.air_exciter_on
         || d.sub_bass_on
         || d.eq_on
         || d.ping_pong_on
-        || d.fx != VoiceFx::Studio
+        || d.fun_fx.any_active()
         || d.pitch_semitones.abs() > 0.05
 }
 
@@ -61,6 +68,28 @@ fn active_preset_name(st: &State) -> &str {
         .iter()
         .find(|p| p.id == st.cfg.voice.active_preset)
         .map_or(tr("Custom"), |p| p.name.as_str())
+}
+
+fn vk_key_label(vk: u32) -> String {
+    match vk {
+        0x04 => "Mouse3".into(),
+        0x05 => "Mouse4".into(),
+        0x06 => "Mouse5".into(),
+        0x08 => "Bksp".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x10 | 0xA0 | 0xA1 => "Shift".into(),
+        0x11 | 0xA2 | 0xA3 => "Ctrl".into(),
+        0x12 | 0xA4 | 0xA5 => "Alt".into(),
+        0x14 => "Caps".into(),
+        0x20 => "Space".into(),
+        0xC0 => "`".into(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        _ => format!("K{:02X}", vk & 0xFF),
+    }
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -84,6 +113,7 @@ fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
 
     // Header: optional `<` Back + calm `g::VOICE_MIXER` + bold `Voice Mixer` + tight balanced `FX` pill + Power toggle.
     let mut head = a.cut_top(34.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
     if st.can_go_back() {
@@ -105,7 +135,7 @@ fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     // Tight, symmetrically padded `FX` pill (zero awkward trailing whitespace!).
     let fx_lbl = tr("FX");
     let fx_text_w = ui.p.measure(fx_lbl, 11.8, 700).ceil();
-    let fx_inner_w = 6.0 + 6.0 + fx_text_w; // dot (6) + gap (6) + text
+    let fx_inner_w = 6.0 + 6.0 + fx_text_w;
     let fx_w = (fx_inner_w + 22.0).max(52.0);
     let fx_r = head.cut_right(fx_w).center(fx_w, 28.0);
     ui.p.fill(fx_r, 14.0, c.card);
@@ -115,11 +145,10 @@ fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     ui.p.circle(dot_slot.cx(), dot_slot.cy(), 3.0, if fx_on { c.good } else { c.faint });
     fx_in.cut_left(6.0);
     ui.text(fx_lbl, fx_in, 11.8, 700, c.text);
-    ui.spot(fx_r, tr("Voice FX"), 14.0, Act::VoiceSetPage(VoicePage::Fx))
-        .tip = Some(tr("Voice FX").into());
+    ui.spot(fx_r, tr("Voice FX"), 14.0, Act::VoiceSetPage(VoicePage::Fx)).tip = Some(tr("Voice FX").into());
     head.cut_right(8.0);
 
-    ui.enter_heading("voice:hdr:title", tr("Voice Mixer"), head, 17.5, 800, c.text, Align::Left);
+    ui.text(tr("Voice Mixer"), head, 17.5, 800, c.text);
 
     // GPU-sliding `Input` | `Outputs` segmented deck switcher (also swipeable left/right!).
     let slides = [
@@ -127,6 +156,7 @@ fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
         (tr("Outputs").to_string(), st.voice.mixer_slide == VoiceMixerSlide::Outputs, Act::VoiceSetMixerSlide(VoiceMixerSlide::Outputs)),
     ];
     ui.segments(a.cut_top(32.0), &slides);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
     if let Some(err) = &st.voice.error {
@@ -143,6 +173,7 @@ fn draw_fx_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
 
     // Header: `<` Back (returns to Mixer) + bold "Voice FX" + active preset chip + Power toggle.
     let mut head = a.cut_top(34.0);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
     let back = head.cut_left(32.0).center(30.0, 30.0);
@@ -164,14 +195,18 @@ fn draw_fx_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     ui.center(&fit_line(ui, pname, pr.w - 10.0, 11.2, 700), pr.inset(5.0, 0.0), 11.2, 700, c.dim);
     head.cut_right(8.0);
 
-    ui.enter_heading("voice:fx:title", tr("Voice FX"), head, 17.5, 800, c.text, Align::Left);
+    ui.text(tr("Voice FX"), head, 17.5, 800, c.text);
 
-    // Smooth GPU sliding segmented tabs (`Dynamics` | `Tone` | `Effects`).
+    // Top Presets strip right in FX chrome so presets are always 1 click away!
+    draw_preset_strip(ui, a);
+
+    // Smooth GPU sliding segmented tabs (`Dynamics` | `Tone` | `Fun FX`).
     let tabs: Vec<(String, bool, Act)> = VoiceTab::ALL
         .iter()
         .map(|&t| (tab_label(t).to_string(), st.voice.section == t, Act::VoiceSetTab(t)))
         .collect();
     ui.segments(a.cut_top(34.0), &tabs);
+    ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 }
 
@@ -247,7 +282,8 @@ fn body_height(st: &State) -> f32 {
         VoicePage::Mixer => match st.voice.mixer_slide {
             VoiceMixerSlide::Input => {
                 let form_h = if st.voice.creating_preset { 42.0 } else { 0.0 };
-                34.0 + 10.0 + 278.0 + 12.0 + 28.0 + form_h + 8.0
+                // Mic bar (34+8) + Inverted-T Tone XY Pad (72+8) + Studio Mixer Card (224+8) + PTT card (46+10) + Presets (36) + pad
+                34.0 + 8.0 + 72.0 + 8.0 + 224.0 + 8.0 + 46.0 + 10.0 + 36.0 + form_h + 8.0
             }
             VoiceMixerSlide::Outputs => {
                 let has_virtual = st.voice.devices.iter().any(|d| !d.is_input && d.is_virtual);
@@ -263,9 +299,12 @@ fn body_height(st: &State) -> f32 {
             }
         },
         VoicePage::Fx => match st.voice.section {
-            VoiceTab::Dynamics => 3.0 * 80.0 + 196.0 + 3.0 * 8.0 + 14.0,
-            VoiceTab::Tone => 146.0 + 3.0 * 196.0 + 3.0 * 8.0 + 14.0,
-            VoiceTab::Effects => 196.0 + 116.0 + 128.0 + 2.0 * 8.0 + 14.0,
+            // Gate (154) + AI Denoise (84) + De-Esser (80) + Compressor (242) + gaps
+            VoiceTab::Dynamics => 154.0 + 84.0 + 80.0 + 242.0 + 3.0 * 8.0 + 14.0,
+            // 3-Band EQ (196) + Voice Tone (146) + Air Exciter (196) + Sub-Bass (196) + gaps
+            VoiceTab::Tone => 196.0 + 146.0 + 196.0 + 196.0 + 3.0 * 8.0 + 14.0,
+            // Ear Destroyer (88) + Autotune (160) + Pitch (88) + Robot (136) + Megaphone (88) + Cave Reverb (136) + Ping-Pong (188) + gaps
+            VoiceTab::Effects => 88.0 + 160.0 + 88.0 + 136.0 + 88.0 + 136.0 + 188.0 + 6.0 * 8.0 + 16.0,
         },
     }
 }
@@ -333,10 +372,129 @@ fn resolved_device_name<'a>(
     (tr("Default device").to_string(), false)
 }
 
-/// Slide 1 (`VoiceMixerSlide::Input`): calm studio microphone selector, unified refined vertical
-/// Mic Volume fader with translucent live input-level pulse on the left, calm uncluttered bus sends
-/// (`A1 Monitor`, `A2 Output 2`, `B1 Virtual Mic`, `B2 Virtual 2`) vertically balanced on the right,
-/// and the compact deletable Presets strip cleanly at the bottom.
+/// Inverted-T (`⊥`) Tone / Color XY Pad (`tone_x: -1..1`, `tone_y: 0..1`).
+/// Draggable via `Act::Slide(Slide::VoiceTonePad)`; right-click or Reset chip returns to `(0, 0)`.
+fn draw_tone_xy_pad(ui: &mut Ui, card: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let tx = st.cfg.voice.dsp.tone_x.clamp(-1.0, 1.0);
+    let ty = st.cfg.voice.dsp.tone_y.clamp(0.0, 1.0);
+    let active = tx.abs() > 0.03 || ty > 0.03;
+
+    ui.card(card);
+    ui.p.stroke(card, c.card_radius, 1.0, c.line);
+
+    let pad = card.inset(14.0, 10.0);
+    // Emit the 2D pad spot FIRST so a tiny Reset chip (when active) sits cleanly above via `.rposition`.
+    let s = ui.spot(card, tr("Voice Tone"), c.card_radius, Act::Slide(Slide::VoiceTonePad));
+    s.role = Role::Slider;
+    s.glow = None;
+    s.alt = Act::VoiceTonePadReset;
+    s.value = ((tx + 1.0) * 0.5).clamp(0.0, 1.0);
+    s.tip = Some(format!("{} ↔ {} · {}", tr("Warm"), tr("Bright"), tr("Color")));
+
+    // Subtle Inverted-T (`⊥`) hairline axes: horizontal baseline at bottom + vertical center stem up to `Color`.
+    let base_y = pad.bottom() - 10.0;
+    let stem_top = pad.y + 13.0;
+    let cx = pad.cx();
+    let x_lo = pad.x + 42.0;
+    let x_hi = pad.right() - 46.0;
+    let axis_col = c.text.alpha(if c.dark { 0.16 } else { 0.18 });
+
+    // Horizontal base bar (`Warm` <-> `Bright`)
+    ui.p.fill(rect(x_lo, base_y - 0.75, (x_hi - x_lo).max(20.0), 1.5), 0.75, axis_col);
+    // Vertical center stem (`Color`)
+    ui.p.fill(rect(cx - 0.75, stem_top, 1.5, (base_y - stem_top).max(12.0)), 0.75, axis_col);
+    // Origin tick dot
+    ui.p.circle(cx, base_y, 2.5, c.faint.alpha(0.55));
+
+    // Axis labels (concise, generous width, zero overflow in EN/ES/DE).
+    ui.center(tr("Color"), rect(cx - 56.0, pad.y - 2.0, 112.0, 14.0), 10.2, 700, if ty > 0.08 { c.accent } else { c.faint });
+    ui.text(tr("Warm"), rect(pad.x, base_y - 8.0, 40.0, 16.0), 10.2, 600, if tx < -0.08 { c.warn } else { c.faint });
+    ui.right(tr("Bright"), rect(pad.right() - 44.0, base_y - 8.0, 44.0, 16.0), 10.2, 600, if tx > 0.08 { c.accent } else { c.faint });
+
+    // Draggable luminous dot positioned at `(tx, ty)` mapped across the pad interior.
+    let dot_x = x_lo + ((tx + 1.0) * 0.5) * (x_hi - x_lo).max(20.0);
+    let dot_y = base_y - ty * (base_y - stem_top).max(12.0);
+    let halo_col = if tx < -0.15 {
+        c.warn
+    } else if tx > 0.15 || ty > 0.15 {
+        c.accent
+    } else {
+        c.text
+    };
+    if active {
+        ui.p.circle(dot_x, dot_y, 12.0, halo_col.alpha(if c.dark { 0.22 } else { 0.16 }));
+    } else {
+        ui.p.circle(dot_x, dot_y, 9.0, c.text.alpha(if c.dark { 0.10 } else { 0.08 }));
+    }
+    let dot_fill = if c.dark { lumo_core::color::Color::WHITE } else { lumo_core::color::rgb(0x141418) };
+    ui.p.circle(dot_x, dot_y, 5.5, dot_fill);
+    ui.p.stroke(rect(dot_x - 5.5, dot_y - 5.5, 11.0, 11.0), 5.5, 1.2, if active { halo_col } else { c.line });
+
+    // Subtle right-corner Reset icon when moved off origin.
+    if active {
+        let rr = rect(card.right() - 28.0, card.y + 6.0, 22.0, 22.0);
+        ui.p.circle(rr.cx(), rr.cy(), 10.0, c.well);
+        ui.p.icon(g::REFRESH, rr, 10.5, c.dim);
+        ui.spot(rr, tr("Reset"), 10.0, Act::VoiceTonePadReset).tip = Some(tr("Reset").into());
+    }
+}
+
+/// Compact Push-to-Talk (PTT) strip on the Input page: toggle + key capture pill with live emerald glow.
+fn draw_ptt_row(ui: &mut Ui, card: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let enabled = st.cfg.voice.ptt_enabled;
+    let capturing = st.voice_ptt_capturing;
+    let live = enabled && st.voice_ptt_active;
+
+    ui.card(card);
+    ui.p.stroke(card, c.card_radius, 1.0, if live { c.good.alpha(0.55) } else { c.line });
+    let mut inner = card.inset(12.0, 0.0);
+
+    // Toggle switch right
+    let tog = inner.cut_right(42.0).center(40.0, 22.0);
+    ui.p.toggle_switch(tog, enabled, &c, true);
+    ui.spot(tog, tr("Push to talk"), 11.0, Act::VoicePttToggle).role = Role::Toggle(enabled);
+    inner.cut_right(8.0);
+
+    // Clickable key capture pill (`V` / `Mouse4` / `Press key...`)
+    let key_txt = if capturing {
+        tr("Press key...").to_string()
+    } else {
+        vk_key_label(st.cfg.voice.ptt_vk)
+    };
+    let kw = (ui.p.measure(&key_txt, 11.4, 700).ceil() + 24.0).clamp(52.0, 124.0);
+    let kr = inner.cut_right(kw).center(kw, 26.0);
+    let kbg = if capturing {
+        c.accent.alpha(if c.dark { 0.22 } else { 0.14 })
+    } else if live {
+        c.good.alpha(if c.dark { 0.24 } else { 0.16 })
+    } else {
+        c.well
+    };
+    let kfg = if capturing {
+        c.accent
+    } else if live {
+        c.good
+    } else if enabled {
+        c.text
+    } else {
+        c.dim
+    };
+    ui.p.fill(kr, 13.0, kbg);
+    ui.p.stroke(kr, 13.0, 1.0, if capturing { c.accent } else if live { c.good } else { c.line });
+    ui.center(&fit_line(ui, &key_txt, kr.w - 10.0, 11.4, 700), kr.inset(5.0, 0.0), 11.4, 700, kfg);
+    ui.spot(kr, tr("Hold key"), 13.0, Act::VoicePttCaptureStart).tip = Some(tr("Hold key").into());
+    inner.cut_right(8.0);
+
+    // Left icon + title
+    ui.p.icon(g::PTT, inner.cut_left(18.0), 15.0, if live { c.good } else if enabled { c.text } else { c.dim });
+    inner.cut_left(8.0);
+    ui.text(&fit_line(ui, tr("Push to talk"), inner.w, 12.6, 700), inner, 12.6, 700, if enabled { c.text } else { c.dim });
+}
+
+/// Slide 1 (`VoiceMixerSlide::Input`): Mic selector, Inverted-T Tone XY Pad, calm 2-column studio mixer,
+/// compact Push-to-Talk row, and deletable Presets strip at the bottom.
 fn draw_input_slide(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
@@ -347,8 +505,8 @@ fn draw_input_slide(ui: &mut Ui) {
 
     // 1. Microphone dropdown + Refresh circle.
     let mut in_bar = a.cut_top(34.0);
-    ui.section_break(a.y + 5.0);
-    a.cut_top(10.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
     let ref_r = in_bar.cut_right(32.0).center(30.0, 30.0);
     ui.p.circle(ref_r.cx(), ref_r.cy(), 15.0, c.card);
     ui.p.icon(g::REFRESH, ref_r, 14.0, c.dim);
@@ -371,13 +529,19 @@ fn draw_input_slide(ui: &mut Ui) {
     }
     ui.text(&fit_line(ui, &in_name, ir.w, 12.4, 600), ir, 12.4, 600, c.text);
 
-    // 2. Calm 2-column studio mixer card (vertical fader on left, ONLY the 4 bus buttons on right).
-    let card = a.cut_top(278.0);
-    ui.section_break(a.y + 6.0);
-    a.cut_top(12.0);
+    // 2. Compact Inverted-T (`⊥`) Tone / Color XY Pad directly under the Input device selector.
+    let pad_card = a.cut_top(72.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_tone_xy_pad(ui, pad_card);
+
+    // 3. Calm 2-column studio mixer card (vertical fader on left, 4 bus buttons on right).
+    let card = a.cut_top(224.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
     ui.card(card);
     ui.p.stroke(card, c.card_radius, 1.0, c.line);
-    let mut inner = card.inset(16.0, 16.0);
+    let mut inner = card.inset(16.0, 14.0);
 
     // LEFT COLUMN: Refined vertical Mic Volume fader (`+dB` on top, clean breathing room below).
     let mut left = inner.cut_left(104.0);
@@ -385,8 +549,8 @@ fn draw_input_slide(ui: &mut Ui) {
 
     let gain_txt = format!("{:+.1} dB", v.input_gain_db);
     ui.center(&gain_txt, left.cut_top(20.0), 12.8, 700, c.text);
-    left.cut_top(10.0);
-    left.cut_bottom(6.0);
+    left.cut_top(8.0);
+    left.cut_bottom(4.0);
 
     let fader_w = 28.0;
     let fader_rad = fader_w * 0.5;
@@ -394,18 +558,15 @@ fn draw_input_slide(ui: &mut Ui) {
     let gain_norm = norm(v.input_gain_db, -24.0, 18.0);
     let in_level = if active { db_to_frac(m.in_db) } else { 0.0 };
 
-    // Ultra-subtle dim side tick marks beside the pill track.
     for t in [0.16_f32, 0.38, 0.60, 0.82] {
         let ty = fader_r.bottom() - fader_r.h * t;
         ui.p.fill(rect(fader_r.x - 8.0, ty - 0.5, 4.0, 1.0), 0.5, c.faint.alpha(0.38));
         ui.p.fill(rect(fader_r.right() + 4.0, ty - 0.5, 4.0, 1.0), 0.5, c.faint.alpha(0.38));
     }
 
-    // Unified glass pill track (`c.track` well + hairline border).
     ui.p.fill(fader_r, fader_rad, c.track);
     ui.p.stroke(fader_r, fader_rad, 1.0, c.line);
 
-    // Subtle translucent live input-level pulse inside the track (reacting to `in_db`).
     let inner_well = fader_r.inset(2.0, 2.0);
     let inner_rad = (inner_well.w * 0.5).max(4.0);
     let pulse_h = (inner_well.h * in_level).clamp(0.0, inner_well.h);
@@ -415,12 +576,10 @@ fn draw_input_slide(ui: &mut Ui) {
         ui.p.fill(pulse_r, inner_rad, pulse_col.alpha(if c.dark { 0.22 } else { 0.16 }));
     }
 
-    // Smooth rounded accent volume fill rising from bottom up to `gain_norm`.
     let fill_h = (inner_well.h * gain_norm).clamp(inner_well.w, inner_well.h);
     let fill_r = rect(inner_well.x, inner_well.bottom() - fill_h, inner_well.w, fill_h);
     ui.p.fill(fill_r, inner_rad, c.accent.alpha(if c.dark { 0.88 } else { 0.85 }));
 
-    // Clean, refined tactile thumb handle seated right at the fader level.
     let thumb_y = (inner_well.bottom() - inner_well.h * gain_norm).clamp(inner_well.y + 8.0, inner_well.bottom() - 8.0);
     let thumb = rect(fader_r.cx() - 16.0, thumb_y - 7.0, 32.0, 14.0);
     let thumb_bg = if c.dark { lumo_core::color::Color::WHITE } else { lumo_core::color::rgb(0x18181b) };
@@ -434,7 +593,7 @@ fn draw_input_slide(ui: &mut Ui) {
     s.glow = None;
     s.value = gain_norm;
 
-    // RIGHT COLUMN: Calm, vertically balanced `Route to` + 4 compact bus buttons ONLY (no Pan/Mute/Mono).
+    // RIGHT COLUMN: Calm, vertically balanced `Route to` + 4 compact bus buttons.
     let mut right = inner;
     let buses: [(u8, &str, &str, bool, bool); 4] = [
         (0, "A1", tr("Monitor"), v.send_a1, active && m.bus_active[0]),
@@ -442,16 +601,16 @@ fn draw_input_slide(ui: &mut Ui) {
         (2, "B1", tr("Virtual Mic"), v.send_b1, active && m.bus_active[2]),
         (3, "B2", tr("Virtual 2"), v.send_b2, active && m.bus_active[3]),
     ];
-    let stack_h = 18.0 + 10.0 + 4.0 * 36.0 + 3.0 * 8.0;
+    let stack_h = 16.0 + 8.0 + 4.0 * 35.0 + 3.0 * 7.0;
     let top_pad = ((right.h - stack_h) * 0.5).max(0.0);
     right.cut_top(top_pad);
-    ui.text(tr("Route to"), right.cut_top(18.0), 11.4, 700, c.faint);
-    right.cut_top(10.0);
+    ui.text(tr("Route to"), right.cut_top(16.0), 11.4, 700, c.faint);
+    right.cut_top(8.0);
 
     for (idx, (bus_idx, tag, label, on, live_bus)) in buses.into_iter().enumerate() {
-        let btn = right.cut_top(36.0);
+        let btn = right.cut_top(35.0);
         if idx < 3 {
-            right.cut_top(8.0);
+            right.cut_top(7.0);
         }
         let bg = if on { c.raised } else { c.well };
         ui.p.fill(btn, 11.0, bg);
@@ -472,7 +631,13 @@ fn draw_input_slide(ui: &mut Ui) {
         ui.spot(btn, &format!("{tag} {label}"), 11.0, Act::VoiceToggleBus(bus_idx)).role = Role::Toggle(on);
     }
 
-    // 3. Compact deletable Presets strip cleanly at the BOTTOM below the main mixer card.
+    // 4. Compact Push-to-Talk (PTT) card.
+    let ptt_card = a.cut_top(46.0);
+    ui.section_break(a.y + 5.0);
+    a.cut_top(10.0);
+    draw_ptt_row(ui, ptt_card);
+
+    // 5. Compact deletable Presets strip cleanly at the bottom.
     draw_preset_strip(ui, &mut a);
 }
 
@@ -659,9 +824,30 @@ fn draw_fx_card_frame(ui: &Ui, r: Rect) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_fx_card_header(ui: &mut Ui, inner: &mut Rect, icon: Option<char>, title: &str, readout: &str, on: bool, toggle_act: Act) {
+    let c = ui.c;
+    let mut top = inner.cut_top(26.0);
+    let tog = top.cut_right(42.0).center(40.0, 22.0);
+    ui.p.toggle_switch(tog, on, &c, true);
+    ui.spot(tog, title, 11.0, toggle_act).role = Role::Toggle(on);
+    top.cut_right(8.0);
+    if !readout.is_empty() {
+        let rw = ui.p.measure(readout, 11.6, 700).ceil() + 6.0;
+        ui.right(readout, top.cut_right(rw), 11.6, 700, if on { c.text } else { c.dim });
+        top.cut_right(6.0);
+    }
+    if let Some(gl) = icon {
+        ui.p.icon(gl, top.cut_left(18.0), 14.5, if on { c.text } else { c.dim });
+        top.cut_left(7.0);
+    }
+    ui.text(&fit_line(ui, title, top.w, 13.2, 700), top, 13.2, 700, if on { c.text } else { c.dim });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_dsp_toggle_slider_card(
     ui: &mut Ui,
     r: Rect,
+    icon: Option<char>,
     title: &str,
     readout: &str,
     on: bool,
@@ -669,19 +855,9 @@ fn draw_dsp_toggle_slider_card(
     val_norm: f32,
     slide: Slide,
 ) {
-    let c = ui.c;
     draw_fx_card_frame(ui, r);
     let mut inner = r.inset(13.0, 10.0);
-    let mut top = inner.cut_top(26.0);
-    let tog = top.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(tog, on, &c, true);
-    ui.spot(tog, title, 11.0, toggle_act).role = Role::Toggle(on);
-    top.cut_right(8.0);
-    let rw = ui.p.measure(readout, 11.8, 700).ceil() + 6.0;
-    ui.right(readout, top.cut_right(rw), 11.8, 700, if on { c.text } else { c.dim });
-    top.cut_right(6.0);
-    ui.text(title, top, 13.4, 700, if on { c.text } else { c.dim });
-
+    draw_fx_card_header(ui, &mut inner, icon, title, readout, on, toggle_act);
     inner.cut_top(8.0);
     ui.slider(inner.cut_top(26.0), val_norm, None, title, slide);
 }
@@ -691,7 +867,7 @@ fn draw_compact_slider_row(ui: &mut Ui, a: &mut Rect, label: &str, readout: &str
     let mut head = a.cut_top(18.0);
     let rw = ui.p.measure(readout, 11.2, 700).ceil() + 6.0;
     ui.right(readout, head.cut_right(rw), 11.2, 700, c.text);
-    ui.text(label, head, 11.6, 600, c.dim);
+    ui.text(&fit_line(ui, label, head.w, 11.6, 600), head, 11.6, 600, c.dim);
     a.cut_top(3.0);
     ui.slider(a.cut_top(24.0), val_norm, None, label, slide);
     a.cut_top(5.0);
@@ -702,35 +878,42 @@ fn draw_dynamics_tab(ui: &mut Ui) {
     let d = &st.cfg.voice.dsp;
     let mut a = ui.p.area();
 
-    draw_dsp_toggle_slider_card(
-        ui,
-        a.cut_top(80.0),
-        tr("Noise Gate"),
-        &format!("{:.0} dB", d.gate_threshold_db),
-        d.gate_on,
-        dsp_act(|s| s.gate_on ^= true),
-        norm(d.gate_threshold_db, -80.0, -10.0),
-        Slide::VoiceGateThresh,
-    );
+    // 1. Upgraded Noise Gate (Threshold + Hold + Release)
+    let gate_card = a.cut_top(154.0);
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
+    draw_fx_card_frame(ui, gate_card);
+    let mut gi = gate_card.inset(13.0, 10.0);
+    draw_fx_card_header(ui, &mut gi, None, tr("Noise Gate"), &format!("{:.0} dB", d.gate_threshold_db), d.gate_on, dsp_act(|s| s.gate_on ^= true));
+    gi.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut gi, tr("Threshold"), &format!("{:.0} dB", d.gate_threshold_db), norm(d.gate_threshold_db, -80.0, -10.0), Slide::VoiceGateThresh);
+    // Compact side-by-side Hold & Release sliders
+    let hr = gi.cut_top(46.0).columns(2, 10.0);
+    let mut h_col = hr[0];
+    draw_compact_slider_row(ui, &mut h_col, tr("Hold key"), &format!("{:.0} ms", d.gate_hold_ms), norm(d.gate_hold_ms, 5.0, 400.0), Slide::VoiceGateHoldMs);
+    let mut r_col = hr[1];
+    draw_compact_slider_row(ui, &mut r_col, tr("Speed"), &format!("{:.0} ms", d.gate_release_ms), norm(d.gate_release_ms, 20.0, 600.0), Slide::VoiceGateReleaseMs);
 
+    // 2. Smart AI Noise Reduction (STFT Wiener + Strength)
     draw_dsp_toggle_slider_card(
         ui,
-        a.cut_top(80.0),
+        a.cut_top(84.0),
+        Some(g::SPARKLE_FX),
         tr("AI Noise Reduction"),
-        &format!("{}%", (d.denoise_strength * 100.0).round() as i32),
+        &format!("{}%", (d.ai_noise_strength * 100.0).round() as i32),
         d.denoise_on,
         dsp_act(|s| s.denoise_on ^= true),
-        d.denoise_strength.clamp(0.0, 1.0),
-        Slide::VoiceDenoise,
+        d.ai_noise_strength.clamp(0.0, 1.0),
+        Slide::VoiceAiNoiseStrength,
     );
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
 
+    // 3. De-Esser
     draw_dsp_toggle_slider_card(
         ui,
         a.cut_top(80.0),
+        None,
         tr("De-Esser"),
         &format!("{}%", (d.deesser_amount * 100.0).round() as i32),
         d.deesser_on,
@@ -741,18 +924,32 @@ fn draw_dynamics_tab(ui: &mut Ui) {
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
 
-    let comp_card = a.cut_top(196.0);
+    // 4. Compressor (Threshold, Ratio, Auto makeup toggle, live GR bar)
+    let comp_card = a.cut_top(242.0);
     draw_fx_card_frame(ui, comp_card);
     let mut ci = comp_card.inset(13.0, 10.0);
-    let mut ch = ci.cut_top(26.0);
-    let ctog = ch.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(ctog, d.compressor_on, &c, true);
-    ui.spot(ctog, tr("Compressor"), 11.0, dsp_act(|s| s.compressor_on ^= true)).role = Role::Toggle(d.compressor_on);
-    ui.text(tr("Compressor"), ch, 13.4, 700, if d.compressor_on { c.text } else { c.dim });
-    ci.cut_top(6.0);
+    let gr_db = if st.cfg.voice.enabled && d.compressor_on { st.voice.meters.gr_db.abs() } else { 0.0 };
+    let gr_txt = if gr_db >= 0.2 { format!("-{gr_db:.1} dB") } else { String::new() };
+    draw_fx_card_header(ui, &mut ci, None, tr("Compressor"), &gr_txt, d.compressor_on, dsp_act(|s| s.compressor_on ^= true));
+    ci.cut_top(4.0);
+    // Subtle live gain-reduction meter bar
+    let gr_track = ci.cut_top(4.0);
+    ui.p.fill(gr_track, 2.0, c.track);
+    let gr_frac = (gr_db / 18.0).clamp(0.0, 1.0);
+    if gr_frac > 0.01 {
+        let gw = (gr_track.w * gr_frac).max(4.0);
+        ui.p.fill(rect(gr_track.right() - gw, gr_track.y, gw, gr_track.h), 2.0, c.warn);
+    }
+    ci.cut_top(8.0);
     draw_compact_slider_row(ui, &mut ci, tr("Threshold"), &format!("{:.0} dB", d.compressor_threshold_db), norm(d.compressor_threshold_db, -40.0, 0.0), Slide::VoiceCompThresh);
     draw_compact_slider_row(ui, &mut ci, tr("Ratio"), &format!("{:.1}:1", d.compressor_ratio), norm(d.compressor_ratio, 1.0, 12.0), Slide::VoiceCompRatio);
     draw_compact_slider_row(ui, &mut ci, tr("Makeup"), &format!("+{:.1} dB", d.compressor_makeup_db), norm(d.compressor_makeup_db, 0.0, 18.0), Slide::VoiceCompMakeup);
+    // Auto makeup compact toggle row
+    let mut am_row = ci.cut_top(26.0);
+    let am_tog = am_row.cut_right(38.0).center(36.0, 20.0);
+    ui.p.toggle_switch(am_tog, d.comp_auto_makeup, &c, true);
+    ui.spot(am_tog, tr("Auto makeup"), 10.0, Act::VoiceFxBool(FxField::CompAutoMakeup, !d.comp_auto_makeup)).role = Role::Toggle(d.comp_auto_makeup);
+    ui.text(tr("Auto makeup"), am_row, 11.8, 600, if d.comp_auto_makeup { c.text } else { c.dim });
 }
 
 fn draw_tone_tab(ui: &mut Ui) {
@@ -760,133 +957,193 @@ fn draw_tone_tab(ui: &mut Ui) {
     let d = &st.cfg.voice.dsp;
     let mut a = ui.p.area();
 
+    // 1. 3-Band EQ (promoted to top of EQ & Tone!)
+    let eq_card = a.cut_top(196.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, eq_card);
+    let mut ei = eq_card.inset(13.0, 10.0);
+    draw_fx_card_header(ui, &mut ei, None, tr("3-Band EQ"), "", d.eq_on, dsp_act(|s| s.eq_on ^= true));
+    ei.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut ei, tr("Low"), &format!("{:+.1} dB", d.eq_low_db), norm(d.eq_low_db, -12.0, 12.0), Slide::VoiceEqLow);
+    draw_compact_slider_row(ui, &mut ei, tr("Mid"), &format!("{:+.1} dB", d.eq_mid_db), norm(d.eq_mid_db, -12.0, 12.0), Slide::VoiceEqMid);
+    draw_compact_slider_row(ui, &mut ei, tr("High"), &format!("{:+.1} dB", d.eq_high_db), norm(d.eq_high_db, -12.0, 12.0), Slide::VoiceEqHigh);
+
+    // 2. Voice Tone
     let vt_card = a.cut_top(146.0);
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, vt_card);
     let mut vi = vt_card.inset(13.0, 10.0);
-    let mut vh = vi.cut_top(26.0);
-    let vtog = vh.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(vtog, d.voice_tone_on, &c, true);
-    ui.spot(vtog, tr("Voice Tone"), 11.0, dsp_act(|s| s.voice_tone_on ^= true)).role = Role::Toggle(d.voice_tone_on);
-    ui.text(tr("Voice Tone"), vh, 13.4, 700, if d.voice_tone_on { c.text } else { c.dim });
+    draw_fx_card_header(ui, &mut vi, None, tr("Voice Tone"), "", d.voice_tone_on, dsp_act(|s| s.voice_tone_on ^= true));
     vi.cut_top(6.0);
     draw_compact_slider_row(ui, &mut vi, tr("Warmth ↔ Bright"), &format!("{:+.1}", d.voice_tone_warmth), norm(d.voice_tone_warmth, -1.0, 1.0), Slide::VoiceToneWarmth);
     draw_compact_slider_row(ui, &mut vi, tr("Presence"), &format!("{}%", (d.voice_tone_presence * 100.0).round() as i32), d.voice_tone_presence.clamp(0.0, 1.0), Slide::VoiceTonePresence);
 
+    // 3. Air Exciter
     let air_card = a.cut_top(196.0);
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
     draw_fx_card_frame(ui, air_card);
     let mut ai = air_card.inset(13.0, 10.0);
-    let mut ah = ai.cut_top(26.0);
-    let atog = ah.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(atog, d.air_exciter_on, &c, true);
-    ui.spot(atog, tr("Air Exciter"), 11.0, dsp_act(|s| s.air_exciter_on ^= true)).role = Role::Toggle(d.air_exciter_on);
-    ui.text(tr("Air Exciter"), ah, 13.4, 700, if d.air_exciter_on { c.text } else { c.dim });
+    draw_fx_card_header(ui, &mut ai, None, tr("Air Exciter"), "", d.air_exciter_on, dsp_act(|s| s.air_exciter_on ^= true));
     ai.cut_top(6.0);
     draw_compact_slider_row(ui, &mut ai, tr("Harmonics"), &format!("{}%", (d.air_exciter_harmonics * 100.0).round() as i32), d.air_exciter_harmonics.clamp(0.0, 1.0), Slide::VoiceAirHarmonics);
     draw_compact_slider_row(ui, &mut ai, tr("Range"), &format!("{:.1} kHz", d.air_exciter_range_khz), norm(d.air_exciter_range_khz, 2.0, 12.0), Slide::VoiceAirRangeKhz);
     draw_compact_slider_row(ui, &mut ai, tr("Mix"), &format!("{}%", (d.air_exciter_mix * 100.0).round() as i32), d.air_exciter_mix.clamp(0.0, 1.0), Slide::VoiceAirMix);
 
+    // 4. Sub-Bass
     let sub_card = a.cut_top(196.0);
-    ui.section_break(a.y + 4.0);
-    a.cut_top(8.0);
     draw_fx_card_frame(ui, sub_card);
     let mut si = sub_card.inset(13.0, 10.0);
-    let mut sh = si.cut_top(26.0);
-    let stog = sh.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(stog, d.sub_bass_on, &c, true);
-    ui.spot(stog, tr("Sub-Bass"), 11.0, dsp_act(|s| s.sub_bass_on ^= true)).role = Role::Toggle(d.sub_bass_on);
-    ui.text(tr("Sub-Bass"), sh, 13.4, 700, if d.sub_bass_on { c.text } else { c.dim });
+    draw_fx_card_header(ui, &mut si, None, tr("Sub-Bass"), "", d.sub_bass_on, dsp_act(|s| s.sub_bass_on ^= true));
     si.cut_top(6.0);
     draw_compact_slider_row(ui, &mut si, tr("Depth"), &format!("{}%", (d.sub_bass_depth * 100.0).round() as i32), d.sub_bass_depth.clamp(0.0, 1.0), Slide::VoiceSubDepth);
     draw_compact_slider_row(ui, &mut si, tr("Freq"), &format!("{:.0} Hz", d.sub_bass_freq_hz), norm(d.sub_bass_freq_hz, 40.0, 160.0), Slide::VoiceSubFreqHz);
     draw_compact_slider_row(ui, &mut si, tr("Mix"), &format!("{}%", (d.sub_bass_mix * 100.0).round() as i32), d.sub_bass_mix.clamp(0.0, 1.0), Slide::VoiceSubMix);
-
-    let eq_card = a.cut_top(196.0);
-    draw_fx_card_frame(ui, eq_card);
-    let mut ei = eq_card.inset(13.0, 10.0);
-    let mut eh = ei.cut_top(26.0);
-    let etog = eh.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(etog, d.eq_on, &c, true);
-    ui.spot(etog, tr("3-Band EQ"), 11.0, dsp_act(|s| s.eq_on ^= true)).role = Role::Toggle(d.eq_on);
-    ui.text(tr("3-Band EQ"), eh, 13.4, 700, if d.eq_on { c.text } else { c.dim });
-    ei.cut_top(6.0);
-    draw_compact_slider_row(ui, &mut ei, tr("Low"), &format!("{:+.1} dB", d.eq_low_db), norm(d.eq_low_db, -12.0, 12.0), Slide::VoiceEqLow);
-    draw_compact_slider_row(ui, &mut ei, tr("Mid"), &format!("{:+.1} dB", d.eq_mid_db), norm(d.eq_mid_db, -12.0, 12.0), Slide::VoiceEqMid);
-    draw_compact_slider_row(ui, &mut ei, tr("High"), &format!("{:+.1} dB", d.eq_high_db), norm(d.eq_high_db, -12.0, 12.0), Slide::VoiceEqHigh);
+    let _ = c;
 }
 
+/// Independent, chainable Fun FX cards (`Ear Destroyer`, `Autotune`, `Pitch`, `Robot`, `Megaphone`, `Cave Reverb`, `Ping-Pong`).
 fn draw_effects_tab(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let d = &st.cfg.voice.dsp;
+    let fx = &d.fun_fx;
     let mut a = ui.p.area();
 
-    let pp_card = a.cut_top(196.0);
+    // 1. Ear Destroyer (Intensity)
+    draw_dsp_toggle_slider_card(
+        ui,
+        a.cut_top(88.0),
+        Some(g::EAR_DESTROYER),
+        tr("Ear Destroyer"),
+        &format!("{}%", (fx.ear_destroyer_amt * 100.0).round() as i32),
+        fx.ear_destroyer,
+        Act::VoiceFxBool(FxField::EarDestroyer, !fx.ear_destroyer),
+        fx.ear_destroyer_amt.clamp(0.0, 1.0),
+        Slide::VoiceEarDestroyerAmt,
+    );
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
+
+    // 2. Autotune (Speed + Key cycler C..B + Scale pills Chrom/Maj/Min)
+    let auto_card = a.cut_top(160.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, auto_card);
+    let mut ai = auto_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut ai,
+        Some(g::AUTOTUNE),
+        tr("Autotune"),
+        &format!("{}%", (fx.autotune_speed * 100.0).round() as i32),
+        fx.autotune,
+        Act::VoiceFxBool(FxField::Autotune, !fx.autotune),
+    );
+    ai.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut ai, tr("Speed"), &format!("{}%", (fx.autotune_speed * 100.0).round() as i32), fx.autotune_speed.clamp(0.0, 1.0), Slide::VoiceAutotuneSpeed);
+    ai.cut_top(2.0);
+
+    // Key (`C..B` step pill) + Scale (`Chrom | Maj | Min`) compact single row
+    let mut ks = ai.cut_top(28.0);
+    let key_idx = (fx.autotune_key as usize) % 12;
+    let next_key = ((key_idx + 1) % 12) as u8;
+    let key_lbl = format!("{}: {}", tr("Key"), NOTE_NAMES[key_idx]);
+    let kw = (ui.p.measure(&key_lbl, 11.4, 700).ceil() + 24.0).clamp(68.0, 126.0);
+    let kr = ks.cut_left(kw);
+    ui.p.fill(kr, 10.0, c.well);
+    ui.p.stroke(kr, 10.0, 1.0, c.line);
+    ui.center(&key_lbl, kr, 11.4, 700, c.text);
+    ui.spot(kr, &key_lbl, 10.0, Act::VoiceFxU8(FxField::AutotuneKey, next_key));
+    ks.cut_left(8.0);
+
+    let sc_cells = ks.columns(3, 4.0);
+    for (idx, (&lbl, cell)) in SCALE_LABELS.iter().zip(sc_cells).enumerate() {
+        let on = fx.autotune_scale as usize == idx;
+        ui.p.fill(cell, 9.0, if on { c.raised } else { c.well });
+        ui.p.stroke(cell, 9.0, 1.0, if on { c.accent.alpha(0.55) } else { c.line });
+        ui.center(lbl, cell.inset(2.0, 0.0), 11.0, if on { 700 } else { 600 }, if on { c.text } else { c.dim });
+        ui.spot(cell, lbl, 9.0, Act::VoiceFxU8(FxField::AutotuneScale, idx as u8)).role = Role::Radio(on);
+    }
+
+    // 3. Pitch (`Semitones` -12..+12)
+    draw_dsp_toggle_slider_card(
+        ui,
+        a.cut_top(88.0),
+        Some(g::PITCH_WAVE),
+        tr("Pitch"),
+        &format!("{:+.1} st", fx.pitch_semitones),
+        fx.pitch_shift,
+        Act::VoiceFxBool(FxField::PitchShift, !fx.pitch_shift),
+        norm(fx.pitch_semitones, -12.0, 12.0),
+        Slide::VoicePitch,
+    );
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+
+    // 4. Robot (`Freq` Hz + `Mix`)
+    let rob_card = a.cut_top(136.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, rob_card);
+    let mut ri = rob_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut ri,
+        Some(g::ROBOT_FX),
+        tr("Robot"),
+        &format!("{:.0} Hz", fx.robot_freq),
+        fx.robot,
+        Act::VoiceFxBool(FxField::Robot, !fx.robot),
+    );
+    ri.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut ri, tr("Freq"), &format!("{:.0} Hz", fx.robot_freq), norm(fx.robot_freq, 60.0, 400.0), Slide::VoiceRobotFreq);
+    draw_compact_slider_row(ui, &mut ri, tr("Mix"), &format!("{}%", (fx.robot_mix * 100.0).round() as i32), fx.robot_mix.clamp(0.0, 1.0), Slide::VoiceRobotMix);
+
+    // 5. Megaphone (`Intensity`)
+    draw_dsp_toggle_slider_card(
+        ui,
+        a.cut_top(88.0),
+        Some(g::MEGAPHONE),
+        tr("Megaphone"),
+        &format!("{}%", (fx.megaphone_drive * 100.0).round() as i32),
+        fx.megaphone,
+        Act::VoiceFxBool(FxField::Megaphone, !fx.megaphone),
+        fx.megaphone_drive.clamp(0.0, 1.0),
+        Slide::VoiceMegaphoneDrive,
+    );
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+
+    // 6. Cave Reverb (`Room` + `Mix`)
+    let rev_card = a.cut_top(136.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, rev_card);
+    let mut rvi = rev_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut rvi,
+        Some(g::REVERB_WAVES),
+        tr("Cave Reverb"),
+        &format!("{}%", (fx.reverb_mix * 100.0).round() as i32),
+        fx.reverb,
+        Act::VoiceFxBool(FxField::Reverb, !fx.reverb),
+    );
+    rvi.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut rvi, tr("Room"), &format!("{}%", (fx.reverb_size * 100.0).round() as i32), fx.reverb_size.clamp(0.0, 1.0), Slide::VoiceReverbSize);
+    draw_compact_slider_row(ui, &mut rvi, tr("Mix"), &format!("{}%", (fx.reverb_mix * 100.0).round() as i32), fx.reverb_mix.clamp(0.0, 1.0), Slide::VoiceReverbMix);
+
+    // 7. Ping-Pong (`Time`, `Feedback`, `Mix`)
+    let pp_card = a.cut_top(188.0);
     draw_fx_card_frame(ui, pp_card);
     let mut pi = pp_card.inset(13.0, 10.0);
-    let mut ph = pi.cut_top(26.0);
-    let ptog = ph.cut_right(42.0).center(40.0, 22.0);
-    ui.p.toggle_switch(ptog, d.ping_pong_on, &c, true);
-    ui.spot(ptog, tr("Ping-Pong"), 11.0, dsp_act(|s| s.ping_pong_on ^= true)).role = Role::Toggle(d.ping_pong_on);
-    ui.text(tr("Ping-Pong"), ph, 13.4, 700, if d.ping_pong_on { c.text } else { c.dim });
+    draw_fx_card_header(ui, &mut pi, Some(g::EFFECTS_WAND), tr("Ping-Pong"), "", d.ping_pong_on, dsp_act(|s| s.ping_pong_on ^= true));
     pi.cut_top(6.0);
     draw_compact_slider_row(ui, &mut pi, tr("Time"), &format!("{:.0} ms", d.ping_pong_time_ms), norm(d.ping_pong_time_ms, 60.0, 800.0), Slide::VoicePingTimeMs);
     draw_compact_slider_row(ui, &mut pi, tr("Feedback"), &format!("{}%", (d.ping_pong_feedback * 100.0).round() as i32), norm(d.ping_pong_feedback, 0.0, 0.85), Slide::VoicePingFeedback);
     draw_compact_slider_row(ui, &mut pi, tr("Mix"), &format!("{}%", (d.ping_pong_mix * 100.0).round() as i32), d.ping_pong_mix.clamp(0.0, 1.0), Slide::VoicePingMix);
-
-    let fx_card = a.cut_top(116.0);
-    ui.section_break(a.y + 4.0);
-    a.cut_top(8.0);
-    draw_fx_card_frame(ui, fx_card);
-    let mut fi = fx_card.inset(12.0, 10.0);
-    let mut fh = fi.cut_top(20.0);
-    ui.p.icon(g::EFFECTS_WAND, fh.cut_left(16.0), 14.0, c.dim);
-    fh.cut_left(6.0);
-    ui.text(tr("Voice Effect"), fh, 12.5, 700, c.dim);
-    fi.cut_top(8.0);
-
-    let r1 = fi.cut_top(30.0);
-    fi.cut_top(6.0);
-    let r2 = fi.cut_top(30.0);
-    for (fx_slice, row_rect) in [(&VoiceFx::ALL[..4], r1), (&VoiceFx::ALL[4..], r2)] {
-        for (&fx, cell) in fx_slice.iter().zip(row_rect.columns(fx_slice.len(), 6.0)) {
-            let on = d.fx == fx;
-            ui.p.fill(cell, 12.0, if on { c.accent } else { c.well });
-            ui.center(
-                tr(fx.display_name()),
-                cell.inset(4.0, 0.0),
-                11.8,
-                if on { 700 } else { 600 },
-                if on { c.on_accent } else { c.text },
-            );
-            ui.spot(cell, tr(fx.display_name()), 12.0, dsp_act(move |s| s.fx = fx)).role = Role::Radio(on);
-        }
-    }
-
-    let mix_card = a.cut_top(128.0);
-    draw_fx_card_frame(ui, mix_card);
-    let mut mi = mix_card.inset(13.0, 10.0);
-    draw_compact_slider_row(
-        ui,
-        &mut mi,
-        tr("Effect Mix"),
-        &format!("{}%", (d.fx_mix * 100.0).round() as i32),
-        d.fx_mix.clamp(0.0, 1.0),
-        Slide::VoiceFxMix,
-    );
-    mi.cut_top(4.0);
-    draw_compact_slider_row(
-        ui,
-        &mut mi,
-        tr("Pitch"),
-        &format!("{:+.1} st", d.pitch_semitones),
-        norm(d.pitch_semitones, -12.0, 12.0),
-        Slide::VoicePitch,
-    );
 }
 
 #[cfg(test)]
@@ -907,6 +1164,11 @@ mod tests {
         let ctx = Ctx { apps: 6, monitor: 0, w: 1366.0, h: 768.0 };
         let mut st = State::new(Default::default(), look);
         st.cfg.voice.enabled = true;
+        st.cfg.voice.ptt_enabled = true;
+        st.voice_ptt_active = true;
+        st.cfg.voice.dsp.tone_x = 0.35;
+        st.cfg.voice.dsp.tone_y = 0.55;
+        st.cfg.voice.dsp.fun_fx.autotune = true;
         st.panel_back.push(What::Call);
         let (w, h) = size(&st, ctx);
         assert!(w <= ctx.w && h <= ctx.h);
@@ -937,6 +1199,16 @@ mod tests {
                         if page == VoicePage::Mixer && slide == VoiceMixerSlide::Input {
                             let fader = bui.out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::VoiceInputGainDb))).expect("vertical fader");
                             assert!(fader.r.h > fader.r.w * 1.35, "Mic Volume fader must be vertical");
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::VoiceTonePad))), "Tone XY pad spot");
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoicePttToggle)), "PTT toggle spot");
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoicePttCaptureStart)), "PTT capture spot");
+                        }
+                        if page == VoicePage::Fx && tab == VoiceTab::Effects {
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::EarDestroyer, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Autotune, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Robot, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Megaphone, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Reverb, _))));
                         }
                     });
                 })

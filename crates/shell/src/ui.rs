@@ -191,6 +191,15 @@ pub mod g {
     pub const IMAGE_FX: char = cg::IMAGE_FX;
     pub const BUNDLE_IO: char = cg::BUNDLE_IO;
     pub const TRANSFER: char = cg::TRANSFER;
+    // Rounded Coolicons v5 Voice Mixer glyphs (verified in `lumo_compose::icons::glyph`).
+    pub const PTT: char = cg::PTT;
+    pub const ROBOT_FX: char = cg::ROBOT_FX;
+    pub const MEGAPHONE: char = cg::MEGAPHONE;
+    pub const AUTOTUNE: char = cg::AUTOTUNE;
+    pub const PITCH_WAVE: char = cg::PITCH_WAVE;
+    pub const REVERB_WAVES: char = cg::REVERB_WAVES;
+    pub const EAR_DESTROYER: char = cg::EAR_DESTROYER;
+    pub const SPARKLE_FX: char = cg::SPARKLE_FX;
     // Rounded Coolicons v4 glyphs for Personalize & Music (verified in `lumo_compose::icons::glyph`).
     pub const GALLERY: char = cg::GALLERY;
     pub const WALLPAPER: char = cg::WALLPAPER;
@@ -1840,6 +1849,17 @@ fn slider_sprite_key(slide: &Slide) -> String {
         Slide::VoicePingMix => "sld:v:pm".into(),
         Slide::VoiceFxMix => "sld:v:fxm".into(),
         Slide::VoicePitch => "sld:v:pit".into(),
+        Slide::VoiceTonePad => "sld:v:tpad".into(),
+        Slide::VoiceGateHoldMs => "sld:v:gh".into(),
+        Slide::VoiceGateReleaseMs => "sld:v:gr".into(),
+        Slide::VoiceAiNoiseStrength => "sld:v:ain".into(),
+        Slide::VoiceEarDestroyerAmt => "sld:v:ed".into(),
+        Slide::VoiceAutotuneSpeed => "sld:v:at".into(),
+        Slide::VoiceRobotFreq => "sld:v:rf".into(),
+        Slide::VoiceRobotMix => "sld:v:rm".into(),
+        Slide::VoiceMegaphoneDrive => "sld:v:md".into(),
+        Slide::VoiceReverbSize => "sld:v:rs".into(),
+        Slide::VoiceReverbMix => "sld:v:rv".into(),
     }
 }
 

@@ -2571,8 +2571,13 @@ impl App {
                     self.act(Act::OpenShot(shot_id), at);
                     return;
                 }
+                let mail_target = self.mail_notif_target(id);
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
                 self.dismiss(id);
+                if let Some((acct, uid)) = mail_target {
+                    self.act(Act::MailOpenAccount(acct, uid), at);
+                    return;
+                }
                 if let Some(n) = note {
                     // 1b. Lumo Update notification: jump directly into What's New & Update!
                     if id == 0x7FFF_0001 || n.aumid == "lumo:update" {
@@ -2807,7 +2812,7 @@ impl App {
                         self.sync_live_wallpaper();
                     } else {
                         self.destroy_live_wallpaper();
-                        let (w, h) = self.screens.first().map_or((1920, 1080), |s| (s.m.w.max(640) as u32, s.m.h.max(360) as u32));
+                        let (w, h) = wallpaper::primary_physical_size();
                         jobs::apply_static_wall(&self.link, scene, w, h);
                     }
                 } else {
@@ -2831,7 +2836,7 @@ impl App {
                 } else {
                     self.destroy_live_wallpaper();
                     if let Some(scene) = crate::ui::wall_scene_for(self.st.cfg.look.wallpaper.preset) {
-                        let (w, h) = self.screens.first().map_or((1920, 1080), |s| (s.m.w.max(640) as u32, s.m.h.max(360) as u32));
+                        let (w, h) = wallpaper::primary_physical_size();
                         jobs::apply_static_wall(&self.link, scene, w, h);
                     }
                 }
@@ -2973,6 +2978,76 @@ impl App {
             }
             Act::VoiceSetDsp(f) => {
                 self.edit_voice_dsp(|d| f(d));
+            }
+            Act::VoiceTonePad(tx, ty) => {
+                self.edit_voice_dsp(|d| {
+                    d.tone_x = tx.clamp(-1.0, 1.0);
+                    d.tone_y = ty.clamp(0.0, 1.0);
+                });
+            }
+            Act::VoiceTonePadReset => {
+                self.edit_voice_dsp(|d| {
+                    d.tone_x = 0.0;
+                    d.tone_y = 0.0;
+                });
+            }
+            Act::VoicePttToggle => {
+                self.st.cfg.voice.ptt_enabled ^= true;
+                self.st.voice_ptt_capturing = false;
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoicePttCaptureStart => {
+                self.st.voice_ptt_capturing ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::VoicePttReleaseMs(ms) => {
+                self.st.cfg.voice.ptt_release_ms = ms.clamp(20, 1500);
+                self.push_voice_live();
+                self.save_voice_debounced();
+            }
+            Act::VoiceFxBool(field, val) => {
+                self.edit_voice_dsp(|d| match field {
+                    FxField::CompAutoMakeup => d.comp_auto_makeup = val,
+                    FxField::EarDestroyer => d.fun_fx.ear_destroyer = val,
+                    FxField::Autotune => d.fun_fx.autotune = val,
+                    FxField::PitchShift => d.fun_fx.pitch_shift = val,
+                    FxField::Robot => d.fun_fx.robot = val,
+                    FxField::Megaphone => d.fun_fx.megaphone = val,
+                    FxField::Reverb => d.fun_fx.reverb = val,
+                    _ => {}
+                });
+            }
+            Act::VoiceFxFloat(field, val) => {
+                self.edit_voice_dsp(|d| match field {
+                    FxField::GateHoldMs => d.gate_hold_ms = val.clamp(5.0, 400.0),
+                    FxField::GateReleaseMs => d.gate_release_ms = val.clamp(20.0, 600.0),
+                    FxField::AiNoiseStrength => {
+                        let s = val.clamp(0.0, 1.0);
+                        d.ai_noise_strength = s;
+                        d.denoise_strength = s;
+                    }
+                    FxField::EarDestroyerAmt => d.fun_fx.ear_destroyer_amt = val.clamp(0.0, 1.0),
+                    FxField::AutotuneSpeed => d.fun_fx.autotune_speed = val.clamp(0.0, 1.0),
+                    FxField::PitchSemitones => {
+                        let s = val.clamp(-12.0, 12.0);
+                        d.fun_fx.pitch_semitones = s;
+                        d.pitch_semitones = s;
+                    }
+                    FxField::RobotFreq => d.fun_fx.robot_freq = val.clamp(60.0, 400.0),
+                    FxField::RobotMix => d.fun_fx.robot_mix = val.clamp(0.0, 1.0),
+                    FxField::MegaphoneDrive => d.fun_fx.megaphone_drive = val.clamp(0.0, 1.0),
+                    FxField::ReverbSize => d.fun_fx.reverb_size = val.clamp(0.0, 1.0),
+                    FxField::ReverbMix => d.fun_fx.reverb_mix = val.clamp(0.0, 1.0),
+                    _ => {}
+                });
+            }
+            Act::VoiceFxU8(field, val) => {
+                self.edit_voice_dsp(|d| match field {
+                    FxField::AutotuneKey => d.fun_fx.autotune_key = val.min(11),
+                    FxField::AutotuneScale => d.fun_fx.autotune_scale = val.min(2),
+                    _ => {}
+                });
             }
             Act::VoiceToggleBus(bus) => {
                 match bus {

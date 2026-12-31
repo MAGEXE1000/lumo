@@ -172,16 +172,20 @@ pub fn draw(ui: &mut Ui, q: Quick) {
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     ui.out.entrance = Some(Entrance::card(0));
     let mut h = a.cut_top(38.0);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
     let back = h.cut_left(34.0).center(34.0, 34.0);
     ui.p.circle(back.cx(), back.cy(), 17.0, ui.c.card);
-    ui.p.icon(g::LEFT, back, 17.0, ui.c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Quick(Quick::Main)));
+    ui.p.icon(g::LEFT, back, 16.5, ui.c.text);
+    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Quick(Quick::Main))).tip = Some(tr("Back").into());
     h.cut_left(10.0);
     if let Some((on, act)) = switch {
         ui.toggle(h.cut_right(50.0), 0.0, 13.0, on, title, act);
+        h.cut_right(8.0);
     }
-    ui.enter_heading("quick:hdr:sub", title, h, 18.0, 700, ui.c.text, lumo_compose::Align::Left);
+    // Paint directly in the header chrome on the exact vertical center of `back` so the `<` circle
+    // and title are locked to the same horizontal axis with zero stagger drift.
+    ui.text(title, h, 18.0, 700, ui.c.text);
 }
 
 /// Returns `(glyph, title, subtitle, is_on, primary_enter_act, alt_toggle_act)`.
@@ -419,7 +423,7 @@ fn main_smooth(ui: &mut Ui, a: &mut Rect) {
         volume_glyph(st),
         tr("Volume"),
         Slide::Volume,
-        Some((g::HEADPHONES, tr("Volume mixer"), Act::Mixer, st.mixer)),
+        Some((g::HEADPHONES, tr("Sound"), Act::Open(What::Quick(Quick::Sound)), false)),
     );
     a.cut_top(8.0);
     if let Some(s) = brightness(st, ui.ctx) {
@@ -1230,12 +1234,11 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
                 (g::CAST, tr("Cast"), None, Act::Url("ms-settings:connecteddevices".into())),
                 (g::SNIP, tr("Snip"), None, Act::Url("ms-screenclip:".into())),
                 (g::RECORD, tr("Record"), None, Act::Url("ms-settings:gaming-gamedvr".into())),
-                (g::HEADPHONES, tr("Sound"), None, Act::Open(What::Quick(Quick::Sound))),
+                (g::BELL_OFF, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
                 (g::ACCESS, tr("Access"), None, Act::Url("ms-settings:easeofaccess".into())),
             ]
         } else {
             vec![
-                (g::BELL_OFF, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
                 (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
                 (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
                     let dark = c.dark;
@@ -1246,6 +1249,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
                 (g::SPACES, tr("Spaces"), None, Act::Open(What::Spaces)),
                 (g::POWER_BATTERY, tr("Power"), None, Act::Open(What::Quick(Quick::Power))),
                 (g::CALC, tr("Calc"), None, Act::Open(What::Calc)),
+                (g::VOICE_MIXER, tr("Voice Mixer"), Some(st.cfg.voice.enabled), Act::Open(What::Voice)),
             ]
         };
         let row_h = ((a.h - 12.0) / 3.0).max(50.0);
@@ -1302,11 +1306,12 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     ui.out.entrance = Some(Entrance::card(0));
     // Sleek header matching live_audit/16_wifi_full.png: `<  Wi-Fi` left, `↻` Refresh + toggle right.
     let mut h = a.cut_top(38.0);
+    ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
     let back = h.cut_left(34.0).center(34.0, 34.0);
     ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 17.0, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Quick(Quick::Main)));
+    ui.p.icon(g::LEFT, back, 16.5, c.text);
+    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Quick(Quick::Main))).tip = Some(tr("Back").into());
     h.cut_left(10.0);
     if let Some(w_on) = st.net.wifi {
         ui.toggle(h.cut_right(50.0), 0.0, 13.0, w_on, "Wi-Fi", Act::Wifi(!w_on));
@@ -1319,7 +1324,7 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
         s.tip = Some(tr("Refresh").into());
         h.cut_right(6.0);
     }
-    ui.enter_heading("wifi:hdr:title", "Wi-Fi", h, 18.0, 700, c.text, lumo_compose::Align::Left);
+    ui.text("Wi-Fi", h, 18.0, 700, c.text);
 
     // Bottom 4 quick connectivity tiles matching live_audit/16_wifi_full.png (`Hotspot`, `VPN`, `Airplane`, `Settings`).
     let foot = a.cut_bottom(62.0);

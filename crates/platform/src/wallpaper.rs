@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use windows::core::*;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, SendMessageTimeoutW, SystemParametersInfoW,
-    SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
+    EnumWindows, FindWindowExW, FindWindowW, GetSystemMetrics, SendMessageTimeoutW,
+    SystemParametersInfoW, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
 
 fn desktop() -> Result<IDesktopWallpaper> {
@@ -184,7 +186,21 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
     Pixels { w, h, bgra: out }
 }
 
+/// Ensure Windows desktop wallpaper fit mode is **Fill** (`WallpaperStyle = 10`, `TileWallpaper = 0`,
+/// `DWPOS_FILL`) so static wallpapers NEVER appear tiny in the top-left corner or centered at 1:1
+/// on high-DPI monitors!
+fn ensure_fill_wallpaper_style() {
+    let _ = crate::util::reg_set_text(HKEY_CURRENT_USER, r"Control Panel\Desktop", "WallpaperStyle", "10");
+    let _ = crate::util::reg_set_text(HKEY_CURRENT_USER, r"Control Panel\Desktop", "TileWallpaper", "0");
+    unsafe {
+        if let Ok(d) = desktop() {
+            let _ = d.SetPosition(DWPOS_FILL);
+        }
+    }
+}
+
 pub fn set(path: &str) -> bool {
+    ensure_fill_wallpaper_style();
     if unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() } {
         return true;
     }
@@ -543,6 +559,70 @@ pub fn apply_preset(preset: Preset, accent: Option<Color>) -> Option<PathBuf> {
     set(&path.to_string_lossy()).then_some(path)
 }
 
+/// Physical pixel geometry of the virtual desktop and primary monitor inside `WorkerW` client
+/// coordinates. `WorkerW` spans the entire virtual desktop starting at `(virtual_x, virtual_y)`
+/// in physical pixels, so any child HWND placed on a monitor at `(mon.x, mon.y)` must be placed
+/// at `(mon.x - virtual_x, mon.y - virtual_y)` with `(mon.w, mon.h)` physical pixels — NEVER
+/// raw DIPs and NEVER `(0, 0)` when a secondary monitor sits left/above the primary!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerGeometry {
+    /// Virtual desktop origin in screen physical pixels (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`).
+    pub virtual_x: i32,
+    pub virtual_y: i32,
+    /// Full virtual desktop dimensions in physical pixels (`SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`).
+    pub virtual_w: i32,
+    pub virtual_h: i32,
+    /// Primary monitor rect relative to `WorkerW`'s top-left client origin (in physical pixels).
+    pub primary_rel_x: i32,
+    pub primary_rel_y: i32,
+    pub primary_w: i32,
+    pub primary_h: i32,
+}
+
+impl WorkerGeometry {
+    /// Convert a screen-space physical monitor rect `(x, y, w, h)` into `WorkerW` child client
+    /// coordinates `(rel_x, rel_y, w, h)`.
+    pub const fn monitor_in_worker(&self, mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> (i32, i32, i32, i32) {
+        (mon_x - self.virtual_x, mon_y - self.virtual_y, mon_w, mon_h)
+    }
+}
+
+/// Query exact physical pixel geometry for `WorkerW` and the primary monitor (DPI-aware physical
+/// pixels via `GetSystemMetrics` + `EnumDisplayMonitors`, never DIPs!).
+pub fn worker_geometry() -> WorkerGeometry {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    };
+    let monitors = crate::util::monitors();
+    let primary = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first());
+    let (px, py, pw, ph) = primary.map_or((vx, vy, vw, vh), |m| (m.x, m.y, m.w.max(1), m.h.max(1)));
+    WorkerGeometry {
+        virtual_x: vx,
+        virtual_y: vy,
+        virtual_w: vw,
+        virtual_h: vh,
+        primary_rel_x: px - vx,
+        primary_rel_y: py - vy,
+        primary_w: pw,
+        primary_h: ph,
+    }
+}
+
+/// Return the primary monitor's exact physical resolution `(phys_w, phys_h)` (e.g. `2560x1440` or
+/// `3840x2160` at 150%/200% DPI — NEVER scaled down by DPI!).
+pub fn primary_physical_size() -> (u32, u32) {
+    let g = worker_geometry();
+    (g.primary_w.unsigned_abs().max(640), g.primary_h.unsigned_abs().max(360))
+}
+
 /// Locate the Windows desktop `WorkerW` host window positioned behind `SHELLDLL_DefView` (the
 /// desktop icons) so a DirectComposition live wallpaper can render behind desktop icons cleanly!
 pub fn find_desktop_worker_w() -> Option<HWND> {
@@ -670,5 +750,25 @@ mod tests {
         let a = preview_preset(Preset::Horizon, Some(lumo_core::color::rgb(0x38BDF8)));
         let b = preview_preset(Preset::Horizon, Some(lumo_core::color::rgb(0xFB7A5A)));
         assert_ne!(a.bgra, b.bgra);
+    }
+
+    #[test]
+    fn worker_geometry_converts_multi_monitor_physical_origin_cleanly() {
+        // Secondary monitor sits at (-1920, 0) to the left of a 2560x1440 primary at (0, 0).
+        let g = WorkerGeometry {
+            virtual_x: -1920,
+            virtual_y: 0,
+            virtual_w: 4480,
+            virtual_h: 1440,
+            primary_rel_x: 1920,
+            primary_rel_y: 0,
+            primary_w: 2560,
+            primary_h: 1440,
+        };
+        assert_eq!(g.monitor_in_worker(0, 0, 2560, 1440), (1920, 0, 2560, 1440));
+        assert_eq!(g.monitor_in_worker(-1920, 0, 1920, 1080), (0, 0, 1920, 1080));
+        let live_g = worker_geometry();
+        assert!(live_g.primary_w >= 320 && live_g.primary_h >= 240);
+        assert!(live_g.virtual_w >= live_g.primary_w && live_g.virtual_h >= live_g.primary_h);
     }
 }

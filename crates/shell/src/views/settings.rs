@@ -1130,7 +1130,7 @@ fn draw_live_desktop_preview(ui: &mut Ui, card: Rect, show_quick: bool) {
     let util_count = 1 + cfg.bar.show_search as usize + cfg.bar.show_switcher as usize + cfg.bar.show_clips as usize;
     let util_step = (app_sz + 4.5).clamp(15.0, 21.0);
     let app_step = (app_sz + 5.5).clamp(16.0, 22.0);
-    let unread = st.unread() + st.mail.unread_count();
+    let unread = st.visible_notif_count();
     let bat_pct = st.battery.as_ref().map_or(82u8, |b| b.percent);
     let bat_chg = st.battery.as_ref().is_some_and(|b| b.charging);
 

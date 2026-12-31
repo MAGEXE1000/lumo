@@ -349,7 +349,7 @@ fn clock_island(f: &mut Flow, st: &State) {
     f.sized(&st.clock(minutes(st.now)), &st.clock(23 * 60 + 59), 14.0, 700, c.text);
     f.gap(7.0);
     f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 12.5, 600, c.dim);
-    let unread = st.unread() + st.mail.unread_count();
+    let unread = st.visible_notif_count();
     if unread > 0 {
         f.gap(8.0);
         let badge = if unread > 99 { "99+".to_string() } else { unread.to_string() };

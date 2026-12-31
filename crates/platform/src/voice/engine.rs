@@ -45,6 +45,7 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 const ENGINE_SR: u32 = 48_000;
 const CHUNK_FRAMES: usize = 256; // 5.33 ms at 48 kHz (matches VoxMix low-latency block size)
@@ -82,6 +83,10 @@ pub struct VoiceLiveControls {
     pub routed_app_gain: f32,
     pub app_send_a1: bool,
     pub app_send_b1: bool,
+    // Push-to-Talk (PTT)
+    pub ptt_enabled: bool,
+    pub ptt_vk: u32,
+    pub ptt_release_ms: u32,
 }
 
 impl Default for VoiceLiveControls {
@@ -99,6 +104,9 @@ impl Default for VoiceLiveControls {
             routed_app_gain: 0.80,
             app_send_a1: false,
             app_send_b1: true,
+            ptt_enabled: false,
+            ptt_vk: 0x56, // 'V'
+            ptt_release_ms: 160,
         }
     }
 }
@@ -118,6 +126,9 @@ impl VoiceLiveControls {
             routed_app_gain: cfg.routed_app_gain.clamp(0.0, 1.5),
             app_send_a1: cfg.app_send_a1,
             app_send_b1: cfg.app_send_b1,
+            ptt_enabled: cfg.ptt_enabled,
+            ptt_vk: cfg.ptt_vk,
+            ptt_release_ms: cfg.ptt_release_ms,
         }
     }
 }
@@ -161,6 +172,8 @@ pub struct VoiceMeters {
     pub gate_open: bool,
     pub running: bool,
     pub routed_app_active: bool,
+    /// Live Push-to-Talk open state (for UI indicator glow!).
+    pub ptt_active: bool,
     /// Live open status for `[A1, A2, B1, B2]` output buses.
     pub bus_active: [bool; 4],
 }
@@ -174,6 +187,7 @@ impl Default for VoiceMeters {
             gate_open: false,
             running: false,
             routed_app_active: false,
+            ptt_active: false,
             bus_active: [false; 4],
         }
     }
@@ -186,6 +200,7 @@ struct AtomicMeters {
     gate_open: AtomicBool,
     running: AtomicBool,
     routed_app_active: AtomicBool,
+    ptt_active: AtomicBool,
     bus_mask: AtomicU8,
 }
 
@@ -198,6 +213,7 @@ impl Default for AtomicMeters {
             gate_open: AtomicBool::new(false),
             running: AtomicBool::new(false),
             routed_app_active: AtomicBool::new(false),
+            ptt_active: AtomicBool::new(false),
             bus_mask: AtomicU8::new(0),
         }
     }
@@ -211,6 +227,7 @@ impl AtomicMeters {
         self.gate_open.store(m.gate_open, Ordering::Relaxed);
         self.running.store(m.running, Ordering::Relaxed);
         self.routed_app_active.store(m.routed_app_active, Ordering::Relaxed);
+        self.ptt_active.store(m.ptt_active, Ordering::Relaxed);
         let mask = (m.bus_active[0] as u8)
             | ((m.bus_active[1] as u8) << 1)
             | ((m.bus_active[2] as u8) << 2)
@@ -227,6 +244,7 @@ impl AtomicMeters {
             gate_open: self.gate_open.load(Ordering::Relaxed),
             running: self.running.load(Ordering::Relaxed),
             routed_app_active: self.routed_app_active.load(Ordering::Relaxed),
+            ptt_active: self.ptt_active.load(Ordering::Relaxed),
             bus_active: [
                 (mask & 1) != 0,
                 (mask & 2) != 0,
@@ -234,6 +252,61 @@ impl AtomicMeters {
                 (mask & 8) != 0,
             ],
         }
+    }
+}
+
+/// Clickless Push-to-Talk gate with configurable release-tail hold and 12 ms gain ramp.
+#[derive(Clone, Debug)]
+pub struct PttGate {
+    sr: f32,
+    gain: f32,
+    tail_samples: u32,
+    active: bool,
+}
+
+impl PttGate {
+    pub fn new(sample_rate: f32) -> Self {
+        Self { sr: sample_rate.max(8000.0), gain: 1.0, tail_samples: 0, active: false }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Process a stereo block in-place given current `ptt_enabled`, `key_held`, and `release_ms`.
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], ptt_enabled: bool, key_held: bool, release_ms: u32) {
+        let len = left.len().min(right.len());
+        if !ptt_enabled {
+            self.active = false;
+            self.tail_samples = 0;
+            self.gain = 1.0;
+            return;
+        }
+        let hold_total = ((release_ms.min(2000) as f32 * 0.001) * self.sr) as u32;
+        if key_held {
+            self.tail_samples = hold_total;
+        }
+        // 12 ms clickless linear ramp step per sample
+        let ramp_step = 1.0 / (0.012 * self.sr).max(1.0);
+        for i in 0..len {
+            let open = if key_held {
+                true
+            } else if self.tail_samples > 0 {
+                self.tail_samples -= 1;
+                true
+            } else {
+                false
+            };
+            let target = if open { 1.0 } else { 0.0 };
+            if self.gain < target {
+                self.gain = (self.gain + ramp_step).min(1.0);
+            } else if self.gain > target {
+                self.gain = (self.gain - ramp_step).max(0.0);
+            }
+            left[i] *= self.gain;
+            right[i] *= self.gain;
+        }
+        self.active = key_held || self.tail_samples > 0 || self.gain > 0.02;
     }
 }
 
@@ -720,6 +793,11 @@ impl VoiceEngine {
 
     pub fn is_running(&self) -> bool {
         self.worker.is_some() && !self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Live lock-free Push-to-Talk indicator (for Voice Mixer UI glow).
+    pub fn ptt_active(&self) -> bool {
+        self.meters.ptt_active.load(Ordering::Relaxed)
     }
 
     /// Lock-free live meter snapshot (only call while Voice Mixer panel is visible).
@@ -1212,6 +1290,7 @@ fn run_voice_worker(cfg: VoiceRouteConfig, stop: Arc<AtomicBool>, meters: Arc<At
         let mut bus_r = vec![0.0f32; CHUNK_FRAMES];
         let mut cur_mon_gain = live.monitor_gain;
         let mut cur_pan = live.mic_pan;
+        let mut ptt = PttGate::new(ENGINE_SR as f32);
 
         while !stop.load(Ordering::Acquire) {
             let rev = ctrl.rev.load(Ordering::Acquire);
@@ -1283,7 +1362,15 @@ fn run_voice_worker(cfg: VoiceRouteConfig, stop: Arc<AtomicBool>, meters: Arc<At
 
                 let snap = dsp.process_block(&mut blk_l, &mut blk_r);
 
-                // Smoothly apply mute & constant-power stereo pan after DSP
+                // Smoothly apply mute, Push-to-Talk (12 ms clickless ramp + release tail), & equal-power pan
+                let key_held = if live.ptt_enabled && live.ptt_vk != 0 {
+                    (GetAsyncKeyState(live.ptt_vk as i32) as u16 & 0x8000) != 0
+                } else {
+                    false
+                };
+                ptt.process_block(&mut blk_l, &mut blk_r, live.ptt_enabled, key_held, live.ptt_release_ms);
+                let ptt_active = ptt.is_active();
+
                 let mute_mult = if live.mic_mute { 0.0 } else { 1.0 };
                 let target_pan = live.mic_pan.clamp(-1.0, 1.0);
                 for i in 0..CHUNK_FRAMES {
@@ -1342,13 +1429,15 @@ fn run_voice_worker(cfg: VoiceRouteConfig, stop: Arc<AtomicBool>, meters: Arc<At
                     }
                 }
 
+                let mic_muted_eff = live.mic_mute || (live.ptt_enabled && !ptt_active);
                 meters.store(VoiceMeters {
                     in_db: snap.in_db,
-                    out_db: if live.mic_mute { -90.0 } else { snap.out_db },
+                    out_db: if mic_muted_eff { -90.0 } else { snap.out_db },
                     gr_db: snap.gr_db,
-                    gate_open: snap.gate_open && !live.mic_mute,
+                    gate_open: snap.gate_open && !mic_muted_eff,
                     running: cap.is_some(),
                     routed_app_active: app_active || has_app,
+                    ptt_active,
                     bus_active,
                 });
             }
@@ -1432,5 +1521,34 @@ mod tests {
         let frames = out.len() / 2;
         assert!((frames as isize - 4800).abs() <= 4, "expected ~4800 frames, got {frames}");
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 0.55));
+    }
+
+    #[test]
+    fn ptt_gate_ramps_open_holds_release_tail_and_mutes_cleanly() {
+        let mut ptt = PttGate::new(48_000.0);
+        // Key NOT held -> ramps down to silence cleanly
+        let mut l = vec![0.5f32; 2048];
+        let mut r = vec![0.5f32; 2048];
+        ptt.process_block(&mut l, &mut r, true, false, 50);
+        assert!(!ptt.is_active());
+        assert!(l.last().copied().unwrap().abs() < 1e-4);
+
+        // Key held -> ramps smoothly open and marks ptt_active
+        l.fill(0.5);
+        r.fill(0.5);
+        ptt.process_block(&mut l, &mut r, true, true, 50);
+        assert!(ptt.is_active());
+        assert!((l.last().copied().unwrap() - 0.5).abs() < 1e-3);
+
+        // Key released -> stays open during 50 ms tail (2400 samples), then closes after tail expires!
+        l.fill(0.5);
+        r.fill(0.5);
+        ptt.process_block(&mut l, &mut r, true, false, 50);
+        assert!(ptt.is_active(), "should stay active within 50ms release tail");
+        l.fill(0.5);
+        r.fill(0.5);
+        ptt.process_block(&mut l, &mut r, true, false, 50);
+        assert!(!ptt.is_active(), "should close once release tail + ramp complete");
+        assert!(l.last().copied().unwrap().abs() < 1e-4);
     }
 }

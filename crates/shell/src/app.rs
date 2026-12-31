@@ -113,6 +113,8 @@ pub enum Tick {
     Caffeine,
     /// Gentle 60s Bluetooth battery poll ONLY when `cfg.alerts.bt_battery_alerts` is enabled.
     BtBattery,
+    /// Periodic background IMAP Mail poll (every 40s when any mail account is configured, even with Mail closed).
+    MailPoll,
 }
 
 struct TrayMenu {
@@ -304,6 +306,15 @@ pub struct App {
     game_debounce: Option<Instant>,
     /// Scheduled receiving-island absorption pulses `(monitor_id, island, fire_at)` for landing `ClipDrop`s.
     pub pending_clip_absorb: Vec<(isize, Island, Instant)>,
+    /// Seen Inbox Mail `(account_lowercase, uid)` pairs so startup baseline never spams old emails,
+    /// while newly arriving unread emails fire both a Lumo toast and a clickable Notification Center card!
+    seen_mail_uids: HashSet<(String, u32)>,
+    mail_seeded: bool,
+    /// Monotonic synthetic notification ID generator for Lumo-originated Mail alerts (`0x7E00_0000+`).
+    next_mail_note_id: u32,
+    /// In-memory Lumo Mail notifications preserved across Windows `UserNotificationListener` snapshots
+    /// until the user clicks or dismisses them (`(id, account, uid, Note)`).
+    mail_notifs: Vec<(u32, String, u32, notify::Note)>,
     /// Seen Inbox Mail UIDs so initial sync never spams historical OTP emails into `Pill::Code`.
     seen_mail_otp_uids: HashSet<u32>,
     mail_otp_seeded: bool,
@@ -521,6 +532,10 @@ impl App {
             space_dnd_prev: None,
             game_debounce: None,
             pending_clip_absorb: Vec::new(),
+            seen_mail_uids: HashSet::new(),
+            mail_seeded: false,
+            next_mail_note_id: 0x7E00_0001,
+            mail_notifs: Vec::new(),
             seen_mail_otp_uids: HashSet::new(),
             mail_otp_seeded: false,
             note_tombstones: NoteTombstones::default(),
@@ -568,6 +583,10 @@ impl App {
         }
         if !run.hands_off && a.st.cfg.alerts.bt_battery_alerts {
             a.after(Tick::BtBattery, 4_000);
+        }
+        if !run.hands_off && !a.st.mail_accounts().is_empty() {
+            // Establish startup Mail baseline quickly, then poll every 40s in the background!
+            a.after(Tick::MailPoll, 5_000);
         }
         if !run.hands_off && a.st.cfg.look.wallpaper.live {
             a.sync_live_wallpaper();
@@ -1056,7 +1075,12 @@ impl App {
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
-            Tick::Display => self.rebuild(),
+            Tick::Display => {
+                self.rebuild();
+                if self.st.cfg.look.wallpaper.live {
+                    self.sync_live_wallpaper();
+                }
+            }
             Tick::Trim => {
                 let dragging = !matches!(self.grab, crate::input::Grab::None);
                 if dragging {
@@ -1209,14 +1233,18 @@ impl App {
             }
             Tick::VoiceMeters => {
                 if self.panel() == Some(&What::Voice) {
-                    self.st.voice.meters = self
+                    let meters = self
                         .st
                         .voice
                         .engine
                         .as_ref()
                         .map_or_else(os::voice::VoiceMeters::default, |e| e.meters());
+                    self.st.voice_ptt_active = meters.ptt_active;
+                    self.st.voice.meters = meters;
                     self.dirty |= topic::SOUND | topic::VIEW;
                     self.later(Tick::VoiceMeters, 33);
+                } else {
+                    self.st.voice_ptt_active = false;
                 }
             }
             Tick::DiskReveal => {
@@ -1240,6 +1268,12 @@ impl App {
                 if self.st.cfg.alerts.bt_battery_alerts && !self.run.hands_off {
                     jobs::bt_battery_poll(&self.link, std::sync::Arc::clone(&self.bt_tracker));
                     self.after(Tick::BtBattery, 60_000);
+                }
+            }
+            Tick::MailPoll => {
+                if !self.run.hands_off && !self.st.mail_accounts().is_empty() {
+                    self.poll_mail_background();
+                    self.after(Tick::MailPoll, 40_000);
                 }
             }
         }
@@ -3245,13 +3279,16 @@ impl App {
             What::Voice => {
                 self.st.voice.error = None;
                 self.st.voice.creating_preset = false;
+                self.st.voice_ptt_capturing = false;
                 jobs::voice_devices(&self.link);
-                self.st.voice.meters = self
+                let meters = self
                     .st
                     .voice
                     .engine
                     .as_ref()
                     .map_or_else(os::voice::VoiceMeters::default, |e| e.meters());
+                self.st.voice_ptt_active = meters.ptt_active;
+                self.st.voice.meters = meters;
                 self.later(Tick::VoiceMeters, 33);
             }
             What::Spaces => {
@@ -3568,7 +3605,15 @@ impl App {
             notify::Event::Denied => self.st.notes_denied = true,
             notify::Event::All(mut v, mut new) => {
                 self.st.notes_denied = false;
+                // Filter out phantom/empty shell notifications (blank title AND blank body) AND tombstones.
+                v.retain(State::is_visible_note);
                 self.note_tombstones.filter(&mut v, &mut new, Instant::now());
+                // Merge active Lumo-delivered Mail notifications so clicking them opens `What::Mail` directly.
+                for (_, _, _, mn) in &self.mail_notifs {
+                    if !v.iter().any(|existing| existing.id == mn.id) {
+                        v.insert(0, mn.clone());
+                    }
+                }
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
@@ -3594,8 +3639,11 @@ impl App {
             .or_else(|| self.st.toast_queue.iter().find(|t| t.note.id == id).map(|t| &t.note))
             .cloned();
         self.note_tombstones.dismiss(id, existing.as_ref(), now);
+        self.mail_notifs.retain(|(nid, _, _, _)| *nid != id);
         if id != 0 {
-            self.to.notes(notify::Cmd::Remove(id));
+            if id < 0x7E00_0000 {
+                self.to.notes(notify::Cmd::Remove(id));
+            }
             self.st.notes.retain(|n| n.id != id);
         }
         if let Some(n) = &existing {
@@ -3628,7 +3676,8 @@ impl App {
         }
         for n in &removed {
             self.note_tombstones.dismiss(n.id, Some(n), now);
-            if n.id != 0 {
+            self.mail_notifs.retain(|(nid, _, _, _)| *nid != n.id);
+            if n.id != 0 && n.id < 0x7E00_0000 {
                 self.to.notes(notify::Cmd::Remove(n.id));
             }
         }
@@ -3649,6 +3698,7 @@ impl App {
         }
         all.extend(self.st.toast_queue.iter().map(|t| t.note.clone()));
         self.note_tombstones.clear_all(&all, util::now(), now);
+        self.mail_notifs.clear();
         self.to.notes(notify::Cmd::Clear);
         self.st.notes.clear();
         self.st.expanded_note_groups.clear();
@@ -4122,6 +4172,14 @@ impl App {
                 self.cancel(Tick::BtBattery);
             }
         }
+        if was.mail.accounts != now.mail.accounts || was.feeds.mail != now.feeds.mail {
+            if !self.run.hands_off && !self.st.mail_accounts().is_empty() {
+                self.after(Tick::MailPoll, 1_500);
+            } else {
+                self.cancel(Tick::MailPoll);
+                self.mail_notifs.clear();
+            }
+        }
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);
         }
@@ -4386,6 +4444,8 @@ impl App {
     }
 
     /// Mount, update, or tear down Lumo's 60Hz DirectComposition GPU Live Wallpaper behind desktop icons.
+    /// Uses exact DPI-aware physical pixel geometry relative to `WorkerW`'s virtual desktop origin so the
+    /// live shader fills 100.0% of the monitor at every DPI scale (`100%–200%`) — never tiny in a corner!
     pub fn sync_live_wallpaper(&mut self) {
         let scene = crate::ui::wall_scene_for(self.st.cfg.look.wallpaper.preset);
         if !self.st.cfg.look.wallpaper.live || scene.is_none() || self.run.hands_off {
@@ -4394,17 +4454,26 @@ impl App {
         }
         let Some(scene) = scene else { return };
         let speed = self.st.cfg.look.wallpaper.live_speed;
-        let (w, h) = self.screens.first().map_or((1920, 1080), |s| (s.m.w.max(640), s.m.h.max(360)));
+        let geo = os::wallpaper::worker_geometry();
+        let (rx, ry, rw, rh) = lumo_compose::live_wall::worker_local_rect(
+            geo.virtual_x + geo.primary_rel_x,
+            geo.virtual_y + geo.primary_rel_y,
+            geo.primary_w.max(640),
+            geo.primary_h.max(360),
+            geo.virtual_x,
+            geo.virtual_y,
+        );
         if let Some((host_h, lw)) = self.live_wall.as_mut() {
             if lw.scene() != scene || (lw.speed() - speed).abs() > 0.01 {
                 let _ = lw.set_scene(scene, speed);
             }
-            win::place(*host_h, 0, 0, w, h);
-            let _ = lw.resize(w as f32, h as f32);
+            win::place(*host_h, rx, ry, rw, rh);
+            let _ = lw.resize(rw as f32, rh as f32);
         } else if let Some(worker_w) = os::wallpaper::find_desktop_worker_w() {
-            if let Ok(host_h) = win::wallpaper_host(worker_w, 0, 0, w, h) {
+            if let Ok(host_h) = win::wallpaper_host(worker_w, rx, ry, rw, rh) {
                 match lumo_compose::LiveWallpaper::new(&self.gfx, util::hwnd(host_h), scene, speed) {
-                    Ok(lw) => {
+                    Ok(mut lw) => {
+                        let _ = lw.resize(rw as f32, rh as f32);
                         self.live_wall = Some((host_h, lw));
                     }
                     Err(_) => {
@@ -4671,6 +4740,89 @@ impl App {
             tr("Removed cleanly").into()
         };
         self.say(&title, &body);
+    }
+
+    /// Background periodic IMAP poll that runs even when `What::Mail` is closed so newly arriving
+    /// unread emails deliver real Lumo toasts + Notification Center items within ~40s (zero UI stalls).
+    pub fn poll_mail_background(&mut self) {
+        let accounts = self.st.mail_accounts();
+        if accounts.is_empty() || self.st.mail.syncing {
+            return;
+        }
+        os::mail::poll_new_mail_async(accounts, 30, self.link.post(Msg::Mail));
+    }
+
+    /// Look up `(account_email, uid)` for a Lumo-generated Mail notification ID so clicking it opens
+    /// `What::Mail` straight to that exact message.
+    pub fn mail_notif_target(&self, note_id: u32) -> Option<(String, u32)> {
+        self.mail_notifs
+            .iter()
+            .find(|(nid, _, _, _)| *nid == note_id)
+            .map(|(_, acct, uid, _)| (acct.clone(), *uid))
+    }
+
+    /// Detect newly arrived unread Inbox emails (establishing a silent baseline on first sync so startup
+    /// never spams old mail), insert them into the visible Notifications list, and fire a Lumo toast
+    /// respecting DND and the user's notification placement corner!
+    fn notify_new_mail(&mut self, messages: &[os::mail::Message]) {
+        if !self.mail_seeded {
+            for m in messages {
+                self.seen_mail_uids.insert((m.account.trim().to_ascii_lowercase(), m.uid));
+            }
+            self.mail_seeded = true;
+            return;
+        }
+        let mut arrived: Vec<os::mail::Message> = Vec::new();
+        for m in messages {
+            let key = (m.account.trim().to_ascii_lowercase(), m.uid);
+            let is_new = self.seen_mail_uids.insert(key);
+            if is_new && m.unread {
+                arrived.push(m.clone());
+            }
+        }
+        if arrived.is_empty() {
+            return;
+        }
+        let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+        let dnd = self.quiet();
+        for m in arrived.into_iter().take(5).rev() {
+            let nid = self.next_mail_note_id;
+            self.next_mail_note_id = self.next_mail_note_id.wrapping_add(1).max(0x7E00_0001);
+            let sender = if !m.from_name.trim().is_empty() {
+                m.from_name.trim().to_string()
+            } else {
+                m.from_email.trim().to_string()
+            };
+            let title = if sender.is_empty() { m.subject.clone() } else { sender };
+            let body = if !m.snippet.trim().is_empty() && !m.subject.trim().is_empty() {
+                format!("{} — {}", m.subject.trim(), m.snippet.trim())
+            } else if !m.subject.trim().is_empty() {
+                m.subject.trim().to_string()
+            } else {
+                m.snippet.trim().to_string()
+            };
+            let note = notify::Note {
+                id: nid,
+                app: "Mail".into(),
+                aumid: format!("lumo:mail:{}:{}", m.account.trim().to_ascii_lowercase(), m.uid),
+                title,
+                body,
+                at: if m.at > 0 { m.at } else { util::now() },
+                face: None,
+                link: None,
+            };
+            if State::is_visible_note(&note) {
+                self.mail_notifs.insert(0, (nid, m.account.clone(), m.uid, note.clone()));
+                if self.mail_notifs.len() > 25 {
+                    self.mail_notifs.truncate(25);
+                }
+                self.st.notes.insert(0, note.clone());
+                if !dnd && !self.game {
+                    self.enqueue_toast(Toast::new(note, secs, To::Sender), false);
+                }
+            }
+        }
+        self.dirty |= topic::NOTES | topic::PILL | topic::MAIL;
     }
 
     /// Scan newly arrived unread Inbox emails for 2FA/OTP codes (ignoring historical emails on first sync).
@@ -5062,6 +5214,7 @@ impl App {
                 self.st.mail.error = None;
                 let messages = self.st.mail.filter_deleted_at(os::mail::MailFolder::Inbox, messages, Instant::now());
                 self.scan_mail_for_otp(&messages);
+                self.notify_new_mail(&messages);
                 self.st.mail.set_folder_messages(os::mail::MailFolder::Inbox, messages);
                 self.st.mail.total_inbox = total_inbox;
                 self.st.mail.last_sync = Some(util::now());
@@ -5106,6 +5259,7 @@ impl App {
                 let messages = self.st.mail.filter_deleted_at(folder, messages, Instant::now());
                 if folder == os::mail::MailFolder::Inbox {
                     self.scan_mail_for_otp(&messages);
+                    self.notify_new_mail(&messages);
                 }
                 self.st.mail.set_folder_messages(folder, messages);
                 if self.st.mail.folder == folder {
@@ -5258,6 +5412,23 @@ impl App {
                 self.st.mail.unsub_status = Some(message.clone());
                 if ok {
                     self.say(tr("Unsubscribed"), &message);
+                }
+            }
+            os::mail::Event::NewArrivals { messages } => {
+                let messages = self.st.mail.filter_deleted_at(os::mail::MailFolder::Inbox, messages, Instant::now());
+                self.scan_mail_for_otp(&messages);
+                self.notify_new_mail(&messages);
+                // Keep cached Inbox messages fresh if any new mail arrived while Mail was closed.
+                if !messages.is_empty() {
+                    let list = self.st.mail.messages_by_folder.entry(os::mail::MailFolder::Inbox).or_default();
+                    for m in messages.into_iter().rev() {
+                        if !list.iter().any(|e| e.uid == m.uid && e.account.eq_ignore_ascii_case(&m.account)) {
+                            list.insert(0, m);
+                        }
+                    }
+                    if self.st.mail.folder == os::mail::MailFolder::Inbox {
+                        self.st.mail.messages = list.clone();
+                    }
                 }
             }
             os::mail::Event::Error(e) => {

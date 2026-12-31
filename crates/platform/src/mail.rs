@@ -391,12 +391,56 @@ pub struct RichBody {
     pub attachments: Vec<(String, usize)>,
 }
 
+/// Tracks seen unread Inbox message keys (`account:uid`) across background polls so:
+/// 1. The initial startup sync establishes a baseline without spamming old mail,
+/// 2. Subsequent background polls emit ONLY newly arrived unread messages (`diff_new_unread`),
+/// 3. Re-polling the same UID never produces a duplicate alert!
+#[derive(Clone, Debug, Default)]
+pub struct NewMailTracker {
+    seeded: bool,
+    seen: std::collections::HashSet<(String, u32)>,
+}
+
+impl NewMailTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed the latest Inbox message list and return ONLY newly arrived unread messages.
+    /// First call always returns an empty `Vec` (baseline).
+    pub fn ingest(&mut self, messages: &[Message]) -> Vec<Message> {
+        let mut arrived = Vec::new();
+        for m in messages {
+            if m.folder != MailFolder::Inbox {
+                continue;
+            }
+            let key = (m.account.trim().to_ascii_lowercase(), m.uid);
+            let is_new = self.seen.insert(key);
+            if self.seeded && is_new && m.unread {
+                arrived.push(m.clone());
+            }
+        }
+        if !self.seeded {
+            self.seeded = true;
+        }
+        arrived
+    }
+
+    /// Reset baseline (e.g. when all mail accounts are disconnected).
+    pub fn reset(&mut self) {
+        self.seeded = false;
+        self.seen.clear();
+    }
+}
+
 /// Results posted back from asynchronous mail jobs.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Synced { messages: Vec<Message>, total_inbox: u32 },
     FolderSynced { folder: MailFolder, messages: Vec<Message>, total: u32 },
+    /// Newly arrived unread Inbox messages detected by background mail polling (empty on initial baseline).
+    NewArrivals { messages: Vec<Message> },
     Body { uid: u32, body: String },
     RichBody { uid: u32, rich: RichBody },
     RemoteImage { uid: u32, url: String, pixels: Pixels },
@@ -2638,6 +2682,60 @@ pub fn fetch_folder(account: Account, folder: MailFolder, max: usize, post: Post
     });
 }
 
+/// Lightweight background Inbox poll for email notifications even while the Mail panel is closed.
+/// Uses the shared per-account `NewMailTracker` so the first poll establishes a baseline (no startup
+/// spam) and subsequent polls emit `Event::NewArrivals { messages }` ONLY for newly arrived unread
+/// messages, while also posting `Event::Synced` to keep the unread counter fresh!
+pub fn poll_new_mail_async(accounts: Vec<Account>, max_per_account: usize, post: Post<Event>) {
+    static TRACKER: OnceLock<Mutex<NewMailTracker>> = OnceLock::new();
+    if accounts.is_empty() {
+        if let Ok(mut tr) = TRACKER.get_or_init(|| Mutex::new(NewMailTracker::new())).lock() {
+            tr.reset();
+        }
+        return;
+    }
+    crate::util::thread("mail-bg-poll", move || {
+        let mut all = Vec::new();
+        let mut total = 0u32;
+        let results: Vec<std::result::Result<(Vec<Message>, u32), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = accounts
+                .into_iter()
+                .map(|account| {
+                    s.spawn(move || {
+                        let Some(password) = load_password(&account.email) else {
+                            return Err(format!("No saved credentials for {}", account.email));
+                        };
+                        sync_folder(&account, &password, MailFolder::Inbox, max_per_account)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("Mail poll worker panicked".into())))
+                .collect()
+        });
+        let mut any_ok = false;
+        for (msgs, cnt) in results.into_iter().flatten() {
+            any_ok = true;
+            total = total.saturating_add(cnt);
+            all.extend(msgs);
+        }
+        if !any_ok {
+            return;
+        }
+        all.sort_by_key(|m| (std::cmp::Reverse(m.at), std::cmp::Reverse(m.uid)));
+        let newly_arrived = if let Ok(mut tr) = TRACKER.get_or_init(|| Mutex::new(NewMailTracker::new())).lock() {
+            tr.ingest(&all)
+        } else {
+            Vec::new()
+        };
+        post(Event::Synced { messages: all, total_inbox: total });
+        if !newly_arrived.is_empty() {
+            post(Event::NewArrivals { messages: newly_arrived });
+        }
+    });
+}
+
 /// Fetch messages for `folder` across multiple connected accounts in parallel, merging newest-first.
 pub fn fetch_folder_all(accounts: Vec<Account>, folder: MailFolder, max_per_account: usize, post: Post<Event>) {
     crate::util::thread("mail-folder-all", move || {
@@ -4133,6 +4231,37 @@ mod tests {
         assert!(!is_loopback_host("imap.gmail.com"));
         assert!(!is_loopback_host("127.0.0.2"));
         assert!(!is_loopback_host("localhost.evil.com"));
+    }
+
+    #[test]
+    fn new_mail_tracker_baselines_first_poll_and_dedups_arrivals() {
+        let mk = |acct: &str, uid: u32, unread: bool| Message {
+            account: acct.into(),
+            uid,
+            from_name: "Alice".into(),
+            from_email: "alice@example.com".into(),
+            subject: format!("Msg {uid}"),
+            snippet: "Hello".into(),
+            at: 1_767_000_000 + uid as i64,
+            unread,
+            starred: false,
+            folder: MailFolder::Inbox,
+        };
+        let mut tr = NewMailTracker::new();
+        // Baseline: existing unread messages must NOT spam alerts on startup.
+        assert!(tr.ingest(&[mk("me@gmail.com", 10, true), mk("me@gmail.com", 11, false)]).is_empty());
+        // Same UIDs re-polled -> still 0 alerts.
+        assert!(tr.ingest(&[mk("me@gmail.com", 10, true), mk("me@gmail.com", 11, false)]).is_empty());
+        // New unread UID 12 + already-read UID 13 -> alerts ONLY for UID 12!
+        let arrived = tr.ingest(&[
+            mk("me@gmail.com", 10, true),
+            mk("me@gmail.com", 12, true),
+            mk("me@gmail.com", 13, false),
+        ]);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].uid, 12);
+        // Re-polling UID 12 -> no duplicate alert!
+        assert!(tr.ingest(&[mk("me@gmail.com", 10, true), mk("me@gmail.com", 12, true)]).is_empty());
     }
 
     #[test]

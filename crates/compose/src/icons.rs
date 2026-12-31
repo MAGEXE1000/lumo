@@ -112,6 +112,15 @@ pub mod glyph {
     pub const IMAGE_FX: char = '\u{F253}';
     pub const BUNDLE_IO: char = '\u{F254}';
     pub const TRANSFER: char = '\u{F255}';
+    // Lumo v0.9.1 Voice Mixer Pro (PTT, Tone XY, Independent Fun FX) Coolicons v5 additions
+    pub const PTT: char = '\u{F256}';
+    pub const ROBOT_FX: char = '\u{F257}';
+    pub const MEGAPHONE: char = '\u{F258}';
+    pub const AUTOTUNE: char = '\u{F259}';
+    pub const PITCH_WAVE: char = '\u{F25A}';
+    pub const REVERB_WAVES: char = '\u{F25B}';
+    pub const EAR_DESTROYER: char = '\u{F25C}';
+    pub const SPARKLE_FX: char = '\u{F25D}';
 }
 
 /// Supported email providers for crisp multi-color vector brand emblems (`draw_provider_badge`).
@@ -859,6 +868,38 @@ const CI_BUNDLE_IO: &[Op] = &[
 const CI_TRANSFER: &[Op] = &[
     Op::Stroke("M8 12L12 16L16 12M12 16V4M6 20H18"),
 ];
+/// Official Coolicons v5 `line/round/radio-tower.svg` (Push-to-Talk transmit)
+const CI_PTT: &[Op] = &[
+    Op::Stroke("M12 13L8 21M12 13L16 21M12 9H12.01M15 6C16.65685 7.65685 16.65685 10.34315 15 12M18 3C21.31371 6.31371 21.31371 11.68629 18 15M9 12C7.34315 10.34315 7.34315 7.65685 9 6M6 15C2.68629 11.68629 2.68629 6.31371 6 3"),
+];
+/// Official Coolicons v5 `line/round/robot.svg` (Robot voice FX)
+const CI_ROBOT_FX: &[Op] = &[
+    Op::Stroke("M5 13C5 10.79086 6.79086 9 9 9H15C17.20914 9 19 10.79086 19 13V17C19 19.20914 17.20914 21 15 21H9C6.79086 21 5 19.20914 5 17ZM12 9V5M11 4C11 4.55228 11.44772 5 12 5C12.55228 5 13 4.55228 13 4C13 3.44772 12.55228 3 12 3C11.44772 3 11 3.44772 11 4ZM5 15H3M19 15H21M9 13V15M15 13V15"),
+];
+/// Official Coolicons v5 `line/round/megaphone.svg` (Megaphone voice FX)
+const CI_MEGAPHONE: &[Op] = &[
+    Op::Stroke("M11 8L17 5C18.83774 4.08113 21 5.16226 21 7V15C21 16.83774 18.83774 17.91887 17 17L11 14V8ZM11 8H6C4.34315 8 3 9.34315 3 11C3 12.65685 4.34315 14 6 14H11M5 14V19C5 20.10457 5.89543 21 7 21C8.10457 21 9 20.10457 9 19V14"),
+];
+/// Official Coolicons v5 `line/round/music-note-sparkle.svg` (Autotune pitch-snap FX)
+const CI_AUTOTUNE: &[Op] = &[
+    Op::Stroke("M4 17C4 18.65685 5.34315 20 7 20C8.65685 20 10 18.65685 10 17C10 15.34315 8.65685 14 7 14C5.34315 14 4 15.34315 4 17ZM10 17V8C10 6.16226 12.16226 5.08113 14 6L16 7M17 11C17 12 19 14 20 14C19 14 17 16 17 17C17 16 15 14 14 14C15 14 17 12 17 11Z"),
+];
+/// Official Coolicons v5 `line/round/wave-sine.svg` (Pitch shift / Tone pad)
+const CI_PITCH_WAVE: &[Op] = &[
+    Op::Stroke("M3 12C7 4 8 4 12 12C16 20 17 20 21 12"),
+];
+/// Official Coolicons v5 `line/round/waves.svg` (Cave / Hall Reverb FX)
+const CI_REVERB_WAVES: &[Op] = &[
+    Op::Stroke("M4 7C6 7 6 5 8 5C10 5 10 7 12 7C14 7 14 5 16 5C18 5 18 7 20 7M4 19C6 19 6 17 8 17C10 17 10 19 12 19C14 19 14 17 16 17C18 17 20 19 20 19M4 13C6 13 6 11 8 11C10 11 10 13 12 13C14 13 14 11 16 11C18 11 18 13 20 13"),
+];
+/// Official Coolicons v5 `line/round/zap-flame.svg` (Ear Destroyer overdrive FX)
+const CI_EAR_DESTROYER: &[Op] = &[
+    Op::Stroke("M9.41667 11.33333L11.5033 8.71013C11.83848 8.28876 11.53842 7.66667 11 7.66667H10.16667C9.43029 7.66667 8.83333 7.06971 8.83333 6.33333V4.33333C8.83333 3.89254 8.27771 3.6985 8.0033 4.04347L3.83003 9.28987C3.49485 9.71124 3.79491 10.33333 4.33333 10.33333H5.16667C5.90305 10.33333 6.5 10.93029 6.5 11.66667V13.66667C6.5 14.10746 7.05562 14.3015 7.33003 13.95653L9.41667 11.33333ZM17 9C17.33333 10.66667 18.33333 12 19.66667 13C20.66667 14 21 15.33333 21 17C21 19.20914 19.20914 21 17 21C14.79086 21 13 19.20914 13 17C13 16 13.33333 15.33333 13.66667 15M13.66667 15C13.66667 15.73638 14.26362 16.33333 15 16.33333C15.73638 16.33333 16.33333 15.73638 16.33333 15C16.33333 14 16 13.66667 15.66667 13C15 11.66667 15.33333 10.33333 17 9"),
+];
+/// Official Coolicons v5 `line/round/waveform-sparkle.svg` (AI Denoise & Fun FX)
+const CI_SPARKLE_FX: &[Op] = &[
+    Op::Stroke("M3 10V14M7 6V18M11 9V15M18 9C18 10 20 12 21 12C20 12 18 14 18 15C18 14 16 12 15 12C16 12 18 10 18 9Z"),
+];
 
 /// All glyphs supported natively by Coolicons vector rendering (verified by `parts.rs` pixel tests).
 pub const ALL_GLYPHS: &[char] = &[
@@ -1088,6 +1129,15 @@ pub const ALL_GLYPHS: &[char] = &[
     glyph::IMAGE_FX,
     glyph::BUNDLE_IO,
     glyph::TRANSFER,
+    // Lumo v0.9.1 Voice Mixer Pro (PTT, Tone XY, Independent Fun FX) Coolicons v5 additions
+    glyph::PTT,
+    glyph::ROBOT_FX,
+    glyph::MEGAPHONE,
+    glyph::AUTOTUNE,
+    glyph::PITCH_WAVE,
+    glyph::REVERB_WAVES,
+    glyph::EAR_DESTROYER,
+    glyph::SPARKLE_FX,
 ];
 
 /// Draw a rounded Coolicons 24×24 vector icon centred in `a`. Returns `true` if handled.
@@ -1310,6 +1360,15 @@ pub fn draw(p: &Painter, glyph: char, a: Rect, size: f32, col: Color) -> bool {
         glyph::IMAGE_FX => render_ops(p, CI_IMAGE_FX, ox, oy, u, sw, col),
         glyph::BUNDLE_IO => render_ops(p, CI_BUNDLE_IO, ox, oy, u, sw, col),
         glyph::TRANSFER => render_ops(p, CI_TRANSFER, ox, oy, u, sw, col),
+        // Lumo v0.9.1 Voice Mixer Pro (PTT, Tone XY, Independent Fun FX) Coolicons v5 additions
+        glyph::PTT => render_ops(p, CI_PTT, ox, oy, u, sw, col),
+        glyph::ROBOT_FX => render_ops(p, CI_ROBOT_FX, ox, oy, u, sw, col),
+        glyph::MEGAPHONE => render_ops(p, CI_MEGAPHONE, ox, oy, u, sw, col),
+        glyph::AUTOTUNE => render_ops(p, CI_AUTOTUNE, ox, oy, u, sw, col),
+        glyph::PITCH_WAVE => render_ops(p, CI_PITCH_WAVE, ox, oy, u, sw, col),
+        glyph::REVERB_WAVES => render_ops(p, CI_REVERB_WAVES, ox, oy, u, sw, col),
+        glyph::EAR_DESTROYER => render_ops(p, CI_EAR_DESTROYER, ox, oy, u, sw, col),
+        glyph::SPARKLE_FX => render_ops(p, CI_SPARKLE_FX, ox, oy, u, sw, col),
         _ => return false,
     }
     true

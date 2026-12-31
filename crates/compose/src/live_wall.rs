@@ -1,29 +1,44 @@
-//! Flagship Studio & Zero-CPU DirectComposition GPU Live Wallpaper Engine.
+//! Flagship Studio & Hardware D3D11 HLSL Live Wallpaper Engine.
 //!
-//! Provides 6 curated atmospheric studio-grade wallpapers (`WallScene`) that render cleanly as:
-//! 1. **Inline Settings gallery cards** (`draw_wall_preview`) with rounded corners and animated phase,
-//! 2. **Full-resolution static wallpapers** (`render_wall_rgba`) with Interleaved Gradient Noise
-//!    blue-noise dithering so dark gradients have zero 8-bit banding, and
-//! 3. **60–120Hz DirectComposition GPU live wallpapers** (`LiveWallpaper`) backed by 5 compact
-//!    layered D2D surfaces (`~1.63 MB` total RAM, well below `< 2.5 MB`) driven exclusively by
-//!    looping compositor keyframes (`0% CPU`, and `0% GPU/CPU` when `.set_paused(true)` is called).
-use crate::gfx::{Gfx, Layer};
-use crate::glass::span;
+//! Renders 6 curated, cinematic, fluidly animated scenes (`WallScene`) using TRUE GPU-accelerated
+//! D3D11 HLSL `ps_5_0` pixel shaders compiled once via Windows' built-in `d3dcompiler_47.dll`:
+//! 1. **Live Desktop Wallpaper (`LiveWallpaper`)**: Mounts a D3D11 flip-model `IDXGISwapChain1`
+//!    (`DXGI_SCALING_STRETCH` + `CompositionStretch::Fill` + `RelativeSizeAdjustment = (1, 1)`)
+//!    onto the desktop `WorkerW` host `HWND`, filling **100.0% of the physical monitor** at any
+//!    DPI (`100%..=200%`) — never shrinking into a corner on scene switch or resize! Runs at
+//!    smooth 60 Hz when visible and parks on a `Condvar` (`0.00% CPU, 0.00% GPU`) when paused.
+//! 2. **Full-Resolution Static Export (`render_wall_rgba`)**: Executes the **exact same HLSL
+//!    pixel shader** into a transient offscreen D3D11 render target at full physical monitor
+//!    resolution (with Interleaved Gradient Noise blue-noise dithering for zero banding and a
+//!    clean analytical CPU fallback if D3D11 is unavailable).
+//! 3. **Settings Gallery Previews (`draw_wall_preview`)**: Renders the **exact same HLSL scene**
+//!    with a tiny thread-local bitmap cache so Settings → Wallpaper redraws in `< 0.05 ms`.
+use crate::gfx::Gfx;
 use crate::painter::{Bitmap, Painter};
 use lumo_shapes::color::{rgb, Color};
 use lumo_shapes::Rect;
-use std::f32::consts::{PI, TAU};
+use std::cell::RefCell;
+use std::ffi::c_void;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::*;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
-/// The 6 flagship studio wallpapers available as both static dithered art and GPU live scenes.
+/// The 6 flagship studio wallpapers available as both full-resolution static art and 60 Hz HLSL GPU scenes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WallScene {
     ObsidianSilk,
@@ -43,6 +58,17 @@ impl WallScene {
         WallScene::DeepCaustics,
         WallScene::CelestialMesh,
     ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            WallScene::ObsidianSilk => 0,
+            WallScene::NorthernAurora => 1,
+            WallScene::AlpineTwilight => 2,
+            WallScene::AmberHorizon => 3,
+            WallScene::DeepCaustics => 4,
+            WallScene::CelestialMesh => 5,
+        }
+    }
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -68,22 +94,22 @@ impl WallScene {
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            WallScene::ObsidianSilk => "Velvet carbon waves",
-            WallScene::NorthernAurora => "Emerald polar ribbons",
-            WallScene::AlpineTwilight => "Glacial dusk ridges",
-            WallScene::AmberHorizon => "Warm solar dusk",
-            WallScene::DeepCaustics => "Abyssal light webs",
-            WallScene::CelestialMesh => "Luminous nebula folds",
+            WallScene::ObsidianSilk => "Velvet liquid silk",
+            WallScene::NorthernAurora => "Living arctic curtains",
+            WallScene::AlpineTwilight => "Volumetric dusk ridges",
+            WallScene::AmberHorizon => "Molten gold waves",
+            WallScene::DeepCaustics => "Luminous abyssal webs",
+            WallScene::CelestialMesh => "Flowing nebula currents",
         }
     }
 
     pub const fn palette_stops(self) -> &'static [Color] {
-        const OBSIDIAN: [Color; 4] = [rgb(0x06080e), rgb(0x162035), rgb(0x4f6894), rgb(0xaec6ec)];
-        const AURORA: [Color; 4] = [rgb(0x040a16), rgb(0x0b3a4a), rgb(0x14e6a8), rgb(0x8d52f8)];
-        const ALPINE: [Color; 4] = [rgb(0x0e1938), rgb(0x3f4e84), rgb(0xdc8b96), rgb(0xf7c39a)];
-        const AMBER: [Color; 4] = [rgb(0x120912), rgb(0x4c1a28), rgb(0xe0582c), rgb(0xffd68a)];
-        const CAUSTICS: [Color; 4] = [rgb(0x030d1b), rgb(0x072c48), rgb(0x1482a8), rgb(0x7ff5ff)];
-        const CELESTIAL: [Color; 4] = [rgb(0x110b27), rgb(0x3a63ff), rgb(0xd44bff), rgb(0x6eeeff)];
+        const OBSIDIAN: [Color; 4] = [rgb(0x060910), rgb(0x162238), rgb(0x4b6a9d), rgb(0xc2d8f7)];
+        const AURORA: [Color; 4] = [rgb(0x040b18), rgb(0x0c3e4d), rgb(0x15f0ac), rgb(0x9452ff)];
+        const ALPINE: [Color; 4] = [rgb(0x0d1838), rgb(0x445088), rgb(0xe3848e), rgb(0xffc996)];
+        const AMBER: [Color; 4] = [rgb(0x150812), rgb(0x521b29), rgb(0xe65b28), rgb(0xffda84)];
+        const CAUSTICS: [Color; 4] = [rgb(0x030e1e), rgb(0x083454), rgb(0x1594b8), rgb(0x8af8ff)];
+        const CELESTIAL: [Color; 4] = [rgb(0x0c0820), rgb(0x3a64ff), rgb(0xd846ff), rgb(0x63f0ff)];
         match self {
             WallScene::ObsidianSilk => &OBSIDIAN,
             WallScene::NorthernAurora => &AURORA,
@@ -95,649 +121,1262 @@ impl WallScene {
     }
 }
 
-#[inline]
-fn clamp01(x: f32) -> f32 {
-    x.clamp(0.0, 1.0)
+// ---------------------------------------------------------------------------
+// Exact Physical Monitor & WorkerW Coordinate Math (100% Fill at 100%..=200% DPI)
+// ---------------------------------------------------------------------------
+
+/// Compute the child window rectangle `(local_x, local_y, phys_w, phys_h)` inside desktop
+/// `WorkerW` for a monitor at virtual-screen physical bounds `(mon_x, mon_y, mon_w, mon_h)`
+/// when the virtual desktop origin (`SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN`) is `(virt_x, virt_y)`.
+///
+/// `WorkerW` spans the entire virtual desktop starting at `(virt_x, virt_y)`, so child windows
+/// placed on a monitor must be offset by `(mon_x - virt_x, mon_y - virt_y)` in physical pixels!
+pub fn worker_local_rect(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    virt_x: i32,
+    virt_y: i32,
+) -> (i32, i32, i32, i32) {
+    (mon_x - virt_x, mon_y - virt_y, mon_w.max(64), mon_h.max(64))
 }
 
-#[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = clamp01((x - e0) / (e1 - e0));
-    t * t * (3.0 - 2.0 * t)
+/// Resolve physical viewport dimensions `(w, h)` from a window's client dimensions, falling back
+/// safely when the window hasn't been laid out yet.
+pub fn physical_viewport_for(client_w: i32, client_h: i32, fallback_w: i32, fallback_h: i32) -> (f32, f32) {
+    if client_w >= 64 && client_h >= 64 {
+        (client_w as f32, client_h as f32)
+    } else {
+        (fallback_w.max(64) as f32, fallback_h.max(64) as f32)
+    }
 }
 
-#[inline]
-fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let k = clamp01(t);
-    [
-        a[0] + (b[0] - a[0]) * k,
-        a[1] + (b[1] - a[1]) * k,
-        a[2] + (b[2] - a[2]) * k,
-    ]
+/// Choose an aspect-matched, even-dimensioned swapchain size bounded by `max_dim` (e.g. `1024×576`
+/// on 16:9, `1024×640` on 16:10, `1024×438` on 21:9, `576×1024` on portrait) so the live shader
+/// stays razor-sharp with `< 1–2%` GPU load and zero aspect distortion.
+pub fn swapchain_size_for(phys_w: f32, phys_h: f32, max_dim: u32) -> (u32, u32) {
+    let pw = phys_w.max(64.0);
+    let ph = phys_h.max(64.0);
+    let cap = max_dim.clamp(256, 1920) as f32;
+    let scale = (cap / pw.max(ph)).min(1.0);
+    let even = |v: f32| (((v * scale).round() as u32).max(64) + 1) & !1;
+    (even(pw), even(ph))
 }
 
-#[inline]
-fn add3(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
-    [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k]
-}
-
-#[inline]
-fn screen3(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
-    let s = clamp01(k);
-    [
-        1.0 - (1.0 - a[0]) * (1.0 - b[0] * s),
-        1.0 - (1.0 - a[1]) * (1.0 - b[1] * s),
-        1.0 - (1.0 - a[2]) * (1.0 - b[2] * s),
-    ]
-}
-
-/// Fast deterministic hash (`0..1`) for organic starlight & micro-detail.
-#[inline]
-fn hash2(x: u32, y: u32) -> f32 {
-    let mut n = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
-    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
-    ((n ^ (n >> 16)) & 0x00ff_ffff) as f32 / 16_777_216.0
-}
-
-/// Interleaved Gradient Noise (Jorge Jimenez) — blue-noise-like spatial distribution
-/// that completely eliminates 8-bit color banding across dark silk & sky gradients.
-#[inline]
-fn ign(x: u32, y: u32) -> f32 {
-    let v = 52.982_918 * ((x as f32 * 0.067_110_56 + y as f32 * 0.005_837_15).fract());
-    v.fract() - 0.5
-}
-
-/// Smooth 2D value noise with cubic Hermite interpolation (fast, artifact-free).
-#[inline]
-fn vnoise(x: f32, y: f32) -> f32 {
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let h = |gx: i32, gy: i32| hash2(gx.wrapping_add(1024) as u32, gy.wrapping_add(2048) as u32);
-    let a = h(ix, iy);
-    let b = h(ix + 1, iy);
-    let c = h(ix, iy + 1);
-    let d = h(ix + 1, iy + 1);
-    a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy
-}
-
-/// 3-octave smooth fBm for organic aurora folds, mist, and alpine ridgelines.
-#[inline]
-fn fbm3(x: f32, y: f32) -> f32 {
-    let n1 = vnoise(x, y);
-    let n2 = vnoise(x * 2.03 + 7.1, y * 2.03 + 11.4);
-    let n3 = vnoise(x * 4.07 + 19.3, y * 4.07 + 3.7);
-    n1 * 0.57 + n2 * 0.29 + n3 * 0.14
-}
-
-/// Ridged multifractal 1D mountain profile for dramatic, craggy alpine peaks (never wavy sine hills).
-#[inline]
-fn alpine_ridge(u: f32, seed: f32) -> f32 {
-    let r1 = 1.0 - (vnoise(u * 2.6 + seed, seed * 0.43) * 2.0 - 1.0).abs();
-    let r2 = 1.0 - (vnoise(u * 5.8 + seed * 1.9, seed * 1.17) * 2.0 - 1.0).abs();
-    let r3 = 1.0 - (vnoise(u * 13.4 + seed * 3.1, seed * 2.09) * 2.0 - 1.0).abs();
-    (r1 * r1) * 0.56 + (r2 * r2) * 0.30 + (r3 * r3) * 0.14
-}
-
-struct AlpineLayer {
-    base_y: f32,
-    amp: f32,
-    seed: f32,
-    peak_u: f32,
-    peak_h: f32,
-    body_c: [f32; 3],
-    mist_c: [f32; 3],
-}
-
-struct LiveLayerMotion {
-    idx: usize,
-    drift_frac: (f32, f32),
-    drift_s: f32,
-    scale_range: (f32, f32),
-    scale_s: f32,
-    rot_deg: (f32, f32),
-    rot_s: f32,
-    op_range: (f32, f32),
-    op_s: f32,
-}
-
-/// Soft radial atmospheric light pool centered at `(cx, cy)` with anisotropic radii `(rx, ry)`.
-#[inline]
-fn radial_glow(u: f32, v: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
-    let dx = (u - cx) / rx;
-    let dy = (v - cy) / ry;
-    (-(dx * dx + dy * dy)).exp()
-}
-
-/// Evaluate one studio wallpaper pixel at normalized `(u, v)` in `0..1` and animation `phase`.
-fn eval_scene(scene: WallScene, u: f32, v: f32, phase: f32) -> [f32; 3] {
-    let ph = phase * TAU;
-    match scene {
-        WallScene::ObsidianSilk => {
-            // Deep obsidian carbon-indigo gradient canvas.
-            let mut col = mix3([0.022, 0.028, 0.048], [0.055, 0.074, 0.118], v * 0.78 + u * 0.22);
-            // Subtle architectural sapphire light pool from upper-right & lower-left depth.
-            let pool1 = radial_glow(u, v, 0.74 + 0.04 * ph.sin(), 0.26 + 0.03 * ph.cos(), 0.52, 0.42);
-            let pool2 = radial_glow(u, v, 0.22 - 0.03 * ph.cos(), 0.80, 0.48, 0.36);
-            col = add3(col, [0.08, 0.14, 0.28], pool1 * 0.65);
-            col = add3(col, [0.04, 0.07, 0.16], pool2 * 0.55);
-
-            // 3 sweeping sculpted satin silk ribbons curving across the frame.
-            let w1 = 0.58 - 0.28 * u + 0.13 * (u * 3.6 + ph * 0.5 + 0.4).sin() + 0.045 * (u * 7.2 - ph * 0.3).cos();
-            let d1 = v - w1;
-            let body1 = smoothstep(-0.34, 0.02, d1) * (1.0 - smoothstep(0.0, 0.30, d1));
-            let crest1 = (-(d1 * d1) / 0.0022).exp();
-            let rim1 = (-(d1 + 0.008).powi(2) / 0.00028).exp();
-            col = mix3(col, [0.10, 0.14, 0.23], body1 * 0.88);
-            col = add3(col, [0.24, 0.34, 0.52], crest1 * 0.52);
-            col = add3(col, [0.68, 0.80, 0.98], rim1 * 0.44 * (0.45 + 0.55 * (1.0 - (u - 0.62).abs())));
-
-            let w2 = 0.74 - 0.20 * u + 0.10 * (u * 4.4 - ph * 0.4 + 2.1).sin();
-            let d2 = v - w2;
-            let body2 = smoothstep(-0.22, 0.01, d2) * (1.0 - smoothstep(0.0, 0.24, d2));
-            let crest2 = (-(d2 * d2) / 0.0014).exp();
-            let rim2 = (-(d2 + 0.005).powi(2) / 0.00018).exp();
-            col = mix3(col, [0.06, 0.085, 0.145], body2 * 0.92);
-            col = add3(col, [0.18, 0.26, 0.42], crest2 * 0.45);
-            col = add3(col, [0.58, 0.72, 0.94], rim2 * 0.32);
-
-            let w3 = 0.34 - 0.16 * u + 0.09 * (u * 3.1 + ph * 0.35 + 4.0).sin();
-            let d3 = v - w3;
-            let rim3 = (-(d3 * d3) / 0.0016).exp();
-            col = add3(col, [0.20, 0.28, 0.45], rim3 * 0.26);
-
-            // Soft edge vignette so desktop chrome floats effortlessly.
-            let vig = 1.0 - 0.24 * ((u - 0.5).powi(2) + (v - 0.5).powi(2));
-            [clamp01(col[0] * vig), clamp01(col[1] * vig), clamp01(col[2] * vig)]
+fn query_hwnd_physical_size(hwnd: HWND) -> (f32, f32) {
+    unsafe {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w >= 64 && h >= 64 {
+                return (w as f32, h as f32);
+            }
         }
-        WallScene::NorthernAurora => {
-            // Deep Arctic polar midnight sky.
-            let mut col = mix3([0.014, 0.032, 0.078], [0.032, 0.095, 0.155], smoothstep(0.0, 0.92, v));
-            let warp = fbm3(u * 2.8 + ph * 0.18, v * 1.4 + 1.2);
-            let curtain_y = 0.42 + 0.12 * (u * 4.2 + ph * 0.5).sin() + 0.09 * (warp - 0.5);
-            let dist = v - curtain_y;
-
-            // Vertical aurora ray striations rising upward from the bright lower curtain edge.
-            let rays = 0.55 + 0.45 * (u * 24.0 + warp * 5.8 + ph * 0.7).sin() * (u * 11.0 - ph * 0.3).cos();
-            let lower_edge = smoothstep(0.11, -0.02, dist) * (-(dist.min(0.0) * 3.2).powi(2) * 0.72).exp();
-            let upper_plume = smoothstep(0.08, -0.34, dist) * (1.0 - smoothstep(-0.42, -0.06, dist)).max(0.25);
-            let primary = clamp01(lower_edge * (0.68 + 0.42 * rays));
-
-            // Luminous emerald -> cyan lower ribbon, violet-indigo upper crown.
-            let ribbon_col = mix3([0.06, 0.92, 0.66], [0.12, 0.78, 0.94], smoothstep(0.22, 0.78, u));
-            col = screen3(col, ribbon_col, primary * 0.86);
-            let crown_mask = smoothstep(0.06, -0.32, dist) * (1.0 - smoothstep(-0.46, -0.10, dist)).max(0.35);
-            col = screen3(col, [0.58, 0.30, 0.98], crown_mask * (0.48 + 0.42 * rays) * (0.35 + 0.65 * smoothstep(0.25, 0.88, u)));
-            let _ = upper_plume;
-
-            // Secondary distant aurora wave sweeping across upper-right.
-            let c2 = 0.25 + 0.09 * (u * 3.4 - ph * 0.4 + 1.5).sin() + 0.06 * (warp - 0.5);
-            let d2 = v - c2;
-            let wave2 = (-(d2 * d2) / 0.0065).exp() * smoothstep(0.12, 0.85, u);
-            col = screen3(col, [0.22, 0.86, 0.76], wave2 * 0.42 * (0.6 + 0.4 * rays));
-
-            // Ambient emerald reflection glow low over the dark alpine silhouette.
-            let ridge = 0.855
-                - 0.055 * (u * 5.2 + 0.7).sin().abs()
-                - 0.032 * fbm3(u * 6.5, 1.8)
-                - 0.025 * (1.0 - (u - 0.22).abs() * 3.0).max(0.0);
-            let mist = (-(v - ridge).powi(2) / 0.008).exp();
-            col = add3(col, [0.06, 0.26, 0.30], mist * 0.38);
-            let mountain = smoothstep(ridge - 0.004, ridge + 0.004, v);
-            col = mix3(col, [0.014, 0.024, 0.044], mountain * 0.94);
-
-            [clamp01(col[0]), clamp01(col[1]), clamp01(col[2])]
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w >= 64 && h >= 64 {
+                return (w as f32, h as f32);
+            }
         }
-        WallScene::AlpineTwilight => {
-            // Serene twilight sky: deep cobalt zenith -> periwinkle -> rose-gold alpenglow horizon.
-            let sky_mid = mix3([0.050, 0.092, 0.220], [0.245, 0.305, 0.515], smoothstep(0.0, 0.46, v));
-            let mut col = mix3(sky_mid, [0.880, 0.560, 0.595], smoothstep(0.32, 0.62, v));
-            col = mix3(col, [0.975, 0.785, 0.625], smoothstep(0.50, 0.68, v));
-            // Soft solar-dusk atmospheric bloom right behind the center-left mountain pass.
-            let sun = radial_glow(u, v, 0.36 + 0.03 * ph.sin(), 0.56, 0.38, 0.20);
-            col = add3(col, [0.98, 0.74, 0.56], sun * 0.28);
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(1920);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(1080);
+        physical_viewport_for(0, 0, sw, sh)
+    }
+}
 
-            // Soft drifting high-altitude twilight cirrus veil.
-            let cloud = fbm3(u * 4.5 + ph * 0.14, v * 8.0 + 0.4);
-            let cirrus = smoothstep(0.52, 0.80, cloud) * smoothstep(0.08, 0.28, v) * (1.0 - smoothstep(0.38, 0.56, v));
-            col = mix3(col, [0.96, 0.80, 0.84], cirrus * 0.26);
+// ---------------------------------------------------------------------------
+// Dynamic `d3dcompiler_47.dll` FFI (Built into Windows 10/11 — Zero External Crates)
+// ---------------------------------------------------------------------------
 
-            // 4 dramatic overlapping atmospheric-perspective alpine mountain ranges with craggy peaks & valley mist!
-            let layers = [
-                AlpineLayer { base_y: 0.60, amp: 0.24, seed: 1.4, peak_u: 0.24, peak_h: 0.13, body_c: [0.30, 0.32, 0.52], mist_c: [0.88, 0.68, 0.74] },
-                AlpineLayer { base_y: 0.69, amp: 0.22, seed: 4.7, peak_u: 0.74, peak_h: 0.14, body_c: [0.18, 0.22, 0.39], mist_c: [0.54, 0.48, 0.67] },
-                AlpineLayer { base_y: 0.79, amp: 0.19, seed: 8.3, peak_u: 0.42, peak_h: 0.10, body_c: [0.10, 0.13, 0.26], mist_c: [0.28, 0.31, 0.49] },
-                AlpineLayer { base_y: 0.89, amp: 0.15, seed: 12.6, peak_u: 0.86, peak_h: 0.08, body_c: [0.048, 0.068, 0.145], mist_c: [0.13, 0.17, 0.30] },
-            ];
-            for layer in layers {
-                let crag = alpine_ridge(u, layer.seed);
-                let summit = (1.0 - ((u - layer.peak_u).abs() / 0.22).min(1.0)).powf(1.45) * layer.peak_h;
-                let ridge = layer.base_y - layer.amp * crag - summit;
-                let m = smoothstep(ridge - 0.0028, ridge + 0.0028, v);
-                if m > 0.001 {
-                    let depth = clamp01((v - ridge) / 0.22);
-                    // Subtle sunlit left-slope / shadowed right-slope facet shading.
-                    let slope = alpine_ridge(u + 0.008, layer.seed) - crag;
-                    let facet = clamp01(0.5 - slope * 9.0);
-                    let rim = (-(v - ridge - 0.004).powi(2) / 0.00008).exp() * (0.40 + 0.60 * (1.0 - (u - 0.36).abs()));
-                    let mut mcol = mix3(layer.body_c, layer.mist_c, smoothstep(0.45, 1.0, depth) * 0.42);
-                    mcol = add3(mcol, [0.24, 0.18, 0.24], facet * (1.0 - depth) * 0.28);
-                    mcol = add3(mcol, [0.99, 0.80, 0.72], rim * 0.32);
-                    col = mix3(col, mcol, m);
+type D3DCompileFn = unsafe extern "system" fn(
+    p_src_data: *const c_void,
+    src_data_size: usize,
+    p_source_name: PCSTR,
+    p_defines: *const c_void,
+    p_include: *const c_void,
+    p_entrypoint: PCSTR,
+    p_target: PCSTR,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut Option<ID3DBlob>,
+    pp_error_msgs: *mut Option<ID3DBlob>,
+) -> HRESULT;
+
+static D3D_COMPILE: OnceLock<Option<D3DCompileFn>> = OnceLock::new();
+
+fn d3d_compile_fn() -> Option<D3DCompileFn> {
+    *D3D_COMPILE.get_or_init(|| unsafe {
+        for dll in [w!("d3dcompiler_47.dll"), w!("d3dcompiler_46.dll"), w!("d3dcompiler_43.dll")] {
+            if let Ok(module) = LoadLibraryW(dll) {
+                if let Some(proc) = GetProcAddress(module, s!("D3DCompile")) {
+                    let f: D3DCompileFn = std::mem::transmute(proc);
+                    return Some(f);
                 }
             }
-            [clamp01(col[0]), clamp01(col[1]), clamp01(col[2])]
         }
-        WallScene::AmberHorizon => {
-            // Deep velvet espresso-plum sky into glowing molten terracotta & champagne sunset.
-            let mut col = mix3([0.072, 0.036, 0.078], [0.240, 0.078, 0.145], smoothstep(0.0, 0.58, v));
-            let sun = radial_glow(u, v, 0.54 + 0.04 * ph.sin(), 0.52 + 0.02 * ph.cos(), 0.54, 0.34);
-            let core = radial_glow(u, v, 0.54 + 0.04 * ph.sin(), 0.50, 0.26, 0.16);
-            col = add3(col, [0.88, 0.32, 0.16], sun * 0.85);
-            col = add3(col, [1.00, 0.78, 0.42], core * 0.62);
-
-            // Sweeping sculptural warm silk horizon folds.
-            let f1 = 0.50 + 0.12 * (u * 3.2 - ph * 0.45 + 0.8).sin() + 0.04 * (u * 6.5).cos();
-            let d1 = v - f1;
-            let wave1 = smoothstep(-0.04, 0.08, d1) * (1.0 - smoothstep(0.08, 0.44, d1));
-            let rim1 = (-(d1 * d1) / 0.0018).exp();
-            col = mix3(col, [0.36, 0.12, 0.14], wave1 * 0.74);
-            col = add3(col, [1.00, 0.62, 0.28], rim1 * 0.55);
-
-            let f2 = 0.70 - 0.08 * u + 0.10 * (u * 3.8 + ph * 0.35 + 2.4).sin();
-            let d2 = v - f2;
-            let wave2 = smoothstep(-0.02, 0.06, d2);
-            let rim2 = (-(d2 * d2) / 0.0012).exp();
-            col = mix3(col, [0.13, 0.055, 0.088], wave2 * 0.86);
-            col = add3(col, [0.96, 0.46, 0.24], rim2 * 0.46);
-
-            let f3 = 0.86 + 0.06 * (u * 4.5 - ph * 0.25 + 4.1).sin();
-            let d3 = v - f3;
-            col = mix3(col, [0.065, 0.030, 0.055], smoothstep(-0.015, 0.04, d3) * 0.92);
-            col = add3(col, [0.98, 0.72, 0.38], (-(d3 * d3) / 0.0008).exp() * 0.28);
-
-            [clamp01(col[0]), clamp01(col[1]), clamp01(col[2])]
-        }
-        WallScene::DeepCaustics => {
-            // Abyssal marine cathedral depth gradient.
-            let mut col = mix3([0.042, 0.310, 0.455], [0.012, 0.052, 0.115], smoothstep(0.0, 0.94, v));
-            let surface_glow = radial_glow(u, v, 0.48 + 0.05 * ph.sin(), 0.04, 0.62, 0.46);
-            col = add3(col, [0.14, 0.68, 0.82], surface_glow * 0.62);
-
-            // Diagonal volumetric underwater sunbeams piercing downward.
-            let beam_coord = u * 7.8 - v * 2.4 + ph * 0.25;
-            let rays = (0.5 + 0.5 * beam_coord.sin()).powf(3.2) * (0.55 + 0.45 * (beam_coord * 1.9 + 1.1).cos());
-            let depth_fade = (1.0 - smoothstep(0.18, 0.95, v)) * (0.35 + 0.65 * (1.0 - (u - 0.5).abs()));
-            col = screen3(col, [0.30, 0.88, 0.98], rays * depth_fade * 0.36);
-
-            // Multi-scale organic caustic light web (primary cathedral network + crisp fine ripples).
-            let sx = u * 10.5 + 0.55 * (v * 5.8 + ph * 0.4).sin();
-            let sy = v * 7.6 + 0.55 * (u * 5.2 - ph * 0.35).cos();
-            let c1 = (sx + sy * 0.85 + ph * 0.5).sin() * (sx * 0.72 - sy * 1.15 - ph * 0.3).cos();
-            let c2 = (sx * 1.45 - sy * 0.65 - ph * 0.4).cos() * (sx * 0.55 + sy * 1.55 + ph * 0.6).sin();
-            let c3 = (sx * 2.1 + sy * 1.3 + ph * 0.7).sin() * (sx * 1.6 - sy * 1.9 - ph * 0.5).cos();
-            let web = (1.0 - (c1 + c2 * 0.85).abs().clamp(0.0, 1.0)).powf(6.0);
-            let web_fine = (1.0 - (c2 * 0.7 + c3 * 0.7).abs().clamp(0.0, 1.0)).powf(7.5);
-            let caustic_mask = (1.0 - smoothstep(0.24, 0.96, v)) * (0.38 + 0.62 * surface_glow);
-            col = screen3(col, [0.18, 0.88, 0.96], web * caustic_mask * 0.62);
-            col = screen3(col, [0.78, 0.99, 1.00], web_fine * caustic_mask * 0.52);
-
-            [clamp01(col[0]), clamp01(col[1]), clamp01(col[2])]
-        }
-        WallScene::CelestialMesh => {
-            // Apple-grade iridescent 3D folded mesh gradient over deep velvet cosmos.
-            let mut col = mix3([0.036, 0.024, 0.098], [0.072, 0.036, 0.165], u * 0.5 + v * 0.5);
-
-            // Domain-warped coordinates for sculptural organic mesh folds.
-            let wx = u + 0.12 * (v * 3.8 + ph * 0.45).sin() + 0.05 * (u * 5.2 - ph * 0.3).cos();
-            let wy = v + 0.11 * (u * 3.4 - ph * 0.40).cos() + 0.04 * (v * 6.0 + ph * 0.5).sin();
-
-            let g_cobalt = radial_glow(wx, wy, 0.22, 0.36, 0.40, 0.36);
-            let g_orchid = radial_glow(wx, wy, 0.74, 0.38, 0.38, 0.34);
-            let g_coral = radial_glow(wx, wy, 0.56, 0.74, 0.38, 0.30);
-            let g_cyan = radial_glow(wx, wy, 0.24, 0.72, 0.34, 0.28);
-
-            col = screen3(col, [0.20, 0.38, 1.00], g_cobalt * 0.80);
-            col = screen3(col, [0.84, 0.26, 1.00], g_orchid * 0.80);
-            col = screen3(col, [0.98, 0.38, 0.64], g_coral * 0.56);
-            col = screen3(col, [0.26, 0.88, 0.98], g_cyan * 0.52);
-
-            // Sweeping iridescent silk fold crest across the middle.
-            let fold = 0.56 - 0.18 * u + 0.14 * (u * 4.0 + ph * 0.45 + 0.6).sin();
-            let df = v - fold;
-            let ribbon = (-(df * df) / 0.0045).exp();
-            let sheen = (-(df * df) / 0.00055).exp();
-            let irid = mix3([0.42, 0.92, 1.00], [0.99, 0.68, 0.86], smoothstep(0.15, 0.85, u));
-            col = screen3(col, irid, ribbon * 0.42);
-            col = add3(col, [0.96, 0.94, 1.00], sheen * 0.26);
-
-            // Deep cosmic corner framing so the central folded mesh glows with rich 3D depth.
-            let vig = 1.0 - 0.36 * ((u - 0.5).powi(2) + (v - 0.5).powi(2));
-            [clamp01(col[0] * vig), clamp01(col[1] * vig), clamp01(col[2] * vig)]
-        }
-    }
+        None
+    })
 }
 
-/// Optional subtle full-resolution starlight pinpoints for night scenes (`NorthernAurora`, `CelestialMesh`).
-#[inline]
-fn star_sparkle(scene: WallScene, x: u32, y: u32, w: u32, h: u32) -> f32 {
-    if !matches!(scene, WallScene::NorthernAurora | WallScene::CelestialMesh) {
-        return 0.0;
-    }
-    let v = y as f32 / h.max(1) as f32;
-    let sky_limit = if scene == WallScene::NorthernAurora { 0.68 } else { 0.92 };
-    if v > sky_limit {
-        return 0.0;
-    }
-    // Quantize onto a ~3px grid on high-res so stars remain legible rather than sub-pixel dust.
-    let step = (w / 480).max(1);
-    let gx = x / step;
-    let gy = y / step;
-    let hval = hash2(gx.wrapping_mul(17) ^ 0x51a7, gy.wrapping_mul(31) ^ 0x9c3d);
-    let thresh = if scene == WallScene::NorthernAurora { 0.9972 } else { 0.9980 };
-    if hval <= thresh {
-        return 0.0;
-    }
-    let intensity = ((hval - thresh) / (1.0 - thresh)).powf(1.4);
-    let sky_fade = 1.0 - smoothstep(sky_limit * 0.65, sky_limit, v);
-    intensity * sky_fade * 0.72
-}
-
-/// Convert linear-ish 0..1 RGB + blue-noise dither into crisp 8-bit sRGB channels.
-#[inline]
-fn dither_rgb8(rgb_f: [f32; 3], x: u32, y: u32, sparkle: f32) -> [u8; 3] {
-    let d = ign(x, y) * (1.25 / 255.0);
-    let q = |c: f32| (clamp01(c + sparkle + d) * 255.0).round() as u8;
-    [q(rgb_f[0]), q(rgb_f[1]), q(rgb_f[2])]
-}
-
-/// Render a studio-grade wallpaper into straight RGBA bytes (`w * h * 4`) at full monitor
-/// resolution with organic Interleaved Gradient Noise dithering so gradients never band.
-pub fn render_wall_rgba(scene: WallScene, w: u32, h: u32) -> Vec<u8> {
-    render_wall_rgba_at_phase(scene, w, h, 0.0)
-}
-
-fn render_wall_rgba_at_phase(scene: WallScene, w: u32, h: u32, phase: f32) -> Vec<u8> {
-    let w = w.max(1);
-    let h = h.max(1);
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-
-    // Evaluate smooth low-frequency field on a studio grid (<= 768×432), then bilinearly upsample
-    // and apply full-resolution IGN blue-noise dithering + starlight so even 4K renders fast!
-    let gw = w.min(768);
-    let gh = h.min(432);
-    if gw == w && gh == h {
-        let inv_w = 1.0 / (w.max(2) - 1) as f32;
-        let inv_h = 1.0 / (h.max(2) - 1) as f32;
-        for y in 0..h {
-            let v = y as f32 * inv_h;
-            let row = (y as usize) * (w as usize) * 4;
-            for x in 0..w {
-                let u = x as f32 * inv_w;
-                let col = eval_scene(scene, u, v, phase);
-                let sp = star_sparkle(scene, x, y, w, h);
-                let [r, g, b] = dither_rgb8(col, x, y, sp);
-                let i = row + (x as usize) * 4;
-                out[i] = r;
-                out[i + 1] = g;
-                out[i + 2] = b;
-                out[i + 3] = 255;
+fn compile_hlsl(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    let compile = d3d_compile_fn().ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+    let mut code: Option<ID3DBlob> = None;
+    let mut errs: Option<ID3DBlob> = None;
+    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
+    let flags1: u32 = 1 << 15;
+    let hr = unsafe {
+        compile(
+            source.as_ptr() as *const c_void,
+            source.len(),
+            s!("lumo_wall.hlsl"),
+            std::ptr::null(),
+            std::ptr::null(),
+            entry,
+            target,
+            flags1,
+            0,
+            &mut code,
+            &mut errs,
+        )
+    };
+    if hr.is_err() {
+        #[cfg(test)]
+        if let Some(blob) = errs {
+            unsafe {
+                let ptr = blob.GetBufferPointer() as *const u8;
+                let len = blob.GetBufferSize();
+                let msg = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len));
+                eprintln!("HLSL compile error: {msg}");
             }
         }
-        return out;
+        return Err(Error::from_hresult(hr));
+    }
+    let blob = code.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+    unsafe {
+        let ptr = blob.GetBufferPointer() as *const u8;
+        let len = blob.GetBufferSize();
+        Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6 Flagship Studio HLSL Shaders (VS + Common Noise Library + 6 Distinct PS)
+// ---------------------------------------------------------------------------
+
+const HLSL_VS: &str = r#"
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+"#;
+
+const HLSL_COMMON: &str = r#"
+cbuffer Params : register(b0) {
+    float2 u_res;
+    float  u_time;
+    float  u_pad;
+};
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+static const float PI  = 3.14159265;
+static const float TAU = 6.28318530;
+
+float2x2 rot2(float a) {
+    float s = sin(a), c = cos(a);
+    return float2x2(c, -s, s, c);
+}
+
+float hash21(float2 p) {
+    p = frac(p * float2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return frac(p.x * p.y);
+}
+
+float2 hash22(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float fbm4(float2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    float2x2 m = float2x2(0.80, 0.60, -0.60, 0.80);
+    [unroll]
+    for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p = mul(m, p) * 2.04 + float2(13.7, 9.2);
+        a *= 0.50;
+    }
+    return v;
+}
+
+float fbm5(float2 p) {
+    float v = 0.0;
+    float a = 0.50;
+    float2x2 m = float2x2(0.80, 0.60, -0.60, 0.80);
+    [unroll]
+    for (int i = 0; i < 5; i++) {
+        v += a * vnoise(p);
+        p = mul(m, p) * 2.03 + float2(7.3, 15.1);
+        a *= 0.50;
+    }
+    return v;
+}
+
+float3 screen_blend(float3 a, float3 b, float k) {
+    return 1.0 - (1.0 - a) * (1.0 - saturate(b * k));
+}
+
+// Filmic soft-shoulder rolloff keeps highlights luminous without harsh digital clipping.
+float3 filmic_soft(float3 c) {
+    c = max(c, 0.0);
+    return c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
+}
+
+// Interleaved Gradient Noise (Jorge Jimenez) — zero 8-bit color banding across dark gradients.
+float ign(float2 px) {
+    return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))) - 0.5;
+}
+
+float4 finalize_color(float3 col, float2 uv, float2 px, float vig_amt) {
+    float2 d = uv - 0.5;
+    float vig = 1.0 - vig_amt * dot(d, d);
+    col = saturate(col * vig + ign(px) * (1.25 / 255.0));
+    return float4(col, 1.0);
+}
+"#;
+
+/// 1. Obsidian Silk — Grand sweeping velvet liquid silk drapery with analytic 3D satin specular lighting.
+const HLSL_OBSIDIAN_SILK: &str = r#"
+float silk_height(float2 p, float t) {
+    // Low-frequency sweeping domain warp for grand, luxurious satin folds (never busy/crinkled).
+    float2 q = float2(
+        fbm4(p * 0.55 + float2(t * 0.08, -t * 0.05)),
+        fbm4(p * 0.55 + float2(-t * 0.06 + 3.8, t * 0.07 + 1.6))
+    );
+    float2 r = float2(
+        fbm4(p * 0.72 + 1.05 * q + float2(t * 0.05 + 1.4, t * 0.04 + 6.2)),
+        fbm4(p * 0.72 + 1.05 * q + float2(-t * 0.04 + 5.9, -t * 0.06 + 2.3))
+    );
+    // Broad undulating satin drapery ribbons flowing diagonally across the display.
+    float fold1 = sin(p.y * 2.35 + p.x * 0.95 + 1.65 * r.x + t * 0.24);
+    float fold2 = sin(p.y * 3.80 - p.x * 0.75 + 1.25 * q.y - t * 0.18);
+    float swell = fbm4(p * 0.65 + 0.85 * r);
+    return fold1 * 0.52 + fold2 * 0.24 + swell * 0.24;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0) * 1.25;
+    float t = u_time * 0.80;
+
+    float h = silk_height(p, t);
+    float eps = 0.018;
+    float hx = silk_height(p + float2(eps, 0.0), t);
+    float hy = silk_height(p + float2(0.0, eps), t);
+    float3 N = normalize(float3((h - hx) / eps * 0.52, (h - hy) / eps * 0.52, 1.0));
+
+    // Broad gliding studio key & subtle sapphire rim lights across the velvet folds.
+    float3 L1 = normalize(float3(0.45 * cos(t * 0.14) + 0.30, -0.62 + 0.12 * sin(t * 0.11), 0.78));
+    float3 L2 = normalize(float3(-0.62, 0.38 * cos(t * 0.12), 0.62));
+    float3 V  = float3(0.0, 0.0, 1.0);
+
+    float diff1 = saturate(dot(N, L1));
+    float diff2 = saturate(dot(N, L2));
+    float3 H1 = normalize(L1 + V);
+    float3 H2 = normalize(L2 + V);
+    float spec1 = pow(saturate(dot(N, H1)), 26.0);
+    float spec2 = pow(saturate(dot(N, H2)), 14.0);
+    float fresnel = pow(1.0 - saturate(N.z), 2.4);
+
+    // Deep obsidian-midnight velvet with luminous slate-blue satin crests.
+    float3 valley = float3(0.014, 0.019, 0.036);
+    float3 mid    = float3(0.056, 0.086, 0.158);
+    float3 crest  = float3(0.145, 0.215, 0.355);
+    float3 base = lerp(valley, mid, smoothstep(-0.65, 0.28, h));
+    base = lerp(base, crest, smoothstep(0.22, 0.88, h) * 0.72);
+
+    float3 col = base * (0.48 + 0.85 * diff1);
+    col += float3(0.08, 0.14, 0.28) * diff2 * 0.45;
+    float irid = 0.5 + 0.5 * sin(h * 3.8 + uv.x * 2.5 + t * 0.25);
+    float3 sheen_col = lerp(float3(0.46, 0.66, 0.96), float3(0.78, 0.86, 1.00), irid);
+    col += sheen_col * spec1 * 0.88;
+    col += float3(0.28, 0.44, 0.80) * spec2 * 0.36;
+    col += lerp(float3(0.22, 0.36, 0.68), float3(0.58, 0.74, 0.96), irid) * fresnel * 0.42;
+
+    // Fine luminous edge rim tracing the sweeping silk crests.
+    float ribbon = pow(saturate(1.0 - abs(h - 0.32) * 2.2), 6.0);
+    col += float3(0.52, 0.70, 0.98) * ribbon * (0.28 + 0.32 * diff1);
+
+    col = lerp(col, filmic_soft(col * 1.12), 0.40);
+    return finalize_color(col, uv, i.pos.xy, 0.34);
+}
+"#;
+
+/// 2. Northern Aurora — Multi-layered 3D waving emerald/cyan/violet borealis curtains, twinkling stars & alpine horizon.
+const HLSL_NORTHERN_AURORA: &str = r#"
+float star_layer(float2 uv, float aspect, float scale, float t, float seed) {
+    float2 gv = uv * float2(aspect, 1.0) * scale;
+    float2 id = floor(gv);
+    float2 f = frac(gv) - 0.5;
+    float2 rnd = hash22(id + seed);
+    float exists = step(0.955, rnd.x);
+    float2 off = (rnd - 0.5) * 0.68;
+    float d = length(f - off);
+    float core = smoothstep(0.11, 0.015, d);
+    float twinkle = 0.55 + 0.45 * sin(t * (1.8 + rnd.y * 2.8) + rnd.x * 40.0);
+    return exists * core * twinkle;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    float t = u_time * 0.75;
+
+    // Deep arctic midnight twilight sky.
+    float3 sky = lerp(float3(0.010, 0.022, 0.062), float3(0.024, 0.072, 0.138), smoothstep(0.0, 0.86, uv.y));
+    sky += float3(0.015, 0.045, 0.080) * exp(-pow((uv.y - 0.74) * 3.8, 2.0));
+
+    // Crisp twinkling arctic starfield in the upper sky.
+    float stars = star_layer(uv, aspect, 42.0, t, 11.3) * 0.85 + star_layer(uv, aspect, 78.0, t * 1.2, 47.9) * 0.55;
+    sky += float3(0.84, 0.93, 1.00) * stars * (1.0 - smoothstep(0.55, 0.82, uv.y));
+
+    // 3D layered perspective aurora curtains marching smoothly across depth slices!
+    float3 aurora = float3(0.0, 0.0, 0.0);
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y);
+    [unroll]
+    for (int s = 0; s < 10; s++) {
+        float fi = (float)s / 9.0;
+        float depth = 1.0 + fi * 1.55;
+        float sx = p.x * depth * 0.85 + sin(t * 0.22 + fi * 2.1) * 0.16;
+        float wave = 0.44 - fi * 0.16
+            + 0.10 * sin(sx * 2.6 + t * 0.48 + fi * 1.4)
+            + 0.055 * cos(sx * 5.2 - t * 0.36 + fi * 2.7)
+            + 0.05 * (fbm4(float2(sx * 1.8 + t * 0.18, fi * 2.5 + t * 0.09)) - 0.5);
+
+        float dy = uv.y - wave;
+        // Sharp luminous lower curtain edge rising into tall shimmering vertical light rays.
+        float lower = smoothstep(0.07, -0.012, dy);
+        float rise  = exp(-pow(max(-dy, 0.0) * (3.6 + fi * 1.2), 1.45));
+        float rays  = 0.48 + 0.52 * sin(sx * 19.0 + fbm4(float2(sx * 3.5, t * 0.28 + fi)) * 6.5 + t * 0.95);
+        float shimmer = 0.65 + 0.35 * sin(sx * 34.0 - t * 1.6 + fi * 5.0);
+        float band = lower * rise * rays * shimmer * (0.28 - fi * 0.015);
+
+        // Realistic altitude spectral transition: luminous emerald base -> cyan mid -> violet/magenta crown.
+        float alt = saturate(-dy * 3.4);
+        float3 c_low  = lerp(float3(0.08, 0.98, 0.64), float3(0.10, 0.82, 0.98), saturate(0.25 + uv.x * 0.65 + 0.15 * sin(t * 0.3 + fi)));
+        float3 c_high = lerp(float3(0.28, 0.52, 0.98), float3(0.70, 0.24, 0.96), smoothstep(0.25, 0.95, alt));
+        float3 c_slice = lerp(c_low, c_high, smoothstep(0.18, 0.88, alt));
+        aurora += c_slice * band;
     }
 
-    let mut grid = vec![[0.0f32; 3]; (gw as usize) * (gh as usize)];
-    let inv_gw = 1.0 / (gw.max(2) - 1) as f32;
-    let inv_gh = 1.0 / (gh.max(2) - 1) as f32;
-    for gy in 0..gh {
-        let v = gy as f32 * inv_gh;
-        let grow = (gy as usize) * (gw as usize);
-        for gx in 0..gw {
-            let u = gx as f32 * inv_gw;
-            grid[grow + gx as usize] = eval_scene(scene, u, v, phase);
+    float3 col = screen_blend(sky, aurora, 0.96);
+
+    // Subtle atmospheric emerald-teal glow bouncing off the low arctic mist.
+    float mist_glow = exp(-pow((uv.y - 0.80) * 6.5, 2.0));
+    col += float3(0.05, 0.24, 0.26) * mist_glow * (0.45 + 0.25 * sin(t * 0.35));
+
+    // Crisp multi-ridge dark arctic alpine silhouette + subtle icy shoreline reflection.
+    float r_far = 0.815
+        - 0.075 * pow(1.0 - abs(vnoise(float2(uv.x * 4.2 + 1.1, 2.0)) * 2.0 - 1.0), 1.8)
+        - 0.025 * pow(1.0 - abs(vnoise(float2(uv.x * 11.5 + 3.4, 5.2)) * 2.0 - 1.0), 1.6);
+    float r_near = 0.875
+        - 0.055 * pow(1.0 - abs(vnoise(float2(uv.x * 5.6 + 7.2, 1.3)) * 2.0 - 1.0), 2.0)
+        - 0.018 * pow(1.0 - abs(vnoise(float2(uv.x * 15.0 + 2.8, 4.1)) * 2.0 - 1.0), 1.6);
+
+    float m_far = smoothstep(r_far - 0.0025, r_far + 0.0025, uv.y);
+    float3 far_col = lerp(float3(0.032, 0.068, 0.112), float3(0.014, 0.026, 0.048), saturate((uv.y - r_far) * 9.0));
+    col = lerp(col, far_col, m_far * 0.92);
+
+    float m_near = smoothstep(r_near - 0.0025, r_near + 0.0025, uv.y);
+    float3 near_col = float3(0.008, 0.014, 0.026);
+    // Faint reflected aurora shimmer on dark arctic fjord along bottom edge.
+    float lake = smoothstep(0.915, 0.935, uv.y);
+    float3 refl = aurora * 0.16 * (0.7 + 0.3 * sin(uv.y * 120.0 + t * 2.2));
+    near_col += refl * lake;
+    col = lerp(col, near_col, m_near);
+
+    col = lerp(col, filmic_soft(col * 1.08), 0.35);
+    return finalize_color(col, uv, i.pos.xy, 0.22);
+}
+"#;
+
+/// 3. Alpine Twilight — Atmospheric parallax mountain ridges, drifting volumetric backlit twilight clouds & breathing dusk sunbeams.
+const HLSL_ALPINE_TWILIGHT: &str = r#"
+float ridge_profile(float x, float seed) {
+    float r1 = 1.0 - abs(vnoise(float2(x * 2.5 + seed, seed * 0.43)) * 2.0 - 1.0);
+    float r2 = 1.0 - abs(vnoise(float2(x * 5.9 + seed * 1.9, seed * 1.17)) * 2.0 - 1.0);
+    float r3 = 1.0 - abs(vnoise(float2(x * 13.8 + seed * 3.1, seed * 2.09)) * 2.0 - 1.0);
+    return r1 * r1 * 0.56 + r2 * r2 * 0.30 + r3 * r3 * 0.14;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    float t = u_time * 0.55;
+
+    // Rich twilight sky: deep sapphire zenith -> dusk periwinkle -> rose coral -> golden peach horizon.
+    float3 sky = lerp(float3(0.042, 0.078, 0.205), float3(0.240, 0.285, 0.505), smoothstep(0.0, 0.42, uv.y));
+    sky = lerp(sky, float3(0.865, 0.495, 0.555), smoothstep(0.28, 0.56, uv.y));
+    sky = lerp(sky, float3(0.995, 0.785, 0.585), smoothstep(0.46, 0.65, uv.y));
+
+    // Breathing golden dusk solar glow + volumetric god-rays fanning softly from the mountain pass!
+    float2 sun_pos = float2(0.38 + 0.025 * sin(t * 0.18), 0.565);
+    float2 ds = (uv - sun_pos) * float2(aspect, 1.0);
+    float sun_dist = length(ds);
+    float sun_glow = exp(-sun_dist * 2.6) * (0.88 + 0.12 * sin(t * 0.45));
+    float angle = atan2(ds.y, ds.x);
+    float rays = pow(0.5 + 0.5 * sin(angle * 11.0 + t * 0.25), 2.5)
+               * (0.55 + 0.45 * cos(angle * 23.0 - t * 0.18));
+    float ray_mask = exp(-sun_dist * 2.1) * (1.0 - smoothstep(0.58, 0.72, uv.y));
+    sky += float3(1.00, 0.74, 0.50) * sun_glow * 0.44;
+    sky += float3(1.00, 0.80, 0.60) * rays * ray_mask * 0.24;
+
+    // Drifting volumetric twilight clouds with warm sunlit coral-gold undersides!
+    float2 cuv = float2(uv.x * aspect * 1.45 + t * 0.045, uv.y * 3.8);
+    float2 cwarp = float2(fbm4(cuv * 0.8 + float2(t * 0.02, 1.2)), fbm4(cuv * 0.8 + float2(4.1, -t * 0.015)));
+    float cdens = fbm5(cuv + cwarp * 0.9);
+    float cdens_light = fbm5(cuv + cwarp * 0.9 + float2(0.0, 0.16));
+    float cmask = smoothstep(0.47, 0.78, cdens) * smoothstep(0.04, 0.22, uv.y) * (1.0 - smoothstep(0.40, 0.58, uv.y));
+    float backlit = saturate((cdens - cdens_light) * 2.8 + 0.48) * (0.5 + 0.5 * exp(-sun_dist * 1.9));
+    float3 cloud_col = lerp(float3(0.28, 0.30, 0.52), float3(1.00, 0.76, 0.68), backlit);
+    sky = lerp(sky, cloud_col, cmask * 0.62);
+
+    float3 col = sky;
+
+    // 5 atmospheric-perspective craggy alpine ranges with sunlit facets & drifting valley mist!
+    static const float  base_y[5] = { 0.56, 0.64, 0.72, 0.81, 0.90 };
+    static const float  amp_y[5]  = { 0.21, 0.20, 0.18, 0.16, 0.13 };
+    static const float  seeds[5]  = { 1.4,  4.7,  8.3,  12.6, 17.2 };
+    static const float  peaks[5]  = { 0.22, 0.76, 0.44, 0.85, 0.16 };
+    static const float  peakh[5]  = { 0.12, 0.13, 0.09, 0.08, 0.07 };
+    static const float3 bodies[5] = {
+        float3(0.32, 0.33, 0.55),
+        float3(0.21, 0.24, 0.43),
+        float3(0.13, 0.16, 0.31),
+        float3(0.075, 0.098, 0.205),
+        float3(0.036, 0.052, 0.115)
+    };
+    static const float3 mists[5] = {
+        float3(0.92, 0.68, 0.72),
+        float3(0.64, 0.52, 0.70),
+        float3(0.38, 0.36, 0.56),
+        float3(0.20, 0.24, 0.40),
+        float3(0.10, 0.14, 0.26)
+    };
+
+    [unroll]
+    for (int k = 0; k < 5; k++) {
+        // Subtle parallax drift makes distant valleys feel alive without seasickness.
+        float px = uv.x + sin(t * 0.08 + k * 0.5) * (0.004 * (k + 1));
+        float crag = ridge_profile(px, seeds[k]);
+        float summit = pow(1.0 - min(abs(uv.x - peaks[k]) / 0.22, 1.0), 1.45) * peakh[k];
+        float ridge = base_y[k] - amp_y[k] * crag - summit;
+        float m = smoothstep(ridge - 0.0022, ridge + 0.0022, uv.y);
+        if (m > 0.001) {
+            float depth = saturate((uv.y - ridge) / 0.20);
+            float slope = ridge_profile(px + 0.007, seeds[k]) - crag;
+            float sunlit = saturate(0.5 - slope * 10.0) * (1.0 - depth * 0.75);
+            float rim = exp(-pow((uv.y - ridge - 0.003) * 110.0, 2.0)) * (0.45 + 0.55 * exp(-abs(uv.x - sun_pos.x) * 2.2));
+            // Soft drifting valley fog hugs the base of each mountain range.
+            float fog_n = fbm4(float2(uv.x * 4.5 - t * (0.03 + k * 0.008), k * 3.1 + uv.y * 6.0));
+            float fog = smoothstep(0.32, 0.98, depth) * (0.28 + 0.34 * fog_n);
+            float3 mcol = lerp(bodies[k], mists[k], fog);
+            mcol += float3(0.30, 0.20, 0.24) * sunlit * (0.42 - k * 0.06);
+            mcol += float3(1.00, 0.78, 0.66) * rim * (0.38 - k * 0.05);
+            col = lerp(col, mcol, m);
         }
     }
 
-    let sx = (gw - 1) as f32 / (w.max(2) - 1) as f32;
-    let sy = (gh - 1) as f32 / (h.max(2) - 1) as f32;
-    let gwu = gw as usize;
+    col = lerp(col, filmic_soft(col * 1.04), 0.28);
+    return finalize_color(col, uv, i.pos.xy, 0.16);
+}
+"#;
+
+/// 4. Amber Horizon — Sweeping molten-gold, copper & velvet-plum liquid silk waves with rising golden embers.
+const HLSL_AMBER_HORIZON: &str = r#"
+float amber_silk(float2 p, float t) {
+    float2 q = float2(
+        fbm4(p * 1.2 + float2(t * 0.13, -t * 0.07)),
+        fbm4(p * 1.2 + float2(-t * 0.10 + 3.4, t * 0.09 + 6.1))
+    );
+    float w = fbm4(p * 1.5 + 2.2 * q + float2(t * 0.06, 0.0));
+    float ribbon = sin(p.y * 4.2 + p.x * 0.9 + 2.6 * q.x - t * 0.32);
+    return w * 0.58 + ribbon * 0.42;
+}
+
+float ember_dust(float2 uv, float aspect, float t, float scale, float seed) {
+    float2 p = uv * float2(aspect, 1.0) * scale;
+    p.y += t * (0.55 + seed * 0.08);
+    p.x += sin(p.y * 0.6 + t * 0.8 + seed) * 0.35;
+    float2 id = floor(p);
+    float2 f = frac(p) - 0.5;
+    float2 rnd = hash22(id + seed * 17.3);
+    float show = step(0.90, rnd.x);
+    float2 pos = (rnd - 0.5) * 0.65;
+    float r = 0.055 + 0.065 * rnd.y;
+    float glow = exp(-dot(f - pos, f - pos) / (r * r));
+    float pulse = 0.55 + 0.45 * sin(t * 2.4 + rnd.x * 25.0);
+    return show * glow * pulse;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0) * 1.38;
+    float t = u_time * 0.85;
+
+    // Deep velvet espresso-plum sky warming into solar molten horizon.
+    float3 col = lerp(float3(0.062, 0.024, 0.068), float3(0.245, 0.068, 0.135), smoothstep(0.0, 0.56, uv.y));
+
+    float2 sun = float2(0.52 + 0.045 * sin(t * 0.18), 0.48 + 0.02 * cos(t * 0.14));
+    float2 ds = (uv - sun) * float2(aspect * 0.72, 1.35);
+    float horizon_glow = exp(-dot(ds, ds) * 2.4);
+    float solar_core   = exp(-dot(ds, ds) * 9.5);
+    col += float3(0.88, 0.30, 0.14) * horizon_glow * 0.82;
+    col += float3(1.00, 0.78, 0.40) * solar_core * 0.74;
+
+    // Analytic 3D molten liquid-silk horizon waves!
+    float h = amber_silk(p, t);
+    float eps = 0.012;
+    float hx = amber_silk(p + float2(eps, 0.0), t);
+    float hy = amber_silk(p + float2(0.0, eps), t);
+    float3 N = normalize(float3((h - hx) / eps * 0.82, (h - hy) / eps * 0.82, 1.0));
+
+    float3 L = normalize(float3(sun.x - uv.x, sun.y - uv.y - 0.25, 0.62));
+    float3 H = normalize(L + float3(0.0, 0.0, 1.0));
+    float spec = pow(saturate(dot(N, H)), 18.0);
+    float fresnel = pow(1.0 - saturate(N.z), 2.4);
+
+    // Three cascading sculptural molten silk horizon folds in the lower two-thirds.
+    float f1 = 0.48 + 0.09 * sin(p.x * 2.1 - t * 0.32 + h * 1.1);
+    float d1 = uv.y - f1;
+    float m1 = smoothstep(-0.04, 0.07, d1);
+    float rim1 = exp(-pow(d1 * 22.0, 2.0));
+    float3 silk1 = lerp(float3(0.30, 0.09, 0.12), float3(0.14, 0.045, 0.082), saturate(d1 * 2.8));
+    silk1 += float3(1.00, 0.56, 0.22) * spec * 0.55 + float3(0.95, 0.42, 0.20) * fresnel * 0.35;
+    col = lerp(col, silk1, m1 * 0.82);
+    col += float3(1.00, 0.72, 0.32) * rim1 * (0.52 + 0.35 * horizon_glow);
+
+    float f2 = 0.70 - 0.05 * p.x + 0.08 * sin(p.x * 2.7 + t * 0.26 + 2.1 + h * 0.9);
+    float d2 = uv.y - f2;
+    float m2 = smoothstep(-0.025, 0.045, d2);
+    float rim2 = exp(-pow(d2 * 28.0, 2.0));
+    float3 silk2 = float3(0.085, 0.032, 0.062) + float3(0.92, 0.44, 0.18) * spec * 0.38;
+    col = lerp(col, silk2, m2 * 0.92);
+    col += float3(1.00, 0.60, 0.24) * rim2 * 0.48;
+
+    // Subtle rising golden bokeh embers drifting upward through the warm atmosphere.
+    float embers = ember_dust(uv, aspect, t, 14.0, 1.0) * 0.75 + ember_dust(uv, aspect, t * 0.72, 24.0, 3.7) * 0.45;
+    float ember_mask = smoothstep(0.95, 0.18, uv.y) * (0.35 + 0.65 * horizon_glow);
+    col += float3(1.00, 0.80, 0.42) * embers * ember_mask * 0.72;
+
+    col = lerp(col, filmic_soft(col * 1.08), 0.38);
+    return finalize_color(col, uv, i.pos.xy, 0.26);
+}
+"#;
+
+/// 5. Deep Caustics — Continuous crystalline Voronoi underwater caustic webs + swaying volumetric light shafts.
+const HLSL_DEEP_CAUSTICS: &str = r#"
+// Smooth animated cellular Voronoi edge distance -> razor-sharp glowing liquid caustic filaments!
+float caustic_voronoi(float2 p, float t) {
+    float2 n = floor(p);
+    float2 f = frac(p);
+    float f1 = 8.0;
+    float f2 = 8.0;
+    [unroll]
+    for (int j = -1; j <= 1; j++) {
+        [unroll]
+        for (int i = -1; i <= 1; i++) {
+            float2 g = float2((float)i, (float)j);
+            float2 rnd = hash22(n + g);
+            float2 o = 0.5 + 0.42 * sin(t * (0.85 + 0.35 * rnd.x) + TAU * rnd);
+            float2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    float edge = sqrt(f2) - sqrt(f1);
+    return exp(-edge * 7.8);
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    float t = u_time * 0.72;
+
+    // Deep abyssal cathedral ocean gradient.
+    float3 col = lerp(float3(0.036, 0.335, 0.485), float3(0.008, 0.044, 0.112), smoothstep(0.0, 0.94, uv.y));
+    float2 surf = float2(0.48 + 0.06 * sin(t * 0.24), -0.02);
+    float surf_glow = exp(-dot((uv - surf) * float2(aspect * 0.62, 1.45), (uv - surf) * float2(aspect * 0.62, 1.45)));
+    col += float3(0.12, 0.68, 0.84) * surf_glow * 0.58;
+
+    // Swaying volumetric underwater sunbeams piercing diagonally downward.
+    float beam_x = uv.x * aspect * 4.4 - uv.y * 1.45 + 0.35 * sin(t * 0.35 + uv.y * 1.8);
+    float beams = pow(0.5 + 0.5 * sin(beam_x * 2.1 + fbm4(float2(beam_x * 0.7, t * 0.18)) * 2.0), 3.0)
+                * (0.55 + 0.45 * cos(beam_x * 3.8 - t * 0.28));
+    float beam_fade = (1.0 - smoothstep(0.12, 0.94, uv.y)) * (0.35 + 0.65 * surf_glow);
+    col = screen_blend(col, float3(0.24, 0.86, 0.96), beams * beam_fade * 0.42);
+
+    // Dual-layer crystalline Voronoi caustic web with subtle turquoise/cyan chromatic dispersion!
+    float2 cp = float2(uv.x * aspect, uv.y) * 3.6;
+    float2 flow1 = float2(t * 0.16, t * 0.10) + 0.28 * float2(sin(cp.y * 0.9 + t * 0.4), cos(cp.x * 0.8 - t * 0.35));
+    float2 flow2 = float2(-t * 0.12, t * 0.14) + 0.22 * float2(cos(cp.y * 1.2 - t * 0.3), sin(cp.x * 1.1 + t * 0.45));
+
+    float c_r = caustic_voronoi(cp + flow1 + float2(0.018, 0.006), t) * 0.72
+              + caustic_voronoi(cp * 1.65 + flow2 + float2(0.014, -0.008), t * 1.18) * 0.52;
+    float c_g = caustic_voronoi(cp + flow1, t) * 0.72
+              + caustic_voronoi(cp * 1.65 + flow2, t * 1.18) * 0.52;
+    float c_b = caustic_voronoi(cp + flow1 - float2(0.018, 0.006), t) * 0.72
+              + caustic_voronoi(cp * 1.65 + flow2 - float2(0.014, -0.008), t * 1.18) * 0.52;
+
+    float3 web = float3(c_r * 0.42, c_g * 0.94, c_b * 1.00);
+    float3 hot = float3(0.75, 0.99, 1.00) * pow(saturate(c_g), 2.4);
+    float depth_mask = (1.0 - smoothstep(0.18, 0.98, uv.y)) * (0.42 + 0.58 * surf_glow);
+    col = screen_blend(col, web, depth_mask * 0.68);
+    col = screen_blend(col, hot, depth_mask * 0.54);
+
+    // Gentle floating ocean plankton / light motes drifting slowly through the sunbeams.
+    float2 mp = uv * float2(aspect, 1.0) * 18.0 + float2(-t * 0.18, t * 0.14);
+    float2 mid = floor(mp);
+    float2 mf = frac(mp) - 0.5;
+    float2 mrnd = hash22(mid + 9.4);
+    float mote = step(0.92, mrnd.x) * exp(-dot(mf - (mrnd - 0.5) * 0.6, mf - (mrnd - 0.5) * 0.6) * 90.0);
+    col += float3(0.65, 0.97, 1.00) * mote * depth_mask * (0.35 + 0.45 * sin(t * 1.8 + mrnd.y * 20.0));
+
+    col = lerp(col, filmic_soft(col * 1.06), 0.30);
+    return finalize_color(col, uv, i.pos.xy, 0.24);
+}
+"#;
+
+/// 6. Celestial Mesh — Vivid 4-color flowing plasma nebula mesh, iridescent silk fold & drifting luminous bokeh stars.
+const HLSL_CELESTIAL_MESH: &str = r#"
+float bokeh_orb(float2 uv, float aspect, float t, float scale, float seed) {
+    float2 p = uv * float2(aspect, 1.0) * scale;
+    p += float2(t * 0.12 * (1.0 + 0.2 * seed), -t * 0.08);
+    float2 id = floor(p);
+    float2 f = frac(p) - 0.5;
+    float2 rnd = hash22(id + seed * 29.7);
+    float show = step(0.91, rnd.x);
+    float2 pos = (rnd - 0.5) * 0.58 + 0.08 * float2(sin(t + rnd.y * 12.0), cos(t * 0.8 + rnd.x * 12.0));
+    float d = length(f - pos);
+    float rad = 0.06 + 0.11 * rnd.y;
+    float soft = smoothstep(rad, rad * 0.18, d) * (0.45 + 0.55 * sin(t * 1.4 + rnd.x * 22.0));
+    return show * soft;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float t = u_time * 0.72;
+
+    // Deep velvet cosmic indigo foundation for high-contrast Apple-grade nebula depth.
+    float3 col = lerp(float3(0.018, 0.014, 0.056), float3(0.044, 0.018, 0.112), uv.x * 0.45 + uv.y * 0.55);
+
+    // Organic swirling curl-like domain-warped nebula coordinates!
+    float2 q = float2(
+        fbm4(p * 1.45 + float2(t * 0.13, -t * 0.09)),
+        fbm4(p * 1.45 + float2(-t * 0.10 + 5.2, t * 0.12 + 1.3))
+    );
+    float2 w = p + 0.44 * (q - 0.5) + 0.09 * float2(sin(p.y * 3.2 + t * 0.42), cos(p.x * 2.9 - t * 0.36));
+
+    // Four luminous orbiting 3D plasma color wells (Electric Cobalt, Deep Orchid, Rose-Coral, Glacier Cyan).
+    float2 c1 = float2(-0.44 + 0.12 * sin(t * 0.28), -0.18 + 0.10 * cos(t * 0.23));
+    float2 c2 = float2( 0.40 + 0.11 * cos(t * 0.24), -0.14 + 0.12 * sin(t * 0.30));
+    float2 c3 = float2( 0.18 + 0.14 * sin(t * 0.21 + 1.8), 0.32 + 0.08 * cos(t * 0.26));
+    float2 c4 = float2(-0.36 + 0.13 * cos(t * 0.27 + 2.4), 0.28 + 0.09 * sin(t * 0.22));
+
+    float g1 = exp(-dot(w - c1, w - c1) * 3.8);
+    float g2 = exp(-dot(w - c2, w - c2) * 4.0);
+    float g3 = exp(-dot(w - c3, w - c3) * 4.6);
+    float g4 = exp(-dot(w - c4, w - c4) * 5.0);
+
+    col = screen_blend(col, float3(0.16, 0.36, 1.00), g1 * 0.82);
+    col = screen_blend(col, float3(0.80, 0.22, 0.98), g2 * 0.80);
+    col = screen_blend(col, float3(0.98, 0.30, 0.62), g3 * 0.58);
+    col = screen_blend(col, float3(0.16, 0.82, 0.98), g4 * 0.56);
+
+    // Sculpted dual iridescent silk nebula folds (sleek translucent gleam, zero white blow-out!).
+    float warp_band = (q.x - 0.5) * 0.24 + 0.11 * sin(p.x * 2.6 + t * 0.40);
+    float fold1 = 0.05 - 0.20 * p.x + warp_band;
+    float fold2 = -0.14 + 0.16 * p.x - 0.85 * warp_band;
+    float df1 = p.y - fold1;
+    float df2 = p.y - fold2;
+    float rib1 = exp(-df1 * df1 * 68.0);
+    float rib2 = exp(-df2 * df2 * 44.0);
+    float sheen = exp(-df1 * df1 * 420.0);
+    float3 irid1 = lerp(float3(0.26, 0.86, 1.00), float3(0.96, 0.44, 0.94), smoothstep(-0.75, 0.75, p.x + 0.15 * sin(t * 0.3)));
+    float3 irid2 = lerp(float3(0.42, 0.34, 1.00), float3(0.98, 0.46, 0.72), smoothstep(0.75, -0.75, p.x));
+    col = screen_blend(col, irid1, rib1 * 0.48);
+    col = screen_blend(col, irid2, rib2 * 0.36);
+    col += float3(0.92, 0.90, 1.00) * sheen * 0.20;
+
+    // Fine plasma filament wisps inside the nebula.
+    float wisp = pow(saturate(fbm4(w * 3.8 + float2(t * 0.16, -t * 0.12))), 2.8);
+    col = screen_blend(col, lerp(float3(0.32, 0.74, 1.00), float3(0.92, 0.44, 1.00), q.y), wisp * 0.34);
+
+    // Soft drifting luminous bokeh orbs + crisp twinkling micro-stars.
+    float orb1 = bokeh_orb(uv, aspect, t, 7.5, 1.2);
+    float orb2 = bokeh_orb(uv, aspect, t * 0.8, 13.0, 4.8);
+    col = screen_blend(col, float3(0.70, 0.90, 1.00), orb1 * 0.26);
+    col = screen_blend(col, float3(1.00, 0.72, 0.94), orb2 * 0.22);
+
+    float2 sv = uv * float2(aspect, 1.0) * 58.0;
+    float2 sid = floor(sv);
+    float2 sf = frac(sv) - 0.5;
+    float2 sr = hash22(sid + 13.1);
+    float star = step(0.968, sr.x) * smoothstep(0.10, 0.015, length(sf - (sr - 0.5) * 0.65))
+               * (0.55 + 0.45 * sin(t * 2.5 + sr.y * 30.0));
+    col += float3(0.94, 0.96, 1.00) * star * 0.76;
+
+    col = lerp(col, filmic_soft(col * 1.05), 0.36);
+    return finalize_color(col, uv, i.pos.xy, 0.38);
+}
+"#;
+
+fn pixel_shader_source(scene: WallScene) -> String {
+    let body = match scene {
+        WallScene::ObsidianSilk => HLSL_OBSIDIAN_SILK,
+        WallScene::NorthernAurora => HLSL_NORTHERN_AURORA,
+        WallScene::AlpineTwilight => HLSL_ALPINE_TWILIGHT,
+        WallScene::AmberHorizon => HLSL_AMBER_HORIZON,
+        WallScene::DeepCaustics => HLSL_DEEP_CAUSTICS,
+        WallScene::CelestialMesh => HLSL_CELESTIAL_MESH,
+    };
+    let mut s = String::with_capacity(HLSL_COMMON.len() + body.len() + 2);
+    s.push_str(HLSL_COMMON);
+    s.push_str(body);
+    s
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShaderParams {
+    res: [f32; 2],
+    time: f32,
+    pad: f32,
+}
+
+/// Shared compiled shader bytecode cache (tiny ~6 KB per scene, compiled once per process!).
+static VS_BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static PS_BYTECODE: [OnceLock<Option<Vec<u8>>>; 6] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
+
+fn vs_bytecode() -> Option<&'static [u8]> {
+    VS_BYTECODE
+        .get_or_init(|| compile_hlsl(HLSL_VS, s!("main"), s!("vs_5_0")).ok())
+        .as_deref()
+}
+
+fn ps_bytecode(scene: WallScene) -> Option<&'static [u8]> {
+    PS_BYTECODE[scene.index()]
+        .get_or_init(|| compile_hlsl(&pixel_shader_source(scene), s!("main"), s!("ps_5_0")).ok())
+        .as_deref()
+}
+
+fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+    unsafe {
+        let mut dev: Option<ID3D11Device> = None;
+        let mut ctx: Option<ID3D11DeviceContext> = None;
+        let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
+        for (driver, is_hw) in [(D3D_DRIVER_TYPE_HARDWARE, true), (D3D_DRIVER_TYPE_WARP, false)] {
+            if D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .is_ok()
+            {
+                if let (Some(d), Some(c)) = (dev.take(), ctx.take()) {
+                    if let Ok(dxgi1) = d.cast::<IDXGIDevice1>() {
+                        let _ = dxgi1.SetMaximumFrameLatency(1);
+                    }
+                    return Ok((d, c, is_hw));
+                }
+            }
+        }
+        Err(Error::from_hresult(HRESULT(-1)))
+    }
+}
+
+fn create_cbuffer(dev: &ID3D11Device) -> Result<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: size_of::<ShaderParams>() as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        ..Default::default()
+    };
+    let mut buf = None;
+    unsafe { dev.CreateBuffer(&desc, None, Some(&mut buf))? };
+    buf.ok_or_else(|| Error::from_hresult(HRESULT(-1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shader_pass(
+    ctx: &ID3D11DeviceContext,
+    rtv: &ID3D11RenderTargetView,
+    vs: &ID3D11VertexShader,
+    ps: &ID3D11PixelShader,
+    cb: &ID3D11Buffer,
+    rt_w: u32,
+    rt_h: u32,
+    aspect_w: f32,
+    aspect_h: f32,
+    time_s: f32,
+) -> Result<()> {
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        *(mapped.pData as *mut ShaderParams) = ShaderParams {
+            res: [aspect_w.max(1.0), aspect_h.max(1.0)],
+            time: time_s,
+            pad: 0.0,
+        };
+        ctx.Unmap(cb, 0);
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: rt_w as f32,
+            Height: rt_h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        ctx.RSSetViewports(Some(&[vp]));
+        ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+        ctx.IASetInputLayout(None);
+        ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.VSSetShader(vs, None);
+        ctx.PSSetShader(ps, None);
+        ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+        ctx.Draw(3, 0);
+        ctx.OMSetRenderTargets(None, None);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Offscreen GPU Shader Renderer for Static Wallpapers & Settings Previews
+// ---------------------------------------------------------------------------
+
+/// Render a `WallScene` directly via its D3D11 HLSL pixel shader into straight RGBA bytes.
+/// Drops all D3D11 resources immediately so static wallpaper export leaves 0 B persistent RAM!
+fn render_wall_gpu_rgba(scene: WallScene, w: u32, h: u32, time_s: f32) -> Result<Vec<u8>> {
+    let vs_bc = vs_bytecode().ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+    let ps_bc = ps_bytecode(scene).ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+    let (dev, ctx, _is_hw) = create_d3d11_device()?;
+
+    let mut vs: Option<ID3D11VertexShader> = None;
+    let mut ps: Option<ID3D11PixelShader> = None;
+    unsafe {
+        dev.CreateVertexShader(vs_bc, None, Some(&mut vs))?;
+        dev.CreatePixelShader(ps_bc, None, Some(&mut ps))?;
+    }
+    let vs = vs.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+    let ps = ps.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+    let cb = create_cbuffer(&dev)?;
+
+    let rt_desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut rt_tex: Option<ID3D11Texture2D> = None;
+    unsafe { dev.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))? };
+    let rt_tex = rt_tex.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+
+    let mut rtv: Option<ID3D11RenderTargetView> = None;
+    unsafe { dev.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))? };
+    let rtv = rtv.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+
+    draw_shader_pass(&ctx, &rtv, &vs, &ps, &cb, w, h, w as f32, h as f32, time_s)?;
+
+    let st_desc = D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..rt_desc
+    };
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe { dev.CreateTexture2D(&st_desc, None, Some(&mut staging))? };
+    let staging = staging.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    unsafe {
+        ctx.CopyResource(&staging, &rt_tex);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let row_bytes = (w as usize) * 4;
+        for y in 0..h as usize {
+            let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row_bytes);
+            out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+        }
+        ctx.Unmap(&staging, 0);
+        ctx.ClearState();
+        ctx.Flush();
+        if let Ok(dxgi3) = dev.cast::<IDXGIDevice3>() {
+            dxgi3.Trim();
+        }
+    }
+    Ok(out)
+}
+
+/// Analytical CPU fallback (used only if `d3dcompiler_47.dll` or D3D11 is unavailable).
+fn render_wall_cpu_fallback(scene: WallScene, w: u32, h: u32) -> Vec<u8> {
+    let stops = scene.palette_stops();
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let inv_w = 1.0 / (w.max(2) - 1) as f32;
+    let inv_h = 1.0 / (h.max(2) - 1) as f32;
     for y in 0..h {
-        let fy = y as f32 * sy;
-        let y0 = (fy.floor() as usize).min((gh - 1) as usize);
-        let y1 = (y0 + 1).min((gh - 1) as usize);
-        let ty = fy - y0 as f32;
-        let row0 = y0 * gwu;
-        let row1 = y1 * gwu;
-        let out_row = (y as usize) * (w as usize) * 4;
+        let v = y as f32 * inv_h;
+        let row = (y as usize) * (w as usize) * 4;
         for x in 0..w {
-            let fx = x as f32 * sx;
-            let x0 = (fx.floor() as usize).min(gwu - 1);
-            let x1 = (x0 + 1).min(gwu - 1);
-            let tx = fx - x0 as f32;
-            let c00 = grid[row0 + x0];
-            let c10 = grid[row0 + x1];
-            let c01 = grid[row1 + x0];
-            let c11 = grid[row1 + x1];
-            let col = [
-                (c00[0] + (c10[0] - c00[0]) * tx) * (1.0 - ty) + (c01[0] + (c11[0] - c01[0]) * tx) * ty,
-                (c00[1] + (c10[1] - c00[1]) * tx) * (1.0 - ty) + (c01[1] + (c11[1] - c01[1]) * tx) * ty,
-                (c00[2] + (c10[2] - c00[2]) * tx) * (1.0 - ty) + (c01[2] + (c11[2] - c01[2]) * tx) * ty,
-            ];
-            let sp = star_sparkle(scene, x, y, w, h);
-            let [r, g, b] = dither_rgb8(col, x, y, sp);
-            let i = out_row + (x as usize) * 4;
-            out[i] = r;
-            out[i + 1] = g;
-            out[i + 2] = b;
+            let u = x as f32 * inv_w;
+            let t = (u * 0.45 + v * 0.55).clamp(0.0, 1.0);
+            let c = if t < 0.33 {
+                stops[0].mix(stops[1], t / 0.33)
+            } else if t < 0.67 {
+                stops[1].mix(stops[2], (t - 0.33) / 0.34)
+            } else {
+                stops[2].mix(stops[3], (t - 0.67) / 0.33)
+            };
+            let i = row + (x as usize) * 4;
+            out[i] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[i + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[i + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
             out[i + 3] = 255;
         }
     }
     out
 }
 
-/// Draw a flagship studio wallpaper preview inside `r` with rounded corners `rad` and animated
-/// `phase` (`0.0..1.0` seamless cycle). Uses organic domain-warped silk folds, atmospheric light
-/// pools, and blue-noise dithering so gallery cards and full-screen previews look identical to the
-/// flagship static & live desktop scenes.
+/// Render a studio-grade wallpaper into straight RGBA bytes (`w * h * 4`) at full physical monitor
+/// resolution using Lumo's HLSL pixel shader (with IGN blue-noise dithering for zero color banding
+/// and a clean CPU fallback if D3D11 is unavailable).
+pub fn render_wall_rgba(scene: WallScene, w: u32, h: u32) -> Vec<u8> {
+    render_wall_rgba_at_time(scene, w, h, 2.4)
+}
+
+/// Render a studio-grade wallpaper at a specific animation timestamp `time_s` (seconds) using the
+/// exact HLSL pixel shader.
+pub fn render_wall_rgba_at_time(scene: WallScene, w: u32, h: u32, time_s: f32) -> Vec<u8> {
+    let w = w.max(1);
+    let h = h.max(1);
+    render_wall_gpu_rgba(scene, w, h, time_s).unwrap_or_else(|_| render_wall_cpu_fallback(scene, w, h))
+}
+
+/// Small thread-local CPU pixel cache (plain premultiplied BGRA bytes — ZERO COM objects in TLS
+/// so process teardown / `CoUninitialize` can never release a stale `ID2D1Bitmap1`!).
+type PreviewKey = (WallScene, u32, u32, i32);
+
+thread_local! {
+    static PREVIEW_CACHE: RefCell<Vec<(PreviewKey, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Draw a flagship studio wallpaper preview inside `r` with rounded corners `rad` and animation
+/// `phase` (`0.0..1.0` seamless cycle), rendered from the **exact same HLSL shader** as Live mode.
 pub fn draw_wall_preview(p: &Painter, r: Rect, scene: WallScene, rad: f32, phase: f32) {
     if r.w <= 1.0 || r.h <= 1.0 || !p.sees(r) {
         return;
     }
-    let pw = (r.w * p.scale).round().clamp(32.0, 320.0) as u32;
-    let ph = (r.h * p.scale).round().clamp(24.0, 200.0) as u32;
-    let rgba = render_wall_rgba_at_phase(scene, pw, ph, phase);
-    let bmp = Bitmap::from_rgba(pw, ph, &rgba);
+    let pw = (r.w * p.scale).round().clamp(48.0, 360.0) as u32;
+    let ph = (r.h * p.scale).round().clamp(32.0, 240.0) as u32;
+    let qphase = (phase.rem_euclid(1.0) * 60.0).round() as i32;
+    let key = (scene, pw, ph, qphase);
+
+    let bgra = PREVIEW_CACHE.with(|cache| {
+        let mut list = cache.borrow_mut();
+        if let Some((_, existing)) = list.iter().find(|(k, _)| *k == key) {
+            return existing.clone();
+        }
+        let time_s = 2.4 + (qphase as f32 / 60.0) * 16.0;
+        let rgba = render_wall_rgba_at_time(scene, pw, ph, time_s);
+        let mut premul = Vec::with_capacity(rgba.len());
+        for px in rgba.as_chunks::<4>().0 {
+            premul.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        if list.len() >= 12 {
+            list.remove(0);
+        }
+        list.push((key, premul.clone()));
+        premul
+    });
+
+    let bmp = Bitmap::new(pw, ph, bgra);
     let clamped_rad = rad.min(r.w * 0.5).min(r.h * 0.5);
     p.image(&bmp, r, clamped_rad, 1.0);
-    // Subtle precision hairline rim so dark scenes like Obsidian Silk stay crisp on dark glass.
-    p.stroke(r, clamped_rad, 1.0, Color::WHITE.alpha(0.10));
+    p.stroke(r, clamped_rad, 1.0, Color::WHITE.alpha(0.11));
 }
 
-/// Paint one compact translucent silk / aurora / caustic / nebula ribbon layer (`premultiplied BGRA`)
-/// used by `LiveWallpaper` for zero-CPU DirectComposition GPU motion.
-fn paint_live_overlay_bgra(scene: WallScene, layer_idx: usize, w: u32, h: u32) -> Vec<u8> {
-    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-    let stops = scene.palette_stops();
-    let inv_w = 1.0 / (w.max(2) - 1) as f32;
-    let inv_h = 1.0 / (h.max(2) - 1) as f32;
+// ---------------------------------------------------------------------------
+// Hardware 60 Hz DirectComposition + D3D11 SwapChain LiveWallpaper Engine
+// ---------------------------------------------------------------------------
 
-    let (c_primary, c_accent) = match layer_idx {
-        1 => (stops[2], stops[3]),
-        2 => (stops[3], stops[1]),
-        3 => (stops[1], stops[2]),
-        _ => (stops[3], Color::WHITE),
-    };
+struct RenderControl {
+    scene: WallScene,
+    speed: f32,
+    paused: bool,
+    stop: bool,
+    viewport: (f32, f32),
+    dirty: bool,
+}
 
-    for y in 0..h {
-        let v = y as f32 * inv_h;
-        let row = (y as usize) * (w as usize) * 4;
-        for x in 0..w {
-            let u = x as f32 * inv_w;
-            // Soft elliptical falloff toward layer edges so rotated/drifting layers never show borders.
-            let edge_mask = radial_glow(u, v, 0.5, 0.5, 0.44, 0.42);
-            let (alpha, blend) = match (scene, layer_idx) {
-                (WallScene::ObsidianSilk, 1) => {
-                    let wave = 0.52 - 0.20 * u + 0.14 * (u * 3.8 + 0.5).sin();
-                    let d = v - wave;
-                    let a = (-(d * d) / 0.012).exp() * 0.44 * edge_mask;
-                    (a, smoothstep(0.15, 0.85, u))
-                }
-                (WallScene::ObsidianSilk, 2) => {
-                    let wave = 0.46 + 0.16 * u + 0.11 * (u * 4.6 + 2.3).cos();
-                    let d = v - wave;
-                    let a = (-(d * d) / 0.006).exp() * 0.34 * edge_mask;
-                    (a, 0.65)
-                }
-                (WallScene::NorthernAurora, 1) => {
-                    let rays = 0.55 + 0.45 * (u * 22.0 + v * 3.0).sin();
-                    let d = v - (0.44 + 0.10 * (u * 4.0).sin());
-                    let a = (-(d * d) / 0.016).exp() * rays * 0.56 * edge_mask;
-                    (a, smoothstep(0.2, 0.8, u))
-                }
-                (WallScene::NorthernAurora, 2) => {
-                    let rays = 0.55 + 0.45 * (u * 16.0 - v * 2.5 + 1.4).cos();
-                    let d = v - (0.34 - 0.08 * (u * 3.4).cos());
-                    let a = (-(d * d) / 0.014).exp() * rays * 0.48 * edge_mask;
-                    (a, smoothstep(0.75, 0.25, u))
-                }
-                (WallScene::AlpineTwilight, 1) => {
-                    // Warm drifting twilight cirrus glow across the upper pass.
-                    let n = fbm3(u * 4.2 + 1.3, v * 5.8 + 0.7);
-                    let a = smoothstep(0.42, 0.82, n) * (1.0 - smoothstep(0.42, 0.76, v)) * 0.36 * edge_mask;
-                    (a, smoothstep(0.2, 0.8, v))
-                }
-                (WallScene::AlpineTwilight, 2) => {
-                    // Gentle valley mist drifting softly across mid-lower slopes.
-                    let d = v - 0.64;
-                    let a = (-(d * d) / 0.018).exp() * 0.30 * edge_mask;
-                    (a, 0.4)
-                }
-                (WallScene::AmberHorizon, 1) => {
-                    let d = v - (0.50 + 0.12 * (u * 3.6).sin());
-                    let a = (-(d * d) / 0.015).exp() * 0.46 * edge_mask;
-                    (a, smoothstep(0.2, 0.85, u))
-                }
-                (WallScene::AmberHorizon, 2) => {
-                    let glow = radial_glow(u, v, 0.52, 0.48, 0.36, 0.24);
-                    (glow * 0.44 * edge_mask, 0.75)
-                }
-                (WallScene::DeepCaustics, 1) => {
-                    let c = (u * 9.0 + v * 6.0).sin() * (u * 6.0 - v * 8.0).cos();
-                    let web = (1.0 - c.abs()).powf(5.0);
-                    (web * 0.52 * edge_mask, smoothstep(0.0, 0.75, 1.0 - v))
-                }
-                (WallScene::DeepCaustics, 2) => {
-                    let beams = (0.5 + 0.5 * (u * 8.5 - v * 2.8).sin()).powf(3.0);
-                    (beams * (1.0 - v * 0.65) * 0.34 * edge_mask, 0.6)
-                }
-                (WallScene::CelestialMesh, 1) => {
-                    let d = v - (0.52 - 0.16 * u + 0.14 * (u * 4.2 + 0.6).sin());
-                    let a = (-(d * d) / 0.020).exp() * 0.52 * edge_mask;
-                    (a, smoothstep(0.15, 0.85, u))
-                }
-                (WallScene::CelestialMesh, 2) => {
-                    let p1 = radial_glow(u, v, 0.32, 0.42, 0.34, 0.30);
-                    let p2 = radial_glow(u, v, 0.72, 0.58, 0.32, 0.28);
-                    ((p1 + p2).min(1.0) * 0.46 * edge_mask, p2 / (p1 + p2 + 1e-4))
-                }
-                (_, 3) => {
-                    let p = radial_glow(u, v, 0.38, 0.44, 0.38, 0.34);
-                    (p * 0.34 * edge_mask, 0.5)
-                }
-                _ => {
-                    let d = v - (0.48 + 0.10 * (u * PI * 1.5).sin());
-                    let a = (-(d * d) / 0.008).exp() * 0.26 * edge_mask;
-                    (a, smoothstep(0.1, 0.9, u))
-                }
-            };
+struct SendGpu {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    swapchain: IDXGISwapChain1,
+    rtv: ID3D11RenderTargetView,
+    vs: ID3D11VertexShader,
+    shaders: [Option<ID3D11PixelShader>; 6],
+    cb: ID3D11Buffer,
+    rt_size: (u32, u32),
+    is_hw: bool,
+}
 
-            let col = c_primary.mix(c_accent, blend);
-            let a = clamp01(alpha);
-            // Premultiplied BGRA with subtle IGN dither so translucent GPU blends stay silky.
-            let d = ign(x, y) * (0.8 / 255.0);
-            let pm = |c: f32| (clamp01((c + d) * a) * 255.0).round() as u8;
-            let i = row + (x as usize) * 4;
-            bgra[i] = pm(col.b);
-            bgra[i + 1] = pm(col.g);
-            bgra[i + 2] = pm(col.r);
-            bgra[i + 3] = (a * 255.0).round() as u8;
+// D3D11Device, SwapChain, and ImmediateContext are moved exclusively to the single dedicated
+// render thread (never shared concurrently across threads).
+unsafe impl Send for SendGpu {}
+
+impl SendGpu {
+    fn shader_for(&mut self, scene: WallScene) -> Result<&ID3D11PixelShader> {
+        let idx = scene.index();
+        if self.shaders[idx].is_none() {
+            let bc = ps_bytecode(scene).ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+            let mut ps: Option<ID3D11PixelShader> = None;
+            unsafe { self.dev.CreatePixelShader(bc, None, Some(&mut ps))? };
+            self.shaders[idx] = ps;
+        }
+        self.shaders[idx]
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(HRESULT(-1)))
+    }
+
+    fn render_frame(&mut self, scene: WallScene, aspect_w: f32, aspect_h: f32, time_s: f32) -> Result<()> {
+        // Ensure shader is compiled and grab raw clone (COM AddRef is cheap) so borrows stay clean.
+        let ps = self.shader_for(scene)?.clone();
+        draw_shader_pass(
+            &self.ctx,
+            &self.rtv,
+            &self.vs,
+            &ps,
+            &self.cb,
+            self.rt_size.0,
+            self.rt_size.1,
+            aspect_w,
+            aspect_h,
+            time_s,
+        )?;
+        unsafe {
+            let hr = self.swapchain.Present(1, DXGI_PRESENT(0));
+            if hr.is_err() {
+                return Err(Error::from_hresult(hr));
+            }
+        }
+        Ok(())
+    }
+
+    fn trim(&self) {
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            if let Ok(dxgi3) = self.dev.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
         }
     }
-    bgra
 }
 
-/// Zero-CPU DirectComposition GPU live wallpaper mounted onto a desktop `HWND` (e.g. WorkerW
-/// behind desktop icons or a preview window).
+/// Hardware-accelerated 60 Hz D3D11 HLSL Live Wallpaper mounted onto a desktop `HWND` (`WorkerW`
+/// behind desktop icons or any host window).
 ///
-/// Uses 5 compact layered Direct2D surfaces (`512×288` base + four `384×216` / `320×180` organic
-/// silk/aurora/caustic layers = **`~1.63 MB` RAM total**, strictly `< 2.5 MB`) animated purely by
-/// looping DirectComposition GPU keyframes (`0% CPU`). Calling `.set_paused(true)` stops every
-/// compositor animation immediately (`0% GPU/CPU` when covered by a maximized window or game).
+/// - Uses a compact aspect-matched `IDXGISwapChain1` (`<= 960×540`) stretched smoothly via
+///   `CompositionStretch::Fill` + `RelativeSizeAdjustment = (1.0, 1.0)` so it ALWAYS fills
+///   **100.0% of the physical monitor** across every DPI (`100%..=200%`), scene switch, and resize.
+/// - Switching scenes swaps only the GPU pixel shader (never resets visual bounds!).
+/// - Pausing parks the render thread on a `Condvar` -> **0.00% CPU, 0.00% GPU, 0 wakeups**.
 pub struct LiveWallpaper {
-    gfx: Rc<Gfx>,
     target: Option<DesktopWindowTarget>,
     root: ContainerVisual,
-    layers: Vec<Layer>,
+    sprite: SpriteVisual,
+    brush: CompositionSurfaceBrush,
+    ctrl: Arc<(Mutex<RenderControl>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
     scene: WallScene,
     speed: f32,
     paused: bool,
     viewport: (f32, f32),
+    swapchain_bytes: usize,
 }
 
 impl LiveWallpaper {
-    /// Backing pixel sizes of the 5 layered D2D surfaces (total `1,714,176 B ≈ 1.63 MB < 2.5 MB`).
-    const BASE_SIZE: (u32, u32) = (512, 288);
-    const RIBBON_SIZE: (u32, u32) = (384, 216);
-    const VEIL_SIZE: (u32, u32) = (320, 180);
+    /// Max swapchain edge (`960×540` on 16:9: crisp bilinear upscale, `< 1–2%` GPU, tiny VRAM).
+    const MAX_SW_DIM: u32 = 960;
 
-    /// Mount a live GPU wallpaper onto `hwnd` (typically the desktop `WorkerW` HWND from
-    /// `lumo_platform::wallpaper::find_desktop_worker_w()`).
+    /// Mount a live 60 Hz HLSL GPU wallpaper onto `hwnd`.
     pub fn new(gfx: &Rc<Gfx>, hwnd: HWND, scene: WallScene, speed: f32) -> Result<Self> {
-        let mut rc = RECT::default();
-        let viewport = unsafe {
-            if GetClientRect(hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top {
-                ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32)
-            } else {
-                (1920.0, 1080.0)
-            }
+        let viewport = query_hwnd_physical_size(hwnd);
+        let speed = speed.clamp(0.4, 2.0);
+        let (dev, ctx, is_hw) = create_d3d11_device()?;
+        let max_dim = if is_hw { Self::MAX_SW_DIM } else { 640 };
+        let rt_size = swapchain_size_for(viewport.0, viewport.1, max_dim);
+
+        let dxgi_dev: IDXGIDevice = dev.cast()?;
+        let adapter: IDXGIAdapter = unsafe { dxgi_dev.GetAdapter()? };
+        let factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: rt_size.0,
+            Height: rt_size.1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
         };
+        let swapchain = unsafe { factory.CreateSwapChainForComposition(&dev, &sc_desc, None)? };
+
+        let backbuf: ID3D11Texture2D = unsafe { swapchain.GetBuffer(0)? };
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe { dev.CreateRenderTargetView(&backbuf, None, Some(&mut rtv))? };
+        let rtv = rtv.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+        drop(backbuf);
+
+        let vs_bc = vs_bytecode().ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+        let mut vs: Option<ID3D11VertexShader> = None;
+        unsafe { dev.CreateVertexShader(vs_bc, None, Some(&mut vs))? };
+        let vs = vs.ok_or_else(|| Error::from_hresult(HRESULT(-1)))?;
+        let cb = create_cbuffer(&dev)?;
+
+        let mut gpu = SendGpu {
+            dev,
+            ctx,
+            swapchain: swapchain.clone(),
+            rtv,
+            vs,
+            shaders: [None, None, None, None, None, None],
+            cb,
+            rt_size,
+            is_hw,
+        };
+        // Render Frame 0 synchronously before showing so there is ZERO blank or black flash!
+        gpu.render_frame(scene, viewport.0, viewport.1, 2.4)?;
+
+        // Bind swapchain into DirectComposition at 100.0% physical viewport fill!
         let c = &gfx.compositor;
+        let interop: ICompositorInterop = c.cast()?;
+        let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(&swapchain)? };
+        let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+        brush.SetHorizontalAlignmentRatio(0.5)?;
+        brush.SetVerticalAlignmentRatio(0.5)?;
+
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
         let root = c.CreateContainerVisual()?;
+        root.SetOffset(Vector3::default())?;
         root.SetSize(Vector2 { X: viewport.0, Y: viewport.1 })?;
-        let clip = c.CreateInsetClip()?;
-        root.SetClip(&clip)?;
         target.SetRoot(&root)?;
 
-        let mut layers = Vec::with_capacity(5);
-        let kids = root.Children()?;
-        for _ in 0..5 {
-            let l = gfx.layer()?;
-            l.stretch()?;
-            l.brush().SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
-            kids.InsertAtTop(&l.visual)?;
-            layers.push(l);
-        }
+        // `RelativeSizeAdjustment = (1, 1)` + `Size = (0, 0)` guarantees `sprite` ALWAYS matches
+        // 100.0% of `root` across every DPI, resize, and scene switch!
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetOffset(Vector3::default())?;
+        sprite.SetSize(Vector2::default())?;
+        sprite.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        sprite.SetBrush(&brush)?;
+        root.Children()?.InsertAtTop(&sprite)?;
 
-        let lw = Self {
-            gfx: gfx.clone(),
+        let ctrl = Arc::new((
+            Mutex::new(RenderControl {
+                scene,
+                speed,
+                paused: false,
+                stop: false,
+                viewport,
+                dirty: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let ctrl_bg = ctrl.clone();
+        let worker = thread::Builder::new()
+            .name("lumo-livewall".into())
+            .stack_size(128 * 1024)
+            .spawn(move || render_thread_main(gpu, ctrl_bg))
+            .map_err(|_| Error::from_hresult(HRESULT(-1)))?;
+
+        // Backbuffer footprint (single surface bytes — flip-model backbuffers live in GPU VRAM).
+        let swapchain_bytes = (rt_size.0 as usize) * (rt_size.1 as usize) * 4;
+
+        Ok(Self {
             target: Some(target),
             root,
-            layers,
+            sprite,
+            brush,
+            ctrl,
+            worker: Some(worker),
             scene,
-            speed: speed.clamp(0.4, 2.0),
+            speed,
             paused: false,
             viewport,
-        };
-        lw.paint_layers()?;
-        lw.layout_layers()?;
-        lw.start_animations()?;
-        lw.gfx.trim_scratch();
-        Ok(lw)
+            swapchain_bytes,
+        })
     }
 
     pub fn scene(&self) -> WallScene {
@@ -752,12 +1391,17 @@ impl LiveWallpaper {
         self.paused
     }
 
-    /// Total backing Direct2D surface pixel bytes across all active layers (`0` after `destroy()`).
-    pub fn layer_bytes(&self) -> usize {
-        self.layers.iter().map(Layer::pixel_bytes).sum()
+    /// Physical viewport dimensions `(w, h)` currently targeted by the DirectComposition root.
+    pub fn viewport(&self) -> (f32, f32) {
+        self.viewport
     }
 
-    /// Resize the desktop viewport (e.g. after a display resolution / DPI change).
+    /// Active swapchain surface footprint in bytes (`0` after `destroy()`).
+    pub fn layer_bytes(&self) -> usize {
+        self.swapchain_bytes
+    }
+
+    /// Resize the physical desktop viewport (e.g. after a display resolution / DPI change).
     pub fn resize(&mut self, w: f32, h: f32) -> Result<()> {
         let w = w.max(64.0);
         let h = h.max(64.0);
@@ -766,201 +1410,74 @@ impl LiveWallpaper {
         }
         self.viewport = (w, h);
         self.root.SetSize(Vector2 { X: w, Y: h })?;
-        self.layout_layers()?;
-        if !self.paused {
-            self.start_animations()?;
+        let (lock, cv) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            g.viewport = (w, h);
+            g.dirty = true;
+            cv.notify_one();
         }
         Ok(())
     }
 
     /// Switch to a different flagship `WallScene` and/or animation speed (`0.4..=2.0`).
+    /// Swaps ONLY the GPU pixel shader — visual bounds remain locked at 100.0% physical fill!
     pub fn set_scene(&mut self, scene: WallScene, speed: f32) -> Result<()> {
         let clamped_speed = speed.clamp(0.4, 2.0);
-        let scene_changed = self.scene != scene;
-        let speed_changed = (self.speed - clamped_speed).abs() > 0.01;
+        let changed = self.scene != scene || (self.speed - clamped_speed).abs() > 0.01;
         self.scene = scene;
         self.speed = clamped_speed;
-        if scene_changed {
-            self.paint_layers()?;
-            self.gfx.trim_scratch();
-        }
-        if !self.paused && (scene_changed || speed_changed) {
-            self.start_animations()?;
+        if changed {
+            let (lock, cv) = &*self.ctrl;
+            if let Ok(mut g) = lock.lock() {
+                g.scene = scene;
+                g.speed = clamped_speed;
+                g.dirty = true;
+                cv.notify_one();
+            }
         }
         Ok(())
     }
 
-    /// Pause or resume all DirectComposition GPU animations. When `paused == true`, calls
-    /// `StopAnimation` immediately on every animated layer -> **0% GPU/CPU** while covered!
+    /// Pause or resume the 60 Hz HLSL render loop. When `paused == true`, the render thread parks
+    /// completely on its `Condvar` -> **0.00% CPU, 0.00% GPU, zero timer wakeups**!
     pub fn set_paused(&mut self, paused: bool) -> Result<()> {
         if self.paused == paused {
             return Ok(());
         }
         self.paused = paused;
-        if paused {
-            self.stop_animations();
-            Ok(())
-        } else {
-            self.start_animations()
+        let (lock, cv) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            g.paused = paused;
+            if !paused {
+                g.dirty = true;
+            }
+            cv.notify_one();
         }
+        Ok(())
     }
 
-    /// Stop all GPU animations, detach from the `DesktopWindowTarget`, and release every backing
-    /// D2D surface immediately so VRAM/RAM drops to `0`.
+    /// Stop the GPU render thread, detach `DesktopWindowTarget`, and release all D3D11/DComp
+    /// resources deterministically (`0 B` residual footprint).
     pub fn destroy(&mut self) {
-        self.stop_animations();
+        {
+            let (lock, cv) = &*self.ctrl;
+            if let Ok(mut g) = lock.lock() {
+                g.stop = true;
+                cv.notify_all();
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let _ = self.brush.SetSurface(None);
+        let _ = self.sprite.SetBrush(None);
         if let Ok(kids) = self.root.Children() {
             let _ = kids.RemoveAll();
         }
-        for l in &self.layers {
-            l.release();
-        }
-        self.layers.clear();
         if let Some(t) = self.target.take() {
             let _ = t.SetRoot(None);
         }
-        self.gfx.trim_scratch();
-    }
-
-    fn paint_layers(&self) -> Result<()> {
-        if self.layers.len() < 5 {
-            return Ok(());
-        }
-        // Layer 0: full atmospheric opaque studio backdrop (`512×288`).
-        let (bw, bh) = Self::BASE_SIZE;
-        let base_rgba = render_wall_rgba(self.scene, bw, bh);
-        let base_bmp = Bitmap::from_rgba(bw, bh, &base_rgba);
-        self.layers[0].paint(bw as f32, bh as f32, 1.0, |p| {
-            p.raw(bw, bh, &base_bmp.bgra);
-        })?;
-        self.layers[0].stretch()?;
-
-        // Layers 1..=4: compact translucent organic silk / aurora / caustic / nebula waves.
-        let specs = [
-            (1, Self::RIBBON_SIZE),
-            (2, Self::RIBBON_SIZE),
-            (3, Self::VEIL_SIZE),
-            (4, Self::VEIL_SIZE),
-        ];
-        for (idx, (lw, lh)) in specs {
-            let px = paint_live_overlay_bgra(self.scene, idx, lw, lh);
-            self.layers[idx].paint(lw as f32, lh as f32, 1.0, |p| {
-                p.raw(lw, lh, &px);
-            })?;
-            self.layers[idx].stretch()?;
-        }
-        Ok(())
-    }
-
-    fn layout_layers(&self) -> Result<()> {
-        if self.layers.len() < 5 {
-            return Ok(());
-        }
-        let (w, h) = self.viewport;
-        // Base layer fills the exact viewport cleanly (slight 2% overscan for subtle breathing).
-        let base_v = &self.layers[0].visual;
-        base_v.SetSize(Vector2 { X: w, Y: h })?;
-        base_v.SetOffset(Vector3::default())?;
-        base_v.SetCenterPoint(Vector3 { X: w * 0.5, Y: h * 0.5, Z: 0.0 })?;
-        base_v.SetScale(Vector3 { X: 1.02, Y: 1.02, Z: 1.0 })?;
-        base_v.SetOpacity(1.0)?;
-
-        // Floating silk/aurora layers are oversized by 24% so drift & rotation never reveal an edge.
-        let ow = w * 1.24;
-        let oh = h * 1.24;
-        let ox = -(ow - w) * 0.5;
-        let oy = -(oh - h) * 0.5;
-        for l in &self.layers[1..] {
-            l.visual.SetSize(Vector2 { X: ow, Y: oh })?;
-            l.visual.SetOffset(Vector3 { X: ox, Y: oy, Z: 0.0 })?;
-            l.visual.SetCenterPoint(Vector3 { X: ow * 0.5, Y: oh * 0.5, Z: 0.0 })?;
-            l.visual.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
-            l.visual.SetRotationAngleInDegrees(0.0)?;
-            l.visual.SetOpacity(0.85)?;
-        }
-        Ok(())
-    }
-
-    fn stop_animations(&self) {
-        for l in &self.layers {
-            let _ = l.visual.StopAnimation(h!("Offset"));
-            let _ = l.visual.StopAnimation(h!("Scale"));
-            let _ = l.visual.StopAnimation(h!("RotationAngleInDegrees"));
-            let _ = l.visual.StopAnimation(h!("Opacity"));
-        }
-    }
-
-    fn start_animations(&self) -> Result<()> {
-        if self.layers.len() < 5 {
-            return Ok(());
-        }
-        let c = &self.gfx.compositor;
-        let sine = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
-        let (w, h) = self.viewport;
-        let ow = w * 1.24;
-        let oh = h * 1.24;
-        let ox = -(ow - w) * 0.5;
-        let oy = -(oh - h) * 0.5;
-        let spd = self.speed.clamp(0.4, 2.0);
-        let dur = |secs: f32| span(Duration::from_secs_f32((secs / spd).clamp(4.0, 90.0)));
-
-        // Subtle organic breath on base layer so the whole canvas feels gently alive.
-        {
-            let a = c.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, Vector3 { X: 1.02, Y: 1.02, Z: 1.0 })?;
-            a.InsertKeyFrameWithEasingFunction(0.5, Vector3 { X: 1.055, Y: 1.048, Z: 1.0 }, &sine)?;
-            a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 1.02, Y: 1.02, Z: 1.0 }, &sine)?;
-            a.SetDuration(dur(32.0))?;
-            a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-            self.layers[0].visual.StartAnimation(h!("Scale"), &a)?;
-        }
-
-        // Prime-ratio periods across the 4 floating layers so motion never visibly repeats!
-        let motions = [
-            LiveLayerMotion { idx: 1, drift_frac: (0.048, -0.036), drift_s: 24.0, scale_range: (1.00, 1.09), scale_s: 19.0, rot_deg: (-3.2, 3.4), rot_s: 29.0, op_range: (0.68, 0.98), op_s: 17.0 },
-            LiveLayerMotion { idx: 2, drift_frac: (-0.044, 0.032), drift_s: 21.0, scale_range: (1.02, 1.11), scale_s: 23.0, rot_deg: (3.6, -2.8), rot_s: 26.0, op_range: (0.56, 0.92), op_s: 15.0 },
-            LiveLayerMotion { idx: 3, drift_frac: (0.036, 0.042), drift_s: 31.0, scale_range: (0.98, 1.10), scale_s: 27.0, rot_deg: (-2.4, 2.6), rot_s: 34.0, op_range: (0.44, 0.84), op_s: 18.0 },
-            LiveLayerMotion { idx: 4, drift_frac: (-0.052, -0.024), drift_s: 28.0, scale_range: (1.00, 1.08), scale_s: 22.0, rot_deg: (2.2, -2.2), rot_s: 37.0, op_range: (0.32, 0.74), op_s: 14.0 },
-        ];
-
-        for m in motions {
-            let v = &self.layers[m.idx].visual;
-            let dx = w * m.drift_frac.0;
-            let dy = h * m.drift_frac.1;
-
-            let off = c.CreateVector3KeyFrameAnimation()?;
-            off.InsertKeyFrame(0.0, Vector3 { X: ox - dx, Y: oy - dy, Z: 0.0 })?;
-            off.InsertKeyFrameWithEasingFunction(0.5, Vector3 { X: ox + dx, Y: oy + dy, Z: 0.0 }, &sine)?;
-            off.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: ox - dx, Y: oy - dy, Z: 0.0 }, &sine)?;
-            off.SetDuration(dur(m.drift_s))?;
-            off.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-            v.StartAnimation(h!("Offset"), &off)?;
-
-            let sc = c.CreateVector3KeyFrameAnimation()?;
-            sc.InsertKeyFrame(0.0, Vector3 { X: m.scale_range.0, Y: m.scale_range.0, Z: 1.0 })?;
-            sc.InsertKeyFrameWithEasingFunction(0.5, Vector3 { X: m.scale_range.1, Y: m.scale_range.1 * 0.985, Z: 1.0 }, &sine)?;
-            sc.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: m.scale_range.0, Y: m.scale_range.0, Z: 1.0 }, &sine)?;
-            sc.SetDuration(dur(m.scale_s))?;
-            sc.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-            v.StartAnimation(h!("Scale"), &sc)?;
-
-            let rot = c.CreateScalarKeyFrameAnimation()?;
-            rot.InsertKeyFrame(0.0, m.rot_deg.0)?;
-            rot.InsertKeyFrameWithEasingFunction(0.5, m.rot_deg.1, &sine)?;
-            rot.InsertKeyFrameWithEasingFunction(1.0, m.rot_deg.0, &sine)?;
-            rot.SetDuration(dur(m.rot_s))?;
-            rot.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-            v.StartAnimation(h!("RotationAngleInDegrees"), &rot)?;
-
-            let op = c.CreateScalarKeyFrameAnimation()?;
-            op.InsertKeyFrame(0.0, m.op_range.0)?;
-            op.InsertKeyFrameWithEasingFunction(0.5, m.op_range.1, &sine)?;
-            op.InsertKeyFrameWithEasingFunction(1.0, m.op_range.0, &sine)?;
-            op.SetDuration(dur(m.op_s))?;
-            op.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-            v.StartAnimation(h!("Opacity"), &op)?;
-        }
-        Ok(())
+        self.swapchain_bytes = 0;
     }
 }
 
@@ -968,6 +1485,68 @@ impl Drop for LiveWallpaper {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+fn render_thread_main(mut gpu: SendGpu, ctrl: Arc<(Mutex<RenderControl>, Condvar)>) {
+    let target_frame = if gpu.is_hw {
+        Duration::from_micros(16_667) // 60 Hz
+    } else {
+        Duration::from_millis(33) // 30 Hz software fallback
+    };
+    let mut sim_time = 2.4f32;
+    let mut last_tick = Instant::now();
+    let mut was_paused = false;
+
+    loop {
+        let (scene, speed, viewport, render_once_while_paused) = {
+            let (lock, cv) = &*ctrl;
+            let Ok(mut g) = lock.lock() else { break };
+            while !g.stop && g.paused && !g.dirty {
+                if !was_paused {
+                    gpu.trim();
+                    was_paused = true;
+                }
+                let Ok(next) = cv.wait(g) else { return };
+                g = next;
+            }
+            if g.stop {
+                break;
+            }
+            let once = g.paused && g.dirty;
+            g.dirty = false;
+            (g.scene, g.speed, g.viewport, once)
+        };
+
+        let now = Instant::now();
+        let dt = if was_paused || render_once_while_paused {
+            0.0
+        } else {
+            now.saturating_duration_since(last_tick).as_secs_f32().min(0.05)
+        };
+        was_paused = render_once_while_paused;
+        last_tick = now;
+        sim_time += dt * speed;
+
+        let frame_start = Instant::now();
+        let _ = gpu.render_frame(scene, viewport.0, viewport.1, sim_time);
+
+        if render_once_while_paused {
+            gpu.trim();
+            continue;
+        }
+
+        // Wait any remaining frame budget on the Condvar so pause/scene/stop wake instantly!
+        let elapsed = frame_start.elapsed();
+        if let Some(rem) = target_frame.checked_sub(elapsed) {
+            let (lock, cv) = &*ctrl;
+            if let Ok(g) = lock.lock() {
+                if !g.stop && !g.dirty && !g.paused {
+                    let _ = cv.wait_timeout(g, rem);
+                }
+            }
+        }
+    }
+    gpu.trim();
 }
 
 #[cfg(test)]
@@ -982,39 +1561,72 @@ mod tests {
     };
 
     #[test]
-    fn wall_scenes_render_clean_dithered_art_and_live_gpu_stays_under_budget() {
+    fn physical_monitor_geometry_fills_100_percent_at_all_dpis() {
+        // Multi-monitor virtual desktop with left secondary monitor at (-1920, 0):
+        // WorkerW starts at (-1920, 0), so primary monitor at (0, 0) sits at local_x = +1920!
+        assert_eq!(worker_local_rect(0, 0, 2560, 1440, -1920, 0), (1920, 0, 2560, 1440));
+        assert_eq!(worker_local_rect(-1920, 0, 1920, 1080, -1920, 0), (0, 0, 1920, 1080));
+        assert_eq!(worker_local_rect(0, 0, 3840, 2160, 0, 0), (0, 0, 3840, 2160));
+
+        // Verify swapchain sizing across 100%, 125%, 150%, 175%, 200% DPI physical resolutions
+        // preserves exact aspect ratio and even dimensions.
+        for (pw, ph) in [
+            (1920.0, 1080.0), // 100% / 125% / 150%
+            (2560.0, 1440.0), // 150% / 175%
+            (3840.0, 2160.0), // 200% 4K
+            (3440.0, 1440.0), // 21:9 ultrawide
+            (1440.0, 2560.0), // portrait
+        ] {
+            let (sw, sh) = swapchain_size_for(pw, ph, LiveWallpaper::MAX_SW_DIM);
+            assert_eq!(sw % 2, 0);
+            assert_eq!(sh % 2, 0);
+            assert!(sw <= LiveWallpaper::MAX_SW_DIM && sh <= LiveWallpaper::MAX_SW_DIM);
+            let target_ar = pw / ph;
+            let got_ar = sw as f32 / sh as f32;
+            assert!((target_ar - got_ar).abs() < 0.02, "aspect drift for {pw}x{ph}: got {sw}x{sh}");
+        }
+    }
+
+    #[test]
+    fn wall_scenes_hlsl_shaders_compile_animate_and_fill_full_viewport() {
         assert_eq!(WallScene::ALL.len(), 6);
+        assert!(d3d_compile_fn().is_some(), "d3dcompiler_47.dll must load on Windows");
+        assert!(vs_bytecode().is_some(), "fullscreen VS must compile cleanly");
+
         for &scene in WallScene::ALL {
             assert!(!scene.id().is_empty());
             assert!(!scene.name().is_empty());
             assert!(!scene.subtitle().is_empty());
             assert!(scene.palette_stops().len() >= 4);
+            assert!(ps_bytecode(scene).is_some(), "HLSL PS must compile for {scene:?}");
 
-            // Full RGBA generator produces non-uniform, opaque, studio-grade pixels.
-            let rgba = render_wall_rgba(scene, 160, 90);
-            assert_eq!(rgba.len(), 160 * 90 * 4);
-            let mut min_r = 255u8;
-            let mut max_r = 0u8;
-            let mut min_b = 255u8;
-            let mut max_b = 0u8;
-            for px in rgba.as_chunks::<4>().0 {
-                assert_eq!(px[3], 255);
-                min_r = min_r.min(px[0]);
-                max_r = max_r.max(px[0]);
-                min_b = min_b.min(px[2]);
-                max_b = max_b.max(px[2]);
+            // Render two different animation timestamps and verify real frame-to-frame motion!
+            let f0 = render_wall_rgba_at_time(scene, 240, 135, 1.0);
+            let f1 = render_wall_rgba_at_time(scene, 240, 135, 5.5);
+            assert_eq!(f0.len(), 240 * 135 * 4);
+            assert_eq!(f1.len(), 240 * 135 * 4);
+
+            let mut min_luma = 255u8;
+            let mut max_luma = 0u8;
+            let mut diff_sum: u64 = 0;
+            for (a, b) in f0.as_chunks::<4>().0.iter().zip(f1.as_chunks::<4>().0.iter()) {
+                assert_eq!(a[3], 255);
+                let luma = a[0].max(a[1]).max(a[2]);
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                diff_sum += (a[0] as i32 - b[0] as i32).unsigned_abs() as u64
+                    + (a[1] as i32 - b[1] as i32).unsigned_abs() as u64
+                    + (a[2] as i32 - b[2] as i32).unsigned_abs() as u64;
             }
+            assert!(max_luma - min_luma > 35, "WallScene::{scene:?} looks flat!");
+            let mean_delta = diff_sum as f64 / (240.0 * 135.0 * 3.0);
             assert!(
-                (max_r - min_r) > 25 || (max_b - min_b) > 25,
-                "WallScene::{scene:?} looks flat!"
+                mean_delta > 0.8,
+                "WallScene::{scene:?} did not meaningfully animate between t=1.0s and t=5.5s (mean_delta={mean_delta:.3})"
             );
         }
 
-        // Upscaled path (> 768×432) produces exact length & full-res dithered pixels.
-        let hd = render_wall_rgba(WallScene::ObsidianSilk, 960, 540);
-        assert_eq!(hd.len(), 960 * 540 * 4);
-
-        // Verify Direct2D preview cards + optional 1.5x contact sheet export + GPU LiveWallpaper.
+        // Verify Direct2D preview cards + live DirectComposition HWND lifecycle + 100% viewport fill across scene switches!
         use windows::Win32::System::WinRT::*;
         let queue = DispatcherQueueOptions {
             dwSize: size_of::<DispatcherQueueOptions>() as u32,
@@ -1023,6 +1635,7 @@ mod tests {
         };
         let _q = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         let gfx = Gfx::new().unwrap();
+
         for &scene in WallScene::ALL {
             let px = gfx
                 .offscreen(240, 144, 1.5, |p| {
@@ -1032,7 +1645,8 @@ mod tests {
             assert!(px.as_chunks::<4>().0.iter().any(|b| b[3] > 200));
         }
 
-        // Real hidden HWND test for DirectComposition LiveWallpaper lifecycle & < 2.5 MB RAM cap!
+        // Real hidden HWND test for DirectComposition LiveWallpaper: verifies 100% physical fill
+        // NEVER shrinks on `set_scene`, `resize`, or `set_paused`!
         unsafe extern "system" fn test_wnd_proc(
             h: HWND,
             m: u32,
@@ -1043,7 +1657,7 @@ mod tests {
         }
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap();
-            let cls = w!("LumoLiveWallTestClass");
+            let cls = w!("LumoLiveWallHlslTestClass");
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(test_wnd_proc),
@@ -1055,12 +1669,12 @@ mod tests {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 cls,
-                w!("LumoLiveWallTest"),
+                w!("LumoLiveWallHlslTest"),
                 WS_POPUP,
                 0,
                 0,
-                1280,
-                720,
+                1920,
+                1080,
                 None,
                 None,
                 Some(hinst.into()),
@@ -1069,25 +1683,38 @@ mod tests {
             .unwrap();
             let mut lw = LiveWallpaper::new(&gfx, hwnd, WallScene::ObsidianSilk, 1.0).unwrap();
             assert_eq!(lw.scene(), WallScene::ObsidianSilk);
-            assert!(!lw.is_paused());
-            let bytes = lw.layer_bytes();
-            assert!(
-                bytes > 0 && bytes < 2_500_000,
-                "LiveWallpaper backing RAM must stay < 2.5 MB, got {bytes} B"
-            );
-            lw.set_scene(WallScene::NorthernAurora, 1.25).unwrap();
-            assert_eq!(lw.scene(), WallScene::NorthernAurora);
+            assert_eq!(lw.viewport(), (1920.0, 1080.0));
+            let root_sz = lw.root.Size().unwrap();
+            let rel_sz = lw.sprite.RelativeSizeAdjustment().unwrap();
+            assert!((root_sz.X - 1920.0).abs() < 0.5 && (root_sz.Y - 1080.0).abs() < 0.5);
+            assert!((rel_sz.X - 1.0).abs() < 1e-4 && (rel_sz.Y - 1.0).abs() < 1e-4);
+            assert!(lw.layer_bytes() > 0 && lw.layer_bytes() < 2_500_000);
+
+            // Switch scenes repeatedly — viewport & relative fill MUST remain 100.0% (no corner shrink!).
+            for &next in &[WallScene::NorthernAurora, WallScene::DeepCaustics, WallScene::CelestialMesh] {
+                lw.set_scene(next, 1.25).unwrap();
+                assert_eq!(lw.scene(), next);
+                let sz = lw.root.Size().unwrap();
+                let rsz = lw.sprite.RelativeSizeAdjustment().unwrap();
+                assert!((sz.X - 1920.0).abs() < 0.5 && (sz.Y - 1080.0).abs() < 0.5);
+                assert!((rsz.X - 1.0).abs() < 1e-4 && (rsz.Y - 1.0).abs() < 1e-4);
+            }
+
+            // Resize to 200% 4K physical monitor dimensions!
+            lw.resize(3840.0, 2160.0).unwrap();
+            let sz4k = lw.root.Size().unwrap();
+            assert!((sz4k.X - 3840.0).abs() < 0.5 && (sz4k.Y - 2160.0).abs() < 0.5);
+
             lw.set_paused(true).unwrap();
             assert!(lw.is_paused());
             lw.set_paused(false).unwrap();
             assert!(!lw.is_paused());
-            lw.resize(1920.0, 1080.0).unwrap();
             lw.destroy();
             assert_eq!(lw.layer_bytes(), 0);
             let _ = DestroyWindow(hwnd);
         }
 
-        // Optional 1.5x flagship contact sheet PNG export when `LUMO_WALL_SHEET_OUT` is set.
+        // Optional 1.5x flagship HLSL contact sheet export when `LUMO_WALL_SHEET_OUT` is set.
         if let Ok(out_path) = std::env::var("LUMO_WALL_SHEET_OUT") {
             let scale = 1.5f32;
             let card_w = 248.0f32;
@@ -1105,7 +1732,7 @@ mod tests {
                 .offscreen(pw, ph, scale, |p| {
                     p.fill(rect(0.0, 0.0, wd, hd), 0.0, rgb(0x090b10));
                     p.text(
-                        "Lumo v0.9.0 — Flagship Studio & GPU Live Wallpapers (6 Scenes)",
+                        "Lumo v0.9.1 — Hardware D3D11 HLSL Live & Static Wallpapers (6 Shaders)",
                         rect(pad, pad, wd - pad * 2.0, 26.0),
                         TextStyle { size: 15.0, weight: 700, align: Align::Left, color: Color::WHITE, wrap: false },
                     );
@@ -1116,7 +1743,6 @@ mod tests {
                         let y = pad + header_h + r as f32 * (card_h + label_h + gap);
                         let preview_r = rect(x, y, card_w, card_h);
                         draw_wall_preview(p, preview_r, scene, 14.0, 0.0);
-                        // Color palette chips in bottom-right of label row
                         p.text(
                             scene.name(),
                             rect(x + 2.0, y + card_h + 6.0, card_w - 66.0, 17.0),

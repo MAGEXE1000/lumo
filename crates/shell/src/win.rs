@@ -19,6 +19,8 @@ pub enum Button {
     Left,
     Right,
     Middle,
+    X1,
+    X2,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +170,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let (sx, sy) = screen(x, y);
                 push(Ev::Press(me, Button::Middle, sx, sy));
             }
+            WM_XBUTTONDOWN => {
+                let (sx, sy) = screen(x, y);
+                let btn = if ((w.0 >> 16) & 0xffff) == 1 { Button::X1 } else { Button::X2 };
+                push(Ev::Press(me, btn, sx, sy));
+                return LRESULT(1);
+            }
             WM_LBUTTONUP => {
                 let (sx, sy) = screen(x, y);
                 push(Ev::Release(me, Button::Left, sx, sy));
@@ -179,6 +187,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MBUTTONUP => {
                 let (sx, sy) = screen(x, y);
                 push(Ev::Release(me, Button::Middle, sx, sy));
+            }
+            WM_XBUTTONUP => {
+                let (sx, sy) = screen(x, y);
+                let btn = if ((w.0 >> 16) & 0xffff) == 1 { Button::X1 } else { Button::X2 };
+                push(Ev::Release(me, btn, sx, sy));
+                return LRESULT(1);
             }
             WM_CAPTURECHANGED => push(Ev::Lost),
             WM_MOUSEWHEEL => {

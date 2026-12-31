@@ -747,10 +747,16 @@ pub struct VoiceDspSettings {
     pub gate_on: bool,
     /// Noise gate open threshold in dBFS (`-80.0..=-10.0`, default `-48.0`).
     pub gate_threshold_db: f32,
+    /// Noise gate hold time in ms before release (`5.0..=400.0`, default `65.0`).
+    pub gate_hold_ms: f32,
+    /// Noise gate smooth release time in ms (`20.0..=600.0`, default `140.0`).
+    pub gate_release_ms: f32,
     /// AI / spectral noise reduction enabled.
     pub denoise_on: bool,
-    /// Noise reduction strength (`0.0..=1.0`, default `0.72`).
+    /// Noise reduction strength (`0.0..=1.0`, default `0.78`).
     pub denoise_strength: f32,
+    /// STFT AI spectral noise reduction strength (`0.0..=1.0`, default `0.78`).
+    pub ai_noise_strength: f32,
     /// Sibilance de-esser enabled.
     pub deesser_on: bool,
     /// De-esser reduction amount (`0.0..=1.0`, default `0.42`).
@@ -763,6 +769,8 @@ pub struct VoiceDspSettings {
     pub compressor_ratio: f32,
     /// Compressor makeup gain in dB (`0.0..=18.0`, default `3.5`).
     pub compressor_makeup_db: f32,
+    /// Automatic compressor makeup gain compensation (default `true`).
+    pub comp_auto_makeup: bool,
     /// 3-band voice EQ enabled.
     pub eq_on: bool,
     /// Low-shelf bass / warmth gain in dB (`-12.0..=12.0`, default `1.5`).
@@ -771,10 +779,16 @@ pub struct VoiceDspSettings {
     pub eq_mid_db: f32,
     /// High-shelf air / clarity gain in dB (`-12.0..=12.0`, default `2.0`).
     pub eq_high_db: f32,
-    /// Active fun voice effect (`Studio` = clean, or `Radio`/`Deep`/`Chipmunk`/`Robot`/`Megaphone`/`Cave`).
+    /// Inverted-T (`⊥`) Tone / Color XY Pad X-axis: `-1.0..=1.0` (`< 0` Warmth, `> 0` Bright, default `0.0`).
+    pub tone_x: f32,
+    /// Inverted-T (`⊥`) Tone / Color XY Pad Y-axis: `0.0..=1.0` (Color / Tube Presence, default `0.0`).
+    pub tone_y: f32,
+    /// Active legacy fun voice effect (`Studio` = clean, or `Radio`/`Deep`/`Chipmunk`/`Robot`/`Megaphone`/`Cave`).
     pub fx: VoiceFx,
-    /// Wet mix of the active fun voice effect (`0.0..=1.0`, default `0.85`).
+    /// Wet mix of the active legacy fun voice effect (`0.0..=1.0`, default `0.85`).
     pub fx_mix: f32,
+    /// Independent Fun Effects (all toggleable independently & persisted in presets!).
+    pub fun_fx: VoiceFxCfg,
     /// Pitch shift in semitones (`-12.0..=12.0`, default `0.0`).
     pub pitch_semitones: f32,
     /// Master output limiter ceiling in dBFS (`-6.0..=-0.1`, default `-0.8`).
@@ -811,6 +825,74 @@ pub struct VoiceDspSettings {
     pub ping_pong_mix: f32,
 }
 
+/// Independent toggleable Fun FX chain (persisted on `VoiceDspSettings` AND inside every `VoicePreset`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceFxCfg {
+    pub ear_destroyer: bool,
+    pub ear_destroyer_amt: f32,
+    pub autotune: bool,
+    pub autotune_speed: f32,
+    /// Musical root key (`0..=11`: C, C#, D, ..., B; default `0` = C).
+    pub autotune_key: u8,
+    /// Musical scale (`0` = Chromatic, `1` = Major, `2` = Minor; default `1` = Major).
+    pub autotune_scale: u8,
+    pub pitch_shift: bool,
+    pub pitch_semitones: f32,
+    pub robot: bool,
+    pub robot_freq: f32,
+    pub robot_mix: f32,
+    pub megaphone: bool,
+    pub megaphone_drive: f32,
+    pub reverb: bool,
+    pub reverb_size: f32,
+    pub reverb_mix: f32,
+}
+
+impl Default for VoiceFxCfg {
+    fn default() -> Self {
+        Self {
+            ear_destroyer: false,
+            ear_destroyer_amt: 0.85,
+            autotune: false,
+            autotune_speed: 0.85,
+            autotune_key: 0,
+            autotune_scale: 1,
+            pitch_shift: false,
+            pitch_semitones: 0.0,
+            robot: false,
+            robot_freq: 135.0,
+            robot_mix: 0.75,
+            megaphone: false,
+            megaphone_drive: 0.65,
+            reverb: false,
+            reverb_size: 0.55,
+            reverb_mix: 0.35,
+        }
+    }
+}
+
+impl VoiceFxCfg {
+    pub fn repair(&mut self) {
+        let clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        self.ear_destroyer_amt = clamp(self.ear_destroyer_amt, 0.0, 1.0, 0.85);
+        self.autotune_speed = clamp(self.autotune_speed, 0.0, 1.0, 0.85);
+        self.autotune_key = self.autotune_key.min(11);
+        self.autotune_scale = self.autotune_scale.min(2);
+        self.pitch_semitones = clamp(self.pitch_semitones, -12.0, 12.0, 0.0);
+        self.robot_freq = clamp(self.robot_freq, 60.0, 400.0, 135.0);
+        self.robot_mix = clamp(self.robot_mix, 0.0, 1.0, 0.75);
+        self.megaphone_drive = clamp(self.megaphone_drive, 0.0, 1.0, 0.65);
+        self.reverb_size = clamp(self.reverb_size, 0.0, 1.0, 0.55);
+        self.reverb_mix = clamp(self.reverb_mix, 0.0, 1.0, 0.35);
+    }
+    pub const fn any_active(&self) -> bool {
+        self.ear_destroyer || self.autotune || self.pitch_shift || self.robot || self.megaphone || self.reverb
+    }
+}
+
 impl Default for VoiceDspSettings {
     fn default() -> Self {
         Self::clean_studio()
@@ -824,20 +906,27 @@ impl VoiceDspSettings {
             high_pass_hz: 85.0,
             gate_on: true,
             gate_threshold_db: -48.0,
+            gate_hold_ms: 65.0,
+            gate_release_ms: 140.0,
             denoise_on: true,
-            denoise_strength: 0.72,
+            denoise_strength: 0.78,
+            ai_noise_strength: 0.78,
             deesser_on: true,
             deesser_amount: 0.42,
             compressor_on: true,
             compressor_threshold_db: -18.0,
             compressor_ratio: 3.2,
             compressor_makeup_db: 3.5,
+            comp_auto_makeup: true,
             eq_on: true,
             eq_low_db: 1.5,
             eq_mid_db: -1.5,
             eq_high_db: 2.0,
+            tone_x: 0.0,
+            tone_y: 0.0,
             fx: VoiceFx::Studio,
             fx_mix: 0.85,
+            fun_fx: VoiceFxCfg::default(),
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
             voice_tone_on: false,
@@ -864,20 +953,27 @@ impl VoiceDspSettings {
             high_pass_hz: 75.0,
             gate_on: true,
             gate_threshold_db: -46.0,
+            gate_hold_ms: 75.0,
+            gate_release_ms: 160.0,
             denoise_on: true,
             denoise_strength: 0.65,
+            ai_noise_strength: 0.65,
             deesser_on: true,
             deesser_amount: 0.50,
             compressor_on: true,
             compressor_threshold_db: -21.0,
             compressor_ratio: 4.2,
             compressor_makeup_db: 5.0,
+            comp_auto_makeup: true,
             eq_on: true,
             eq_low_db: 4.0,
             eq_mid_db: -2.0,
             eq_high_db: 2.5,
+            tone_x: -0.35,
+            tone_y: 0.35,
             fx: VoiceFx::Studio,
             fx_mix: 0.85,
+            fun_fx: VoiceFxCfg::default(),
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.6,
             voice_tone_on: true,
@@ -904,20 +1000,27 @@ impl VoiceDspSettings {
             high_pass_hz: 105.0,
             gate_on: true,
             gate_threshold_db: -40.0,
+            gate_hold_ms: 55.0,
+            gate_release_ms: 120.0,
             denoise_on: true,
             denoise_strength: 0.90,
+            ai_noise_strength: 0.90,
             deesser_on: true,
             deesser_amount: 0.45,
             compressor_on: true,
             compressor_threshold_db: -19.0,
             compressor_ratio: 3.8,
             compressor_makeup_db: 4.0,
+            comp_auto_makeup: true,
             eq_on: true,
             eq_low_db: -1.0,
             eq_mid_db: 1.5,
             eq_high_db: 3.0,
+            tone_x: 0.25,
+            tone_y: 0.20,
             fx: VoiceFx::Studio,
             fx_mix: 0.85,
+            fun_fx: VoiceFxCfg::default(),
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
             voice_tone_on: true,
@@ -944,20 +1047,27 @@ impl VoiceDspSettings {
             high_pass_hz: 160.0,
             gate_on: true,
             gate_threshold_db: -42.0,
+            gate_hold_ms: 65.0,
+            gate_release_ms: 140.0,
             denoise_on: true,
             denoise_strength: 0.60,
+            ai_noise_strength: 0.60,
             deesser_on: false,
             deesser_amount: 0.30,
             compressor_on: true,
             compressor_threshold_db: -22.0,
             compressor_ratio: 5.0,
             compressor_makeup_db: 4.5,
+            comp_auto_makeup: true,
             eq_on: true,
             eq_low_db: -4.0,
             eq_mid_db: 4.5,
             eq_high_db: -2.0,
+            tone_x: 0.0,
+            tone_y: 0.30,
             fx: VoiceFx::Radio,
             fx_mix: 0.92,
+            fun_fx: VoiceFxCfg { megaphone: true, megaphone_drive: 0.55, ..VoiceFxCfg::default() },
             pitch_semitones: 0.0,
             limiter_ceiling_db: -0.8,
             voice_tone_on: false,
@@ -984,7 +1094,10 @@ impl VoiceDspSettings {
         };
         self.high_pass_hz = clamp(self.high_pass_hz, 40.0, 240.0, 85.0);
         self.gate_threshold_db = clamp(self.gate_threshold_db, -80.0, -10.0, -48.0);
-        self.denoise_strength = clamp(self.denoise_strength, 0.0, 1.0, 0.72);
+        self.gate_hold_ms = clamp(self.gate_hold_ms, 5.0, 400.0, 65.0);
+        self.gate_release_ms = clamp(self.gate_release_ms, 20.0, 600.0, 140.0);
+        self.denoise_strength = clamp(self.denoise_strength, 0.0, 1.0, 0.78);
+        self.ai_noise_strength = clamp(self.ai_noise_strength, 0.0, 1.0, self.denoise_strength);
         self.deesser_amount = clamp(self.deesser_amount, 0.0, 1.0, 0.42);
         self.compressor_threshold_db = clamp(self.compressor_threshold_db, -40.0, 0.0, -18.0);
         self.compressor_ratio = clamp(self.compressor_ratio, 1.0, 12.0, 3.2);
@@ -992,7 +1105,10 @@ impl VoiceDspSettings {
         self.eq_low_db = clamp(self.eq_low_db, -12.0, 12.0, 1.5);
         self.eq_mid_db = clamp(self.eq_mid_db, -12.0, 12.0, -1.5);
         self.eq_high_db = clamp(self.eq_high_db, -12.0, 12.0, 2.0);
+        self.tone_x = clamp(self.tone_x, -1.0, 1.0, 0.0);
+        self.tone_y = clamp(self.tone_y, 0.0, 1.0, 0.0);
         self.fx_mix = clamp(self.fx_mix, 0.0, 1.0, 0.85);
+        self.fun_fx.repair();
         self.pitch_semitones = clamp(self.pitch_semitones, -12.0, 12.0, 0.0);
         self.limiter_ceiling_db = clamp(self.limiter_ceiling_db, -6.0, -0.1, -0.8);
         self.voice_tone_warmth = clamp(self.voice_tone_warmth, -1.0, 1.0, 0.0);
@@ -1098,6 +1214,12 @@ pub struct VoiceMixerConfig {
     pub app_send_a1: bool,
     /// Route the selected app to Virtual Bus B1 (default `true`).
     pub app_send_b1: bool,
+    /// Push-to-Talk (PTT) enabled (`false` = open mic, `true` = transmit only while `ptt_vk` is held).
+    pub ptt_enabled: bool,
+    /// Win32 virtual key code held for Push-to-Talk (default `0x56` = `'V'`).
+    pub ptt_vk: u32,
+    /// Clickless release tail after releasing Push-to-Talk key in ms (`20..=1500`, default `160`).
+    pub ptt_release_ms: u32,
     /// Live edited DSP parameters persisted automatically across restarts.
     pub dsp: VoiceDspSettings,
     /// True when `dsp` has live overrides differing from the active preset baseline.
@@ -1130,6 +1252,9 @@ impl Default for VoiceMixerConfig {
             routed_app_gain: 0.80,
             app_send_a1: false,
             app_send_b1: true,
+            ptt_enabled: false,
+            ptt_vk: 0x56,
+            ptt_release_ms: 160,
             dsp: VoiceDspSettings::clean_studio(),
             custom_overrides: false,
         }
@@ -1266,6 +1391,10 @@ impl VoiceMixerConfig {
         if self.routed_app.as_deref().is_some_and(|s| s.trim().is_empty()) {
             self.routed_app = None;
         }
+        if self.ptt_vk == 0 || self.ptt_vk > 0xFE {
+            self.ptt_vk = 0x56;
+        }
+        self.ptt_release_ms = self.ptt_release_ms.clamp(20, 1500);
         self.dsp.repair();
     }
 }

@@ -26,7 +26,7 @@ struct NoteGroup<'a> {
 
 fn grouped_notes(st: &State) -> Vec<NoteGroup<'_>> {
     let mut groups: Vec<NoteGroup<'_>> = Vec::new();
-    for n in &st.notes {
+    for n in st.visible_notifs() {
         let key = State::note_group_key(n);
         if let Some(g) = groups.iter_mut().find(|g| g.key == key) {
             g.items.push(n);
@@ -68,7 +68,7 @@ fn cal_height(st: &State) -> f32 {
 }
 
 fn list_height(st: &State) -> f32 {
-    if st.notes.is_empty() {
+    if st.visible_notif_count() == 0 {
         92.0
     } else if any_stack_expanded(st) {
         groups_total_height(st).clamp(320.0, 560.0)
@@ -102,8 +102,9 @@ pub fn draw(ui: &mut Ui) {
     ds.tip = Some(tr("Do not disturb").into());
     head.cut_right(6.0);
 
+    let visible_n = st.visible_notif_count();
     let clear_r = head.cut_right(32.0).center(30.0, 30.0);
-    let has_notes = !st.notes.is_empty();
+    let has_notes = visible_n > 0;
     ui.p.icon(g::DELETE, clear_r, 17.5, if has_notes { c.dim } else { c.faint.alpha(0.40) });
     if has_notes {
         ui.spot(clear_r, tr("Clear all"), 15.0, Act::NotesClear).tip = Some(tr("Clear all").into());
@@ -111,10 +112,10 @@ pub fn draw(ui: &mut Ui) {
     head.cut_right(8.0);
 
     let today_title = lumo_core::i18n::capital(&long_date(st.today()));
-    let count_sub = if st.notes.is_empty() {
+    let count_sub = if visible_n == 0 {
         tr("No notifications").to_string()
     } else {
-        lumo_core::i18n::plural(st.notes.len() as u64, "notification", "notifications")
+        lumo_core::i18n::plural(visible_n as u64, "notification", "notifications")
     };
     ui.enter_heading("notif:hdr:title", &today_title, rect(head.x, head.y + 2.0, head.w, 22.0), 16.5, 700, c.text, lumo_compose::Align::Left);
     ui.enter_text_line("notif:hdr:sub", &count_sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.5, 500, c.dim, lumo_compose::Align::Left, 1);
@@ -128,10 +129,10 @@ pub fn draw(ui: &mut Ui) {
         draw_calendar_card(ui, cal_r);
     }
 
-    if st.notes.is_empty() && st.notes_denied {
+    if visible_n == 0 && st.notes_denied {
         ui.empty(rect(a.x, a.y, a.w, a.h - 32.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
         ui.button(rect(a.cx() - 80.0, a.bottom() - 32.0, 160.0, 30.0), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
-    } else if st.notes.is_empty() {
+    } else if visible_n == 0 {
         ui.out.body = Some((a, a.h));
     } else {
         ui.out.body = Some((a, groups_total_height(st).max(a.h)));
@@ -203,7 +204,7 @@ fn emit_note_sprite(
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
-    if st.notes.is_empty() {
+    if st.visible_notif_count() == 0 {
         ui.empty(a, g::BELL, tr("No notifications"), tr("Enjoy the quiet"));
         return;
     }

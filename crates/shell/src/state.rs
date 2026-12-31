@@ -519,6 +519,45 @@ pub enum Slide {
     VoicePingMix,
     VoiceFxMix,
     VoicePitch,
+    /// Inverted-T (`⊥`) Tone / Color 2D XY Pad (`x` -> `-1..1` Warm/Bright, `y` -> `0..1` Color/Presence).
+    VoiceTonePad,
+    // v0.9.1 upgraded Gate / AI Denoise / Fun FX sliders:
+    VoiceGateHoldMs,
+    VoiceGateReleaseMs,
+    VoiceAiNoiseStrength,
+    VoiceEarDestroyerAmt,
+    VoiceAutotuneSpeed,
+    VoiceRobotFreq,
+    VoiceRobotMix,
+    VoiceMegaphoneDrive,
+    VoiceReverbSize,
+    VoiceReverbMix,
+}
+
+/// Typed field identifier for `Act::VoiceFxBool`, `Act::VoiceFxFloat`, and `Act::VoiceFxU8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum FxField {
+    GateHoldMs,
+    GateReleaseMs,
+    AiNoiseStrength,
+    CompAutoMakeup,
+    EarDestroyer,
+    EarDestroyerAmt,
+    Autotune,
+    AutotuneSpeed,
+    AutotuneKey,
+    AutotuneScale,
+    PitchShift,
+    PitchSemitones,
+    Robot,
+    RobotFreq,
+    RobotMix,
+    Megaphone,
+    MegaphoneDrive,
+    Reverb,
+    ReverbSize,
+    ReverbMix,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1076,6 +1115,22 @@ pub enum Act {
     VoiceSetTab(VoiceTab),
     /// Apply a live DSP tweak to `cfg.voice.dsp`, push lock-free `engine.update_from_core`, and debounce-save.
     VoiceSetDsp(VoiceDspChange),
+    /// Set Inverted-T (`⊥`) Tone / Color XY Pad (`tone_x: -1..1`, `tone_y: 0..1`) with live DSP push.
+    VoiceTonePad(f32, f32),
+    /// Reset Inverted-T Tone / Color XY Pad back to `(0.0, 0.0)`.
+    VoiceTonePadReset,
+    /// Toggle Push-to-Talk (PTT) on/off.
+    VoicePttToggle,
+    /// Enter key/mouse capture mode to bind the Push-to-Talk hold key (`Esc` cancels).
+    VoicePttCaptureStart,
+    /// Set Push-to-Talk clickless release tail in ms (`20..=1500`).
+    VoicePttReleaseMs(u32),
+    /// Toggle a boolean Voice Mixer DSP/Fun-FX parameter (`comp_auto_makeup`, `ear_destroyer`, `autotune`, etc.).
+    VoiceFxBool(FxField, bool),
+    /// Set a float Voice Mixer DSP/Fun-FX parameter (`gate_hold_ms`, `ai_noise_strength`, `ear_destroyer_amt`, etc.).
+    VoiceFxFloat(FxField, f32),
+    /// Set a discrete `u8` Voice Mixer Fun-FX parameter (`autotune_key: 0..=11`, `autotune_scale: 0..=2`).
+    VoiceFxU8(FxField, u8),
     /// Toggle mic bus send (`0=A1, 1=A2, 2=B1, 3=B2`).
     VoiceToggleBus(u8),
     /// Toggle mic channel mute.
@@ -1807,6 +1862,10 @@ pub struct State {
     pub voice: VoiceState,
     /// Magnetic grid snap preview while dragging the solo floating Live Activity pill (`Side::Live`).
     pub live_snap_preview: Option<lumo_core::config::LiveFloatPos>,
+    /// True while listening for a keyboard or mouse side-button (`X1`/`X2`/`Middle`) to bind Push-to-Talk.
+    pub voice_ptt_capturing: bool,
+    /// Live Push-to-Talk transmit active flag (glows emerald while held / in release tail).
+    pub voice_ptt_active: bool,
     /// Preserved owning island for in-place same-island subpanel navigation (`Vault`, `Accounts`, `Shelf`, `Voice`).
     pub panel_anchor: Option<Island>,
     /// In-place back-navigation history stack within the currently open island (cleared on close).
@@ -2119,6 +2178,8 @@ impl State {
             disk_mode: DiskMode::Quick,
             voice: VoiceState::default(),
             live_snap_preview: None,
+            voice_ptt_capturing: false,
+            voice_ptt_active: false,
             panel_anchor: None,
             panel_back: Vec::new(),
             capturing_shortcut: None,
@@ -2985,8 +3046,24 @@ impl State {
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
         v
     }
+    /// Returns `true` when a notification has real visible content (not an empty/ghost shell entry).
+    pub fn is_visible_note(n: &os::notify::Note) -> bool {
+        !n.title.trim().is_empty() || !n.body.trim().is_empty()
+    }
+    /// Single source of truth for visible notifications displayed in `What::Notifications` and counted
+    /// by the taskbar badge — filters out empty ghost notifications and any suppressed/dismissed IDs.
+    pub fn visible_notifs(&self) -> Vec<&os::notify::Note> {
+        self.notes.iter().filter(|n| Self::is_visible_note(n)).collect()
+    }
+    /// Single source of truth for the taskbar notification badge count (guaranteed `0` whenever the
+    /// Notifications panel displays no notifications — never inflated by phantom/ghost entries or
+    /// unviewed historical Mail inbox unread totals!).
+    pub fn visible_notif_count(&self) -> usize {
+        self.visible_notifs().len()
+    }
+    #[allow(dead_code)]
     pub fn unread(&self) -> usize {
-        self.notes.len()
+        self.visible_notif_count()
     }
     /// Canonical grouping key for Notification Center app stacks (`aumid` / `app` lowercase).
     pub fn note_group_key(n: &os::notify::Note) -> String {
@@ -3023,6 +3100,60 @@ mod tests {
         // With a single bar nothing may go missing.
         st.cfg.bar.all_screens = false;
         assert_eq!(shown(&st, 1), "pin0 a2 b1");
+    }
+
+    #[test]
+    fn phantom_and_empty_notifications_never_inflate_badge_count() {
+        let mut st = State::new(
+            Config::default(),
+            os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None },
+        );
+        // Empty ghost notifications (blank title + blank body) MUST yield visible count 0.
+        st.notes.push(os::notify::Note {
+            id: 1,
+            app: "Windows".into(),
+            aumid: "System".into(),
+            title: "   ".into(),
+            body: "\t\n".into(),
+            at: 100,
+            face: None,
+            link: None,
+        });
+        assert_eq!(st.visible_notif_count(), 0);
+        assert_eq!(st.unread(), 0);
+
+        // Historical unread Mail messages in cache do NOT inflate `visible_notif_count()` when `st.notes` is empty.
+        st.mail.messages.push(os::mail::Message {
+            uid: 42,
+            account: "ada@example.com".into(),
+            folder: os::mail::MailFolder::Inbox,
+            from_name: "Ada".into(),
+            from_email: "ada@example.com".into(),
+            subject: "Old mail".into(),
+            snippet: "History".into(),
+            at: 50,
+            unread: true,
+            starred: false,
+        });
+        assert_eq!(st.visible_notif_count(), 0);
+        assert_eq!(st.unread(), 0);
+
+        // Real notification increments count to 1, and clearing removes it cleanly to 0.
+        st.notes.push(os::notify::Note {
+            id: 2,
+            app: "Mail".into(),
+            aumid: "lumo:mail:ada@example.com:99".into(),
+            title: "Ada".into(),
+            body: "New message".into(),
+            at: 200,
+            face: None,
+            link: None,
+        });
+        assert_eq!(st.visible_notif_count(), 1);
+        assert_eq!(st.unread(), 1);
+        st.notes.retain(|n| n.id != 2);
+        assert_eq!(st.visible_notif_count(), 0);
+        assert_eq!(st.unread(), 0);
     }
     #[test]
     fn a_holiday_lasts_all_day() {

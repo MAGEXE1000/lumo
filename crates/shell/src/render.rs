@@ -2127,6 +2127,7 @@ fn seed_demo_voice(st: &mut State, page: VoicePage, tab: VoiceTab) {
         gate_open: true,
         running: true,
         routed_app_active: true,
+        ptt_active: false,
         bus_active: [true, false, true, false],
     };
     st.voice.devices = vec![

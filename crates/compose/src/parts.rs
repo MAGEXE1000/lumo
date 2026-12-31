@@ -2927,7 +2927,7 @@ mod tests {
         }
 
         // EVERY rounded Coolicons vector icon in the entire catalog renders crisp non-empty pixels.
-        assert!(crate::icons::ALL_GLYPHS.len() >= 213);
+        assert!(crate::icons::ALL_GLYPHS.len() >= 221);
         for &ch in crate::icons::ALL_GLYPHS {
             let px = gfx.offscreen(32, 32, 1.0, |p| {
                 assert!(crate::icons::draw(p, ch, rect(0.0, 0.0, 32.0, 32.0), 20.0, Color::WHITE), "glyph U+{:04X}", ch as u32);

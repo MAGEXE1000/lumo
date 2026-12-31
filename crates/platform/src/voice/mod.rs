@@ -6,10 +6,10 @@ pub mod dsp;
 pub mod engine;
 pub mod presets;
 
-pub use dsp::{db_to_lin, lin_to_db, DspMeterSnapshot, VoiceDspChain, VoiceDspParams, VoiceFxMode};
+pub use dsp::{db_to_lin, lin_to_db, snap_midi_to_scale, DspMeterSnapshot, VoiceDspChain, VoiceDspParams, VoiceFxMode};
 pub use engine::{
     default_capture_device, default_hardware_output, enumerate_devices, enumerate_routable_apps,
     is_virtual_audio_device, open_virtual_cable_setup, preferred_virtual_output, AudioDevice,
-    RoutableApp, VoiceEngine, VoiceLiveControls, VoiceMeters, VoiceRouteConfig,
+    PttGate, RoutableApp, VoiceEngine, VoiceLiveControls, VoiceMeters, VoiceRouteConfig,
 };
 pub use presets::{builtin_presets, preset_by_id, BuiltinVoicePreset};
