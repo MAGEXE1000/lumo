@@ -303,8 +303,10 @@ fn body_height(st: &State) -> f32 {
             VoiceTab::Dynamics => 154.0 + 84.0 + 80.0 + 242.0 + 3.0 * 8.0 + 14.0,
             // 3-Band EQ (196) + Voice Tone (146) + Air Exciter (196) + Sub-Bass (196) + gaps
             VoiceTab::Tone => 196.0 + 146.0 + 196.0 + 196.0 + 3.0 * 8.0 + 14.0,
-            // Ear Destroyer (88) + Autotune (160) + Pitch (88) + Robot (136) + Megaphone (88) + Cave Reverb (136) + Ping-Pong (188) + gaps
-            VoiceTab::Effects => 88.0 + 160.0 + 88.0 + 136.0 + 88.0 + 136.0 + 188.0 + 6.0 * 8.0 + 16.0,
+            // Ear Destroyer (88) + Autotune (160) + Pitch (88) + Bitcrusher (88) + Chopper (136)
+            // + Demon Choir (136) + Jet Flanger (136) + Alien Wah (136) + Robot (136)
+            // + Megaphone (88) + Cave Reverb (136) + Ping-Pong (188) + 11 gaps (88) + pad
+            VoiceTab::Effects => 88.0 + 160.0 + 88.0 + 88.0 + 136.0 + 136.0 + 136.0 + 136.0 + 136.0 + 88.0 + 136.0 + 188.0 + 11.0 * 8.0 + 16.0,
         },
     }
 }
@@ -890,9 +892,9 @@ fn draw_dynamics_tab(ui: &mut Ui) {
     // Compact side-by-side Hold & Release sliders
     let hr = gi.cut_top(46.0).columns(2, 10.0);
     let mut h_col = hr[0];
-    draw_compact_slider_row(ui, &mut h_col, tr("Hold key"), &format!("{:.0} ms", d.gate_hold_ms), norm(d.gate_hold_ms, 5.0, 400.0), Slide::VoiceGateHoldMs);
+    draw_compact_slider_row(ui, &mut h_col, tr("Hold"), &format!("{:.0} ms", d.gate_hold_ms), norm(d.gate_hold_ms, 5.0, 400.0), Slide::VoiceGateHoldMs);
     let mut r_col = hr[1];
-    draw_compact_slider_row(ui, &mut r_col, tr("Speed"), &format!("{:.0} ms", d.gate_release_ms), norm(d.gate_release_ms, 20.0, 600.0), Slide::VoiceGateReleaseMs);
+    draw_compact_slider_row(ui, &mut r_col, tr("Release"), &format!("{:.0} ms", d.gate_release_ms), norm(d.gate_release_ms, 20.0, 600.0), Slide::VoiceGateReleaseMs);
 
     // 2. Smart AI Noise Reduction (STFT Wiener + Strength)
     draw_dsp_toggle_slider_card(
@@ -1067,7 +1069,7 @@ fn draw_effects_tab(ui: &mut Ui) {
         ui.spot(cell, lbl, 9.0, Act::VoiceFxU8(FxField::AutotuneScale, idx as u8)).role = Role::Radio(on);
     }
 
-    // 3. Pitch (`Semitones` -12..+12)
+    // 3. Pitch (`Semitones` -40..+40)
     draw_dsp_toggle_slider_card(
         ui,
         a.cut_top(88.0),
@@ -1076,13 +1078,104 @@ fn draw_effects_tab(ui: &mut Ui) {
         &format!("{:+.1} st", fx.pitch_semitones),
         fx.pitch_shift,
         Act::VoiceFxBool(FxField::PitchShift, !fx.pitch_shift),
-        norm(fx.pitch_semitones, -12.0, 12.0),
+        norm(fx.pitch_semitones, -40.0, 40.0),
         Slide::VoicePitch,
     );
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
 
-    // 4. Robot (`Freq` Hz + `Mix`)
+    // 4. Bitcrusher (`Intensity`)
+    draw_dsp_toggle_slider_card(
+        ui,
+        a.cut_top(88.0),
+        Some(g::SPARKLE_FX),
+        tr("Bitcrusher"),
+        &format!("{}%", (fx.bitcrush_amt * 100.0).round() as i32),
+        fx.bitcrush,
+        Act::VoiceFxBool(FxField::Bitcrush, !fx.bitcrush),
+        fx.bitcrush_amt.clamp(0.0, 1.0),
+        Slide::VoiceBitcrushAmt,
+    );
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+
+    // 5. Chopper (`Rate` Hz + `Depth`)
+    let chop_card = a.cut_top(136.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, chop_card);
+    let mut chi = chop_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut chi,
+        Some(g::ZAP),
+        tr("Chopper"),
+        &format!("{:.1} Hz", fx.chopper_rate),
+        fx.chopper,
+        Act::VoiceFxBool(FxField::Chopper, !fx.chopper),
+    );
+    chi.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut chi, tr("Rate"), &format!("{:.1} Hz", fx.chopper_rate), norm(fx.chopper_rate, 2.0, 32.0), Slide::VoiceChopperRate);
+    draw_compact_slider_row(ui, &mut chi, tr("Depth"), &format!("{}%", (fx.chopper_depth * 100.0).round() as i32), fx.chopper_depth.clamp(0.0, 1.0), Slide::VoiceChopperDepth);
+
+    // 6. Demon Choir (`Depth` + `Mix`)
+    let cho_card = a.cut_top(136.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, cho_card);
+    let mut choi = cho_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut choi,
+        Some(g::FLAME),
+        tr("Demon Choir"),
+        &format!("{}%", (fx.chorus_mix * 100.0).round() as i32),
+        fx.chorus,
+        Act::VoiceFxBool(FxField::Chorus, !fx.chorus),
+    );
+    choi.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut choi, tr("Depth"), &format!("{}%", (fx.chorus_depth * 100.0).round() as i32), fx.chorus_depth.clamp(0.0, 1.0), Slide::VoiceChorusDepth);
+    draw_compact_slider_row(ui, &mut choi, tr("Mix"), &format!("{}%", (fx.chorus_mix * 100.0).round() as i32), fx.chorus_mix.clamp(0.0, 1.0), Slide::VoiceChorusMix);
+
+    // 7. Jet Flanger (`Rate` Hz + `Depth`)
+    let flg_card = a.cut_top(136.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, flg_card);
+    let mut flgi = flg_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut flgi,
+        Some(g::AIRPLANE),
+        tr("Jet Flanger"),
+        &format!("{:.1} Hz", fx.flanger_rate),
+        fx.flanger,
+        Act::VoiceFxBool(FxField::Flanger, !fx.flanger),
+    );
+    flgi.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut flgi, tr("Rate"), &format!("{:.1} Hz", fx.flanger_rate), norm(fx.flanger_rate, 0.1, 8.0), Slide::VoiceFlangerRate);
+    draw_compact_slider_row(ui, &mut flgi, tr("Depth"), &format!("{}%", (fx.flanger_depth * 100.0).round() as i32), fx.flanger_depth.clamp(0.0, 1.0), Slide::VoiceFlangerDepth);
+
+    // 8. Alien Wah (`Rate` Hz + `Depth`)
+    let wah_card = a.cut_top(136.0);
+    ui.section_break(a.y + 4.0);
+    a.cut_top(8.0);
+    draw_fx_card_frame(ui, wah_card);
+    let mut wahi = wah_card.inset(13.0, 10.0);
+    draw_fx_card_header(
+        ui,
+        &mut wahi,
+        Some(g::ACTIVITY),
+        tr("Alien Wah"),
+        &format!("{:.1} Hz", fx.alien_rate),
+        fx.alien_wah,
+        Act::VoiceFxBool(FxField::AlienWah, !fx.alien_wah),
+    );
+    wahi.cut_top(6.0);
+    draw_compact_slider_row(ui, &mut wahi, tr("Rate"), &format!("{:.1} Hz", fx.alien_rate), norm(fx.alien_rate, 0.3, 12.0), Slide::VoiceAlienRate);
+    draw_compact_slider_row(ui, &mut wahi, tr("Depth"), &format!("{}%", (fx.alien_depth * 100.0).round() as i32), fx.alien_depth.clamp(0.0, 1.0), Slide::VoiceAlienDepth);
+
+    // 9. Robot (`Freq` Hz + `Mix`)
     let rob_card = a.cut_top(136.0);
     ui.section_break(a.y + 4.0);
     a.cut_top(8.0);
@@ -1206,6 +1299,11 @@ mod tests {
                         if page == VoicePage::Fx && tab == VoiceTab::Effects {
                             assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::EarDestroyer, _))));
                             assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Autotune, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Bitcrush, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Chopper, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Chorus, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Flanger, _))));
+                            assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::AlienWah, _))));
                             assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Robot, _))));
                             assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Megaphone, _))));
                             assert!(bui.out.spots.iter().any(|s| matches!(s.act, Act::VoiceFxBool(FxField::Reverb, _))));

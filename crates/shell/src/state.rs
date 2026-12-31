@@ -532,6 +532,16 @@ pub enum Slide {
     VoiceMegaphoneDrive,
     VoiceReverbSize,
     VoiceReverbMix,
+    // v0.9.2 5 exaggerated chainable Fun FX sliders:
+    VoiceBitcrushAmt,
+    VoiceChopperRate,
+    VoiceChopperDepth,
+    VoiceChorusDepth,
+    VoiceChorusMix,
+    VoiceFlangerRate,
+    VoiceFlangerDepth,
+    VoiceAlienRate,
+    VoiceAlienDepth,
 }
 
 /// Typed field identifier for `Act::VoiceFxBool`, `Act::VoiceFxFloat`, and `Act::VoiceFxU8`.
@@ -558,6 +568,20 @@ pub enum FxField {
     Reverb,
     ReverbSize,
     ReverbMix,
+    Bitcrush,
+    BitcrushAmt,
+    Chopper,
+    ChopperRate,
+    ChopperDepth,
+    Chorus,
+    ChorusDepth,
+    ChorusMix,
+    Flanger,
+    FlangerRate,
+    FlangerDepth,
+    AlienWah,
+    AlienRate,
+    AlienDepth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

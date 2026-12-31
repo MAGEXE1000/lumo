@@ -897,7 +897,7 @@ impl App {
             Slide::VoicePingMix => self.edit_voice_dsp(|d| d.ping_pong_mix = v),
             Slide::VoiceFxMix => self.edit_voice_dsp(|d| d.fx_mix = v),
             Slide::VoicePitch => self.edit_voice_dsp(|d| {
-                let s = -12.0 + v * 24.0;
+                let s = -40.0 + v * 80.0;
                 d.pitch_semitones = s;
                 d.fun_fx.pitch_semitones = s;
             }),
@@ -915,6 +915,15 @@ impl App {
             Slide::VoiceMegaphoneDrive => self.edit_voice_dsp(|d| d.fun_fx.megaphone_drive = v),
             Slide::VoiceReverbSize => self.edit_voice_dsp(|d| d.fun_fx.reverb_size = v),
             Slide::VoiceReverbMix => self.edit_voice_dsp(|d| d.fun_fx.reverb_mix = v),
+            Slide::VoiceBitcrushAmt => self.edit_voice_dsp(|d| d.fun_fx.bitcrush_amt = v),
+            Slide::VoiceChopperRate => self.edit_voice_dsp(|d| d.fun_fx.chopper_rate = 2.0 + v * 30.0),
+            Slide::VoiceChopperDepth => self.edit_voice_dsp(|d| d.fun_fx.chopper_depth = v),
+            Slide::VoiceChorusDepth => self.edit_voice_dsp(|d| d.fun_fx.chorus_depth = v),
+            Slide::VoiceChorusMix => self.edit_voice_dsp(|d| d.fun_fx.chorus_mix = v),
+            Slide::VoiceFlangerRate => self.edit_voice_dsp(|d| d.fun_fx.flanger_rate = 0.1 + v * 7.9),
+            Slide::VoiceFlangerDepth => self.edit_voice_dsp(|d| d.fun_fx.flanger_depth = v),
+            Slide::VoiceAlienRate => self.edit_voice_dsp(|d| d.fun_fx.alien_rate = 0.3 + v * 11.7),
+            Slide::VoiceAlienDepth => self.edit_voice_dsp(|d| d.fun_fx.alien_depth = v),
         }
     }
     fn slide_end(&mut self, s: &Slide) {

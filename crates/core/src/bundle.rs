@@ -276,6 +276,14 @@ mod tests {
         c.voice.dsp.fun_fx.autotune = true;
         c.voice.dsp.fun_fx.autotune_key = 9;
         c.voice.dsp.fun_fx.autotune_scale = 2;
+        c.voice.dsp.fun_fx.pitch_semitones = -36.0;
+        c.voice.dsp.fun_fx.bitcrush = true;
+        c.voice.dsp.fun_fx.bitcrush_amt = 0.90;
+        c.voice.dsp.fun_fx.chopper = true;
+        c.voice.dsp.fun_fx.chopper_rate = 24.0;
+        c.voice.dsp.fun_fx.chorus = true;
+        c.voice.dsp.fun_fx.flanger = true;
+        c.voice.dsp.fun_fx.alien_wah = true;
         c.voice.input_device = "{0.0.1.00000000}.{secret-mic-guid}".into();
         c.voice.out_a1_device = "{0.0.0.00000000}.{secret-spk-guid}".into();
         c.cursors = CursorConfig { style: CursorStyle::AccentGlow, cursor_problem: true };
@@ -430,6 +438,13 @@ mod tests {
         assert!(imported.voice.dsp.fun_fx.autotune);
         assert_eq!(imported.voice.dsp.fun_fx.autotune_key, 9);
         assert_eq!(imported.voice.dsp.fun_fx.autotune_scale, 2);
+        assert!((imported.voice.dsp.fun_fx.pitch_semitones - (-36.0)).abs() < 1e-4);
+        assert!(imported.voice.dsp.fun_fx.bitcrush);
+        assert!(imported.voice.dsp.fun_fx.chopper);
+        assert!((imported.voice.dsp.fun_fx.chopper_rate - 24.0).abs() < 1e-4);
+        assert!(imported.voice.dsp.fun_fx.chorus);
+        assert!(imported.voice.dsp.fun_fx.flanger);
+        assert!(imported.voice.dsp.fun_fx.alien_wah);
         assert_eq!(imported.cursors, CursorConfig { style: CursorStyle::AccentGlow, cursor_problem: true });
         assert!(!imported.alerts.bt_battery_alerts);
         assert!(imported.alerts.live_transfers);

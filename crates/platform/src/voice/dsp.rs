@@ -169,6 +169,20 @@ pub struct VoiceDspParams {
     pub reverb: bool,
     pub reverb_size: f32,
     pub reverb_mix: f32,
+    pub bitcrush: bool,
+    pub bitcrush_amt: f32,
+    pub chopper: bool,
+    pub chopper_rate: f32,
+    pub chopper_depth: f32,
+    pub chorus: bool,
+    pub chorus_depth: f32,
+    pub chorus_mix: f32,
+    pub flanger: bool,
+    pub flanger_rate: f32,
+    pub flanger_depth: f32,
+    pub alien_wah: bool,
+    pub alien_rate: f32,
+    pub alien_depth: f32,
     // Coda Ping-Pong Stereo Delay
     pub ping_pong_enabled: bool,
     pub ping_pong_time_ms: f32,
@@ -248,6 +262,20 @@ impl VoiceDspParams {
             reverb: s.fun_fx.reverb,
             reverb_size: s.fun_fx.reverb_size,
             reverb_mix: s.fun_fx.reverb_mix,
+            bitcrush: s.fun_fx.bitcrush,
+            bitcrush_amt: s.fun_fx.bitcrush_amt,
+            chopper: s.fun_fx.chopper,
+            chopper_rate: s.fun_fx.chopper_rate,
+            chopper_depth: s.fun_fx.chopper_depth,
+            chorus: s.fun_fx.chorus,
+            chorus_depth: s.fun_fx.chorus_depth,
+            chorus_mix: s.fun_fx.chorus_mix,
+            flanger: s.fun_fx.flanger,
+            flanger_rate: s.fun_fx.flanger_rate,
+            flanger_depth: s.fun_fx.flanger_depth,
+            alien_wah: s.fun_fx.alien_wah,
+            alien_rate: s.fun_fx.alien_rate,
+            alien_depth: s.fun_fx.alien_depth,
             ping_pong_enabled: s.ping_pong_on,
             ping_pong_time_ms: s.ping_pong_time_ms,
             ping_pong_feedback: s.ping_pong_feedback,
@@ -265,8 +293,8 @@ impl VoiceDspParams {
             gate_threshold_db: -46.0,
             gate_hold_ms: 65.0,
             gate_release_ms: 140.0,
-            denoise_enabled: true,
-            denoise_strength: 0.78,
+            denoise_enabled: false,
+            denoise_strength: 0.45,
             deesser_enabled: true,
             deesser_amount: 0.45,
             tone_x: 0.0,
@@ -309,11 +337,25 @@ impl VoiceDspParams {
             reverb: false,
             reverb_size: 0.55,
             reverb_mix: 0.35,
+            bitcrush: false,
+            bitcrush_amt: 0.75,
+            chopper: false,
+            chopper_rate: 12.0,
+            chopper_depth: 0.85,
+            chorus: false,
+            chorus_depth: 0.75,
+            chorus_mix: 0.65,
+            flanger: false,
+            flanger_rate: 1.2,
+            flanger_depth: 0.80,
+            alien_wah: false,
+            alien_rate: 3.2,
+            alien_depth: 0.80,
             ping_pong_enabled: false,
             ping_pong_time_ms: 280.0,
             ping_pong_feedback: 0.45,
             ping_pong_mix: 0.35,
-            limiter_ceiling_db: -0.5,
+            limiter_ceiling_db: -0.3,
         }
     }
 
@@ -474,16 +516,17 @@ impl Biquad {
 }
 
 // ---------------------------------------------------------------------------
-// Overlap-Add STFT Wiener + Voice-Activity-Aware Spectral Denoiser
-// (256-sample Hann window, 128-sample hop = ~5.3 ms at 48 kHz, 100% pre-allocated)
+// Crystal-Clear HD Overlap-Add STFT Wiener + Full-Band VAD Spectral Denoiser
+// (512-sample root-Hann window, 128-sample hop = 75% overlap, 93.75 Hz/bin,
+//  100% pre-allocated fixed arrays — zero heap allocs on audio thread!)
 // ---------------------------------------------------------------------------
 
-const STFT_N: usize = 256;
+const STFT_N: usize = 512;
 const STFT_HOP: usize = 128;
 const STFT_BINS: usize = STFT_N / 2 + 1;
 
 #[inline]
-fn fft256_in_place(re: &mut [f32; STFT_N], im: &mut [f32; STFT_N], inverse: bool) {
+fn fft512_in_place(re: &mut [f32; STFT_N], im: &mut [f32; STFT_N], inverse: bool) {
     // Bit-reversal permutation
     let mut j = 0usize;
     for i in 1..STFT_N {
@@ -565,6 +608,7 @@ struct StftSpectralDenoiser {
     prev_gain: [f32; STFT_BINS],
     prev_post_snr: [f32; STFT_BINS],
     vad_smooth: f32,
+    vad_hold: u32,
     frames_seen: u32,
 }
 
@@ -572,7 +616,8 @@ impl StftSpectralDenoiser {
     fn new(sr: f32) -> Self {
         let mut window = [0.0_f32; STFT_N];
         for (i, w) in window.iter_mut().enumerate() {
-            // Root-Hann window for perfect COLA (analysis * synthesis = Hann, sum of 50% hops = 1.0)
+            // Root-Hann window: analysis * synthesis = Hann. At 75% overlap (hop=N/4),
+            // sum of 4 overlapped Hann windows is exactly 2.0 -> multiply synthesis by 0.5 for exact 1.000 COLA!
             let hann = 0.5 * (1.0 - (TAU * i as f32 / STFT_N as f32).cos());
             *w = hann.sqrt();
         }
@@ -585,13 +630,13 @@ impl StftSpectralDenoiser {
             prev_gain: [1.0; STFT_BINS],
             prev_post_snr: [1.0; STFT_BINS],
             vad_smooth: 0.0,
+            vad_hold: 0,
             frames_seen: 0,
         }
     }
 
     fn process_hop(&mut self, strength: f32) {
         let s = strength.clamp(0.0, 1.0);
-        // Windowed FFT for Left & Right
         for i in 0..STFT_N {
             let w = self.window[i];
             self.ch_l.re[i] = self.ch_l.in_buf[i] * w;
@@ -599,43 +644,61 @@ impl StftSpectralDenoiser {
             self.ch_r.re[i] = self.ch_r.in_buf[i] * w;
             self.ch_r.im[i] = 0.0;
         }
-        fft256_in_place(&mut self.ch_l.re, &mut self.ch_l.im, false);
-        fft256_in_place(&mut self.ch_r.re, &mut self.ch_r.im, false);
+        fft512_in_place(&mut self.ch_l.re, &mut self.ch_l.im, false);
+        fft512_in_place(&mut self.ch_r.re, &mut self.ch_r.im, false);
 
         let bin_hz = self.sr / STFT_N as f32;
-        let speech_lo = ((150.0 / bin_hz).floor() as usize).clamp(1, STFT_BINS - 1);
+        let speech_lo = ((80.0 / bin_hz).floor() as usize).clamp(1, STFT_BINS - 1);
         let speech_hi = ((4500.0 / bin_hz).ceil() as usize).clamp(speech_lo + 1, STFT_BINS - 1);
 
-        // Compute voice-band energy & spectral peakiness (harmonicity proxy for VAD)
-        let mut speech_snr_sum = 0.0_f32;
-        let mut speech_peak = 0.0_f32;
-        let mut speech_mean = 0.0_f32;
-        let speech_count = (speech_hi - speech_lo) as f32;
-        for k in speech_lo..speech_hi {
-            let pl = self.ch_l.re[k] * self.ch_l.re[k] + self.ch_l.im[k] * self.ch_l.im[k];
-            let pr = self.ch_r.re[k] * self.ch_r.re[k] + self.ch_r.im[k] * self.ch_r.im[k];
-            let p = pl.max(pr);
-            let nf = self.noise_psd[k].max(1e-9);
-            speech_snr_sum += (p / nf).min(40.0);
-            speech_peak = speech_peak.max(p);
-            speech_mean += p;
-        }
-        let avg_speech_snr = speech_snr_sum / speech_count.max(1.0);
-        let crest = if speech_mean > 1e-10 {
-            speech_peak / (speech_mean / speech_count.max(1.0))
-        } else {
-            1.0
-        };
-        // Harmonic speech has strong tonal peaks (crest > 3.5) and elevated speech-band SNR.
-        let vad_inst = (((avg_speech_snr - 1.8) / 3.5).clamp(0.0, 1.0) * ((crest - 2.0) / 3.0).clamp(0.25, 1.0)).clamp(0.0, 1.0);
-        let vad_alpha = if vad_inst > self.vad_smooth { 0.35 } else { 0.08 };
-        self.vad_smooth += vad_alpha * (vad_inst - self.vad_smooth);
-
-        let warmup = self.frames_seen < 6;
+        let warmup = self.frames_seen < 10;
         self.frames_seen = self.frames_seen.saturating_add(1);
-        let min_gain = db_to_lin(-(8.0 + s * 22.0)); // up to -30 dB suppression floor at strength=1.0
-        let oversub = 1.0 + s * 1.45;
-        let alpha_dd = 0.92_f32; // Ephraim-Malah decision-directed smoothing (eliminates musical noise!)
+
+        let speech_active = if warmup {
+            self.vad_smooth = 0.0;
+            self.vad_hold = 0;
+            false
+        } else {
+            // Compute voice-band energy & spectral peakiness (harmonicity proxy for full-band VAD)
+            let mut speech_snr_sum = 0.0_f32;
+            let mut speech_peak = 0.0_f32;
+            let mut speech_mean = 0.0_f32;
+            let speech_count = (speech_hi - speech_lo) as f32;
+            for k in speech_lo..speech_hi {
+                let pl = self.ch_l.re[k] * self.ch_l.re[k] + self.ch_l.im[k] * self.ch_l.im[k];
+                let pr = self.ch_r.re[k] * self.ch_r.re[k] + self.ch_r.im[k] * self.ch_r.im[k];
+                let p = pl.max(pr);
+                let nf = self.noise_psd[k].max(1e-9);
+                speech_snr_sum += (p / nf).min(40.0);
+                speech_peak = speech_peak.max(p);
+                speech_mean += p;
+            }
+            let avg_speech_snr = speech_snr_sum / speech_count.max(1.0);
+            let crest = if speech_mean > 1e-10 {
+                speech_peak / (speech_mean / speech_count.max(1.0))
+            } else {
+                1.0
+            };
+            let vad_inst = (((avg_speech_snr - 2.1) / 3.0).clamp(0.0, 1.0)
+                * ((crest - 4.0) / 3.5).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0);
+            let vad_alpha = if vad_inst > self.vad_smooth { 0.45 } else { 0.06 };
+            self.vad_smooth += vad_alpha * (vad_inst - self.vad_smooth);
+            // ~180 ms hangover (68 hops @ 2.67 ms/hop) protects trailing consonants & sibilants (4.5-16 kHz)
+            let hangover_hops = ((0.180 * self.sr) / STFT_HOP as f32).round() as u32;
+            if self.vad_smooth > 0.25 {
+                self.vad_hold = hangover_hops;
+            } else if self.vad_hold > 0 {
+                self.vad_hold -= 1;
+            }
+            self.vad_smooth > 0.25 || self.vad_hold > 0
+        };
+
+        // Perceptually transparent suppression floor: preserves crisp air & avoids muffled underwater feel
+        let min_gain = db_to_lin(-(8.0 + s * 18.0));
+        let oversub_speech = 0.65 + s * 0.75;
+        let oversub_silence = 1.2 + s * 2.8;
+        let alpha_dd = 0.88_f32;
 
         let mut raw_gains = [1.0_f32; STFT_BINS];
         for k in 0..STFT_BINS {
@@ -643,47 +706,51 @@ impl StftSpectralDenoiser {
             let pr = self.ch_r.re[k] * self.ch_r.re[k] + self.ch_r.im[k] * self.ch_r.im[k];
             let power = pl.max(pr);
 
-            // Asymmetric minimum-statistics noise floor tracking:
-            // adapts fast downward or during warmup/silence, freezes tightly during speech!
+            // Unbiased noise floor tracking (does not collapse on exponential white-noise FFT bins!):
+            // Whenever speech_active is true, FREEZE noise_psd across ALL bins (80 Hz - 16 kHz!)
+            // so s/t/f/k consonants & airy top-end are never learned as noise.
             let nf = self.noise_psd[k];
             if warmup {
-                self.noise_psd[k] = if self.frames_seen <= 1 { power.max(1e-9) } else { nf * 0.65 + power * 0.35 };
-            } else if power < nf {
-                self.noise_psd[k] = nf * 0.92 + power * 0.08;
-            } else {
-                // Only let noise floor track upward on flat broadband/non-speech frames
-                let speech_guard = if k >= speech_lo && k <= speech_hi { 1.0 - self.vad_smooth * 0.96 } else { 1.0 };
+                self.noise_psd[k] = if self.frames_seen <= 1 { power.max(1e-9) } else { nf * 0.75 + power * 0.25 };
+            } else if !speech_active {
                 let ratio = power / nf.max(1e-9);
-                if ratio < 4.5 {
-                    let up = 0.055 * speech_guard;
-                    self.noise_psd[k] = nf + up * (power - nf);
+                if ratio < 5.0 {
+                    let rate = if power < nf { 0.04 } else { 0.06 };
+                    self.noise_psd[k] = nf + rate * (power - nf);
                 }
+            } else if power < nf * 0.5 {
+                // Only nudge down during speech if true silence floor dropped significantly
+                self.noise_psd[k] = nf * 0.98 + power * 0.02;
             }
 
             let noise = self.noise_psd[k].max(1e-9);
             let post_snr = (power / noise).min(1000.0);
             let prev_g = self.prev_gain[k];
+            let sub = if speech_active { 1.15 } else { 1.9 };
             let prio_snr = alpha_dd * (prev_g * prev_g * self.prev_post_snr[k])
-                + (1.0 - alpha_dd) * (post_snr - 1.35).max(0.0);
+                + (1.0 - alpha_dd) * (post_snr - sub).max(0.0);
 
-            // Wiener gain with gentle voice-band preservation when VAD is active
-            let in_speech = k >= speech_lo && k <= speech_hi;
-            let eff_over = if in_speech { oversub * (1.0 - 0.35 * self.vad_smooth) } else { oversub * 1.15 };
-            let wiener = (prio_snr / (prio_snr + eff_over)).clamp(min_gain, 1.0);
-            let wet_g = (1.0 - s) * 0.4 + (1.0 - (1.0 - s) * 0.4) * wiener;
+            // High-SNR transparent bypass: any clear vocal harmonic or crisp consonant during speech
+            // gets EXACT unity 1.0 gain — zero degradation to studio mic clarity!
+            let wiener = if speech_active && (prio_snr > 3.5 || post_snr > 5.0) {
+                1.0
+            } else {
+                let eff_over = if speech_active { oversub_speech } else { oversub_silence };
+                (prio_snr / (prio_snr + eff_over)).clamp(min_gain, 1.0)
+            };
+            let wet_g = (1.0 - s) * 0.35 + (1.0 - (1.0 - s) * 0.35) * wiener;
 
-            // Smooth gain temporally to prevent metallic chatter
-            let g_smooth = if wet_g > prev_g { 0.48 } else { 0.22 };
+            let g_smooth = if wet_g > prev_g { 0.60 } else { 0.24 };
             let g = (prev_g + g_smooth * (wet_g - prev_g)).clamp(min_gain, 1.0);
             self.prev_gain[k] = g;
             self.prev_post_snr[k] = post_snr;
             raw_gains[k] = g;
         }
 
-        // 3-bin frequency smoothing eliminates isolated musical-noise pings
+        // 3-bin frequency smoothing removes isolated musical-noise pings without dulling formants
         for k in 0..STFT_BINS {
             let g = if k > 0 && k + 1 < STFT_BINS {
-                0.2 * raw_gains[k - 1] + 0.6 * raw_gains[k] + 0.2 * raw_gains[k + 1]
+                0.15 * raw_gains[k - 1] + 0.70 * raw_gains[k] + 0.15 * raw_gains[k + 1]
             } else {
                 raw_gains[k]
             };
@@ -700,12 +767,12 @@ impl StftSpectralDenoiser {
             }
         }
 
-        fft256_in_place(&mut self.ch_l.re, &mut self.ch_l.im, true);
-        fft256_in_place(&mut self.ch_r.re, &mut self.ch_r.im, true);
+        fft512_in_place(&mut self.ch_l.re, &mut self.ch_l.im, true);
+        fft512_in_place(&mut self.ch_r.re, &mut self.ch_r.im, true);
 
-        // Overlap-add synthesis (root-Hann * root-Hann = Hann, 50% overlap sums to exact 1.0)
+        // 75%-overlap root-Hann OLA synthesis scaled by 0.5 -> exact 1.000 unity reconstruction!
         for i in 0..STFT_N {
-            let w = self.window[i];
+            let w = self.window[i] * 0.5;
             self.ch_l.ola[i] += self.ch_l.re[i] * w;
             self.ch_r.ola[i] += self.ch_r.re[i] * w;
         }
@@ -713,8 +780,8 @@ impl StftSpectralDenoiser {
         self.ch_r.out_q.copy_from_slice(&self.ch_r.ola[..STFT_HOP]);
         self.ch_l.ola.copy_within(STFT_HOP..STFT_N, 0);
         self.ch_r.ola.copy_within(STFT_HOP..STFT_N, 0);
-        self.ch_l.ola[STFT_HOP..].fill(0.0);
-        self.ch_r.ola[STFT_HOP..].fill(0.0);
+        self.ch_l.ola[STFT_N - STFT_HOP..].fill(0.0);
+        self.ch_r.ola[STFT_N - STFT_HOP..].fill(0.0);
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, strength: f32) {
@@ -722,10 +789,11 @@ impl StftSpectralDenoiser {
             return;
         }
         let len = left.len().min(right.len());
+        let tail = STFT_N - STFT_HOP;
         for i in 0..len {
             let p = self.ch_l.pos;
-            self.ch_l.in_buf[STFT_HOP + p] = left[i];
-            self.ch_r.in_buf[STFT_HOP + p] = right[i];
+            self.ch_l.in_buf[tail + p] = left[i];
+            self.ch_r.in_buf[tail + p] = right[i];
             left[i] = self.ch_l.out_q[p];
             right[i] = self.ch_r.out_q[p];
             self.ch_l.pos += 1;
@@ -803,15 +871,15 @@ impl NoiseGate {
             return;
         }
         let open_th = db_to_lin(threshold_db.clamp(-80.0, 0.0));
-        // 4 dB hysteresis prevents chatter on breathy/quiet word tails
-        let close_th = db_to_lin((threshold_db - 4.0).clamp(-84.0, -4.0));
-        let floor_gain = db_to_lin(-60.0);
-        let atk = (-1.0 / (0.003 * self.sr).max(1.0)).exp();
+        // 4.5 dB hysteresis keeps breathy/quiet word tails completely smooth with zero chatter
+        let close_th = db_to_lin((threshold_db - 4.5).clamp(-84.5, -4.5));
+        let floor_gain = db_to_lin(-54.0);
+        let atk = (-1.0 / (0.0025 * self.sr).max(1.0)).exp();
         let rel_sec = (release_ms.clamp(20.0, 800.0) * 0.001).max(0.02);
         let rel = (-1.0 / (rel_sec * self.sr).max(1.0)).exp();
         let hold = ((hold_ms.clamp(0.0, 500.0) * 0.001) * self.sr) as u32;
-        let hp_alpha = (2.0 * PI * 110.0 / self.sr).clamp(0.004, 0.20);
-        let lp_alpha = (2.0 * PI * 6500.0 / self.sr).clamp(0.20, 0.90);
+        let hp_alpha = (2.0 * PI * 100.0 / self.sr).clamp(0.004, 0.20);
+        let lp_alpha = (2.0 * PI * 7500.0 / self.sr).clamp(0.20, 0.90);
         let pk_att = (-1.0 / (0.0006 * self.sr).max(1.0)).exp();
         let pk_rel = (-1.0 / (0.018 * self.sr).max(1.0)).exp();
         let rms_alpha = 1.0 - (-1.0 / (0.008 * self.sr).max(1.0)).exp();
@@ -1139,9 +1207,9 @@ impl SubBassEnhancer {
 // Real-Time YIN Pitch Detector + Key/Scale Quantizer + Dual-Tap Autotune
 // ---------------------------------------------------------------------------
 
-const YIN_RING: usize = 1024;
-const YIN_WIN: usize = 512;
-const YIN_MAX_TAU: usize = 640; // ~75 Hz at 48 kHz
+const YIN_RING: usize = 2048;
+const YIN_WIN: usize = 640;
+const YIN_MAX_TAU: usize = 900; // ~53 Hz at 48 kHz (covers 55..=900 Hz!)
 
 /// Snap a MIDI note number (fractional) to the nearest scale degree in `key` (`0=C..11=B`) and
 /// `scale` (`0=Chromatic, 1=Major, 2=Minor`).
@@ -1175,9 +1243,8 @@ struct PitchEngine {
     phase: f32,
 }
 
-const PITCH_LEN: usize = 8192;
+const PITCH_LEN: usize = 16384;
 const PITCH_MASK: usize = PITCH_LEN - 1;
-const PITCH_WIN: f32 = 1536.0;
 
 impl PitchEngine {
     fn new() -> Self {
@@ -1195,12 +1262,21 @@ impl PitchEngine {
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], semitones: f32, mix: f32) {
-        let semi = semitones.clamp(-24.0, 24.0);
+        let semi = semitones.clamp(-40.0, 40.0);
         if semi.abs() < 0.02 || mix <= 0.005 {
             return;
         }
         let ratio = 2.0_f32.powf(semi / 12.0);
-        let inc = (1.0 - ratio) / PITCH_WIN;
+        // Adaptive grain window: tighter for high-pitch squeaks (smooth fast tracking),
+        // wider for abyssal sub-shifts (prevents rumble flutter at -40 st!).
+        let win = if semi > 12.0 {
+            900.0_f32
+        } else if semi < -12.0 {
+            2200.0_f32
+        } else {
+            1536.0_f32
+        };
+        let inc = (1.0 - ratio) / win;
         let dry = 1.0 - mix;
         let len = left.len().min(right.len());
         for i in 0..len {
@@ -1209,8 +1285,8 @@ impl PitchEngine {
             self.buf_r[self.idx] = xr;
             let p1 = self.phase;
             let p2 = (p1 + 0.5).fract();
-            let d1 = 32.0 + p1 * PITCH_WIN;
-            let d2 = 32.0 + p2 * PITCH_WIN;
+            let d1 = 48.0 + p1 * win;
+            let d2 = 48.0 + p2 * win;
             let w1 = 0.5 * (1.0 - (TAU * p1).cos());
             let w2 = 0.5 * (1.0 - (TAU * p2).cos());
             let wf = self.idx as f32;
@@ -1232,10 +1308,16 @@ struct AutoTuneProcessor {
     cmndf: [f32; YIN_MAX_TAU],
     smooth_semi: f32,
     shifter: PitchEngine,
+    formant_l: Biquad,
+    formant_r: Biquad,
 }
 
 impl AutoTuneProcessor {
     fn new(sr: f32) -> Self {
+        let mut formant_l = Biquad::bypass();
+        let mut formant_r = Biquad::bypass();
+        formant_l.configure(BiquadKind::Peaking, sr, 2400.0, 2.2, 4.5);
+        formant_r.configure(BiquadKind::Peaking, sr, 2400.0, 2.2, 4.5);
         Self {
             sr: sr.max(8000.0),
             ring: [0.0; YIN_RING],
@@ -1244,17 +1326,18 @@ impl AutoTuneProcessor {
             cmndf: [0.0; YIN_MAX_TAU],
             smooth_semi: 0.0,
             shifter: PitchEngine::new(),
+            formant_l,
+            formant_r,
         }
     }
 
-    /// Estimate fundamental frequency (75..=650 Hz) via YIN CMNDF with parabolic interpolation.
+    /// Estimate fundamental frequency (55..=900 Hz) via YIN CMNDF with parabolic interpolation.
     fn detect_f0(&mut self) -> Option<f32> {
-        let tau_min = ((self.sr / 650.0) as usize).clamp(16, YIN_MAX_TAU - 2);
-        let tau_max = ((self.sr / 75.0) as usize).min(YIN_MAX_TAU - 2).min(YIN_RING - YIN_WIN - 1);
+        let tau_min = ((self.sr / 900.0) as usize).clamp(16, YIN_MAX_TAU - 2);
+        let tau_max = ((self.sr / 55.0) as usize).min(YIN_MAX_TAU - 2).min(YIN_RING - YIN_WIN - 1);
         if tau_max <= tau_min + 2 {
             return None;
         }
-        // Check RMS energy so silence doesn't trigger wild pitch jumps
         let mut energy = 0.0_f32;
         for i in 0..YIN_WIN {
             let s = self.ring[(self.ring_idx + YIN_RING - YIN_WIN + i) % YIN_RING];
@@ -1271,7 +1354,6 @@ impl AutoTuneProcessor {
         let mut best_val = f32::MAX;
         for tau in 1..=tau_max {
             let mut diff = 0.0_f32;
-            // Subsample every 2nd sample for ultra-fast <0.1ms execution on audio thread!
             let mut j = 0usize;
             while j < YIN_WIN {
                 let a = self.ring[(base + j) % YIN_RING];
@@ -1285,7 +1367,6 @@ impl AutoTuneProcessor {
             self.cmndf[tau] = val;
             if tau >= tau_min {
                 if val < 0.16 {
-                    // Found first clear YIN dip below threshold
                     best_tau = tau;
                     break;
                 }
@@ -1295,10 +1376,9 @@ impl AutoTuneProcessor {
                 }
             }
         }
-        if best_tau < tau_min || (best_tau >= tau_max) || self.cmndf[best_tau] > 0.35 {
+        if best_tau < tau_min || (best_tau >= tau_max) || self.cmndf[best_tau] > 0.36 {
             return None;
         }
-        // Parabolic interpolation around best_tau for sub-sample frequency precision
         let prev = self.cmndf[best_tau - 1];
         let curr = self.cmndf[best_tau];
         let next = self.cmndf[best_tau + 1];
@@ -1306,7 +1386,7 @@ impl AutoTuneProcessor {
         let shift = if denom.abs() > 1e-6 { ((next - prev) / denom).clamp(-0.5, 0.5) } else { 0.0 };
         let exact_tau = best_tau as f32 + shift;
         let hz = self.sr / exact_tau;
-        (75.0..=650.0).contains(&hz).then_some(hz)
+        (55.0..=900.0).contains(&hz).then_some(hz)
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, speed: f32, key: u8, scale: u8) {
@@ -1315,26 +1395,36 @@ impl AutoTuneProcessor {
             return;
         }
         let len = left.len().min(right.len());
+        let spd = speed.clamp(0.0, 1.0);
         for i in 0..len {
             self.ring[self.ring_idx] = 0.5 * (left[i] + right[i]);
             self.ring_idx = (self.ring_idx + 1) % YIN_RING;
             self.hop_cnt += 1;
         }
-        if self.hop_cnt >= 256 {
+        if self.hop_cnt >= 128 {
             self.hop_cnt = 0;
-            let spd = speed.clamp(0.05, 1.0);
             if let Some(f0) = self.detect_f0() {
                 let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
                 let target = snap_midi_to_scale(midi, key, scale);
-                let delta = (target - midi).clamp(-6.0, 6.0);
-                // High speed -> T-Pain hard snap; low speed -> natural pitch correction
-                let alpha = 0.08 + spd * 0.78;
+                let delta = (target - midi).clamp(-12.0, 12.0);
+                // At 1.0 -> instant 0 ms hard-quantized T-Pain/hyperpop pitch lock (alpha = 1.0)!
+                let alpha = (0.08 + spd * 0.92).clamp(0.08, 1.0);
                 self.smooth_semi += alpha * (delta - self.smooth_semi);
             } else {
-                self.smooth_semi *= 0.90;
+                self.smooth_semi *= if spd > 0.85 { 0.96 } else { 0.90 };
             }
         }
         self.shifter.process(left, right, self.smooth_semi, 1.0);
+        // Hyperpop crisp hard-formant edge when Autotune > 85%
+        if spd > 0.85 {
+            let edge = ((spd - 0.85) / 0.15).clamp(0.0, 1.0) * 0.55;
+            for i in 0..len {
+                let fl = (self.formant_l.process(left[i]) * 1.45).tanh();
+                let fr = (self.formant_r.process(right[i]) * 1.45).tanh();
+                left[i] = left[i] * (1.0 - edge) + fl * edge;
+                right[i] = right[i] * (1.0 - edge) + fr * edge;
+            }
+        }
     }
 }
 
@@ -1404,20 +1494,22 @@ impl EarDestroyer {
         let mut bass_r = Biquad::bypass();
         let mut mid_l = Biquad::bypass();
         let mut mid_r = Biquad::bypass();
-        bass_l.configure(BiquadKind::LowShelf, sr, 180.0, 0.707, 16.0);
-        bass_r.configure(BiquadKind::LowShelf, sr, 180.0, 0.707, 16.0);
-        mid_l.configure(BiquadKind::Peaking, sr, 950.0, 0.9, 12.0);
-        mid_r.configure(BiquadKind::Peaking, sr, 950.0, 0.9, 12.0);
+        // Apocalyptic pre-EQ: +20 dB sub/bass boom + +16 dB mid scream
+        bass_l.configure(BiquadKind::LowShelf, sr, 140.0, 0.707, 20.0);
+        bass_r.configure(BiquadKind::LowShelf, sr, 140.0, 0.707, 20.0);
+        mid_l.configure(BiquadKind::Peaking, sr, 1100.0, 0.9, 16.0);
+        mid_r.configure(BiquadKind::Peaking, sr, 1100.0, 0.9, 16.0);
         Self { bass_l, bass_r, mid_l, mid_r, hold_l: 0.0, hold_r: 0.0, hold_cnt: 0 }
     }
 
     #[inline]
     fn fold_distort(x: f32, drive: f32) -> f32 {
-        let d = (x * drive).clamp(-24.0, 24.0);
-        // Asymmetric hard-clip + wave-foldback grit
-        let asym = if d >= 0.0 { d } else { d * 1.25 - 0.12 * d * d.abs().min(3.0) };
-        let folded = (asym * 1.2).sin() * 0.35 + asym.tanh() * 0.75;
-        folded.clamp(-0.98, 0.98)
+        let d = (x * drive).clamp(-80.0, 80.0);
+        // Dual-stage asymmetric wavefold + hard clip scream
+        let asym = if d >= 0.0 { d } else { d * 1.38 - 0.18 * d * d.abs().min(4.0) };
+        let stage1 = (asym * 1.55).sin() * 0.45 + asym.tanh() * 0.85;
+        let stage2 = (stage1 * 3.2).clamp(-1.0, 1.0);
+        (stage1 * 0.45 + stage2 * 0.55).clamp(-0.99, 0.99)
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, amt: f32) {
@@ -1425,9 +1517,10 @@ impl EarDestroyer {
         if !enabled || a <= 0.01 {
             return;
         }
-        let drive = 4.0 + a * a * 26.0;
-        let crush_step = 1 + (a * 3.5) as u32; // subtle sample-rate grit (1..=4x hold)
-        let ceil = db_to_lin(-1.0);
+        // Up to ~116x (+41.3 dB) pre-drive at 100%!
+        let drive = 6.0 + a * a * 110.0;
+        let crush_step = 1 + (a * 6.0) as u32; // gritty decimation (1..=7x hold)
+        let ceil = db_to_lin(-0.5);
         let len = left.len().min(right.len());
         for i in 0..len {
             let bl = self.mid_l.process(self.bass_l.process(left[i]));
@@ -1440,10 +1533,218 @@ impl EarDestroyer {
                 self.hold_l = dl;
                 self.hold_r = dr;
             }
-            let out_l = (dl * 0.65 + self.hold_l * 0.35) * ceil;
-            let out_r = (dr * 0.65 + self.hold_r * 0.35) * ceil;
+            let out_l = (dl * 0.55 + self.hold_l * 0.45) * ceil;
+            let out_r = (dr * 0.55 + self.hold_r * 0.45) * ceil;
             left[i] = if out_l.is_finite() { out_l.clamp(-ceil, ceil) } else { 0.0 };
             right[i] = if out_r.is_finite() { out_r.clamp(-ceil, ceil) } else { 0.0 };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5 New Exaggerated Independent Fun FX (all fixed/pre-allocated, zero allocs)
+// ---------------------------------------------------------------------------
+
+struct Bitcrusher {
+    hold_l: f32,
+    hold_r: f32,
+    cnt: u32,
+}
+
+impl Bitcrusher {
+    fn new() -> Self { Self { hold_l: 0.0, hold_r: 0.0, cnt: 0 } }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, amt: f32) {
+        let a = amt.clamp(0.0, 1.0);
+        if !enabled || a <= 0.01 { return; }
+        // At 1.0: down to ~1.5-bit (3 levels) + 80x sample-and-hold (~600 Hz effective SR at 48 kHz)!
+        let steps = (64.0 * (1.0 - a).powf(2.2)).max(2.0);
+        let hold_n = 1 + (a * a * 79.0).round() as u32;
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            if self.cnt == 0 {
+                self.hold_l = ((left[i] * steps).round() / steps).clamp(-1.2, 1.2);
+                self.hold_r = ((right[i] * steps).round() / steps).clamp(-1.2, 1.2);
+            }
+            self.cnt += 1;
+            if self.cnt >= hold_n { self.cnt = 0; }
+            left[i] = self.hold_l;
+            right[i] = self.hold_r;
+        }
+    }
+}
+
+struct Chopper {
+    sr: f32,
+    phase: f32,
+}
+
+impl Chopper {
+    fn new(sr: f32) -> Self { Self { sr: sr.max(8000.0), phase: 0.0 } }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, rate_hz: f32, depth: f32) {
+        let d = depth.clamp(0.0, 1.0);
+        if !enabled || d <= 0.01 { return; }
+        let rate = rate_hz.clamp(2.0, 32.0);
+        let inc = rate / self.sr;
+        // Morph from smooth tremolo sine -> razor-sharp square-wave helicopter/machine-gun stutter at d=1.0
+        let sharp = 1.0 + d * d * 14.0;
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            let s = (TAU * self.phase).sin();
+            self.phase = (self.phase + inc).fract();
+            let shaped = 0.5 + 0.5 * (s * sharp).tanh();
+            let gain = (1.0 - d) + d * shaped;
+            left[i] *= gain;
+            right[i] *= gain;
+        }
+    }
+}
+
+const CHORUS_LEN: usize = 4096;
+const CHORUS_MASK: usize = CHORUS_LEN - 1;
+
+struct DemonChoir {
+    sr: f32,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    idx: usize,
+    phase: f32,
+}
+
+impl DemonChoir {
+    fn new(sr: f32) -> Self {
+        Self { sr: sr.max(8000.0), buf_l: vec![0.0; CHORUS_LEN], buf_r: vec![0.0; CHORUS_LEN], idx: 0, phase: 0.0 }
+    }
+
+    #[inline]
+    fn read_lin(buf: &[f32], pos: f32) -> f32 {
+        let len = CHORUS_LEN as f32;
+        let w = ((pos % len) + len) % len;
+        let i0 = (w.floor() as usize) & CHORUS_MASK;
+        let i1 = (i0 + 1) & CHORUS_MASK;
+        let f = w - w.floor();
+        buf[i0] + (buf[i1] - buf[i0]) * f
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, depth: f32, mix: f32) {
+        let m = mix.clamp(0.0, 1.0);
+        if !enabled || m <= 0.005 { return; }
+        let d = depth.clamp(0.0, 1.0);
+        let inc = (0.45 + d * 2.1) / self.sr;
+        let base_ms = [12.0_f32, 23.0, 36.0];
+        let swing_ms = 2.0 + d * 11.5; // massive eldritch pitch-detune chorus at 1.0
+        let dry = 1.0 - m * 0.45;
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            let (xl, xr) = (left[i], right[i]);
+            self.buf_l[self.idx] = xl;
+            self.buf_r[self.idx] = xr;
+            let wf = self.idx as f32;
+            let mut wl = 0.0_f32;
+            let mut wr = 0.0_f32;
+            for (v, &bms) in base_ms.iter().enumerate() {
+                let ph = TAU * (self.phase + v as f32 * 0.333);
+                let dl = ((bms + ph.sin() * swing_ms) * 0.001 * self.sr).clamp(16.0, (CHORUS_LEN - 4) as f32);
+                let dr = ((bms + ph.cos() * swing_ms) * 0.001 * self.sr).clamp(16.0, (CHORUS_LEN - 4) as f32);
+                wl += Self::read_lin(&self.buf_l, wf - dl);
+                wr += Self::read_lin(&self.buf_r, wf - dr);
+            }
+            self.idx = (self.idx + 1) & CHORUS_MASK;
+            self.phase = (self.phase + inc).fract();
+            left[i] = (xl * dry + wl * (m * 0.42)).clamp(-1.5, 1.5);
+            right[i] = (xr * dry + wr * (m * 0.42)).clamp(-1.5, 1.5);
+        }
+    }
+}
+
+const FLANGER_LEN: usize = 1024;
+const FLANGER_MASK: usize = FLANGER_LEN - 1;
+
+struct JetFlanger {
+    sr: f32,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    idx: usize,
+    phase: f32,
+}
+
+impl JetFlanger {
+    fn new(sr: f32) -> Self {
+        Self { sr: sr.max(8000.0), buf_l: vec![0.0; FLANGER_LEN], buf_r: vec![0.0; FLANGER_LEN], idx: 0, phase: 0.0 }
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, rate_hz: f32, depth: f32) {
+        let d = depth.clamp(0.0, 1.0);
+        if !enabled || d <= 0.01 { return; }
+        let inc = rate_hz.clamp(0.1, 8.0) / self.sr;
+        let fb = 0.25 + d * 0.67; // screams up to ±0.92 jet-turbine feedback at 1.0!
+        let min_s = 0.0003 * self.sr;
+        let span_s = (0.0082 * self.sr) * (0.35 + d * 0.65);
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            let (xl, xr) = (left[i], right[i]);
+            let lfo = 0.5 + 0.5 * (TAU * self.phase).sin();
+            self.phase = (self.phase + inc).fract();
+            let delay = (min_s + lfo * span_s).clamp(4.0, (FLANGER_LEN - 4) as f32);
+            let wf = self.idx as f32;
+            let read = |buf: &[f32]| -> f32 {
+                let p = ((wf - delay) % FLANGER_LEN as f32 + FLANGER_LEN as f32) % FLANGER_LEN as f32;
+                let i0 = (p.floor() as usize) & FLANGER_MASK;
+                let i1 = (i0 + 1) & FLANGER_MASK;
+                let f = p - p.floor();
+                buf[i0] + (buf[i1] - buf[i0]) * f
+            };
+            let dl = read(&self.buf_l);
+            let dr = read(&self.buf_r);
+            self.buf_l[self.idx] = (xl + dl * fb).tanh();
+            self.buf_r[self.idx] = (xr + dr * fb).tanh();
+            self.idx = (self.idx + 1) & FLANGER_MASK;
+            left[i] = (xl * 0.55 + dl * 0.65).clamp(-1.5, 1.5);
+            right[i] = (xr * 0.55 + dr * 0.65).clamp(-1.5, 1.5);
+        }
+    }
+}
+
+struct AlienWah {
+    sr: f32,
+    phase: f32,
+    low_l: f32,
+    band_l: f32,
+    low_r: f32,
+    band_r: f32,
+}
+
+impl AlienWah {
+    fn new(sr: f32) -> Self { Self { sr: sr.max(8000.0), phase: 0.0, low_l: 0.0, band_l: 0.0, low_r: 0.0, band_r: 0.0 } }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool, rate_hz: f32, depth: f32) {
+        let d = depth.clamp(0.0, 1.0);
+        if !enabled || d <= 0.01 { return; }
+        let inc = rate_hz.clamp(0.3, 12.0) / self.sr;
+        let q = (1.5 + d * 8.5).clamp(1.5, 10.0); // soaring resonant alien sweep up to Q=10.0!
+        let damp = 1.0 / q;
+        let dry = 1.0 - d * 0.72;
+        let wet = 0.55 + d * 0.85;
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            let (xl, xr) = (left[i], right[i]);
+            let lfo = 0.5 + 0.5 * (TAU * self.phase).sin();
+            // Subtle alien FM warble on top of exponential 180 Hz -> 4.5 kHz sweep
+            let warble = 0.08 * d * (TAU * self.phase * 5.0).sin();
+            self.phase = (self.phase + inc).fract();
+            let norm = (lfo + warble).clamp(0.0, 1.0);
+            let fc = (180.0 * (25.0_f32).powf(norm)).clamp(150.0, (self.sr * 0.35).min(6000.0));
+            let f = (2.0 * (PI * fc / self.sr).sin()).clamp(0.01, 0.85);
+            // Chamberlin State Variable Filter (bandpass)
+            self.low_l += f * self.band_l;
+            let high_l = xl - self.low_l - damp * self.band_l;
+            self.band_l = (self.band_l + f * high_l).clamp(-2.5, 2.5);
+            self.low_r += f * self.band_r;
+            let high_r = xr - self.low_r - damp * self.band_r;
+            self.band_r = (self.band_r + f * high_r).clamp(-2.5, 2.5);
+            left[i] = (xl * dry + self.band_l * wet).clamp(-1.5, 1.5);
+            right[i] = (xr * dry + self.band_r * wet).clamp(-1.5, 1.5);
         }
     }
 }
@@ -1470,7 +1771,7 @@ impl PingPongDelay {
         let delay_samples = ((time_ms.clamp(60.0, 800.0) * 0.001) * self.sr)
             .round()
             .clamp(32.0, (PP_BUF_LEN - 4) as f32) as usize;
-        let fb = feedback.clamp(0.0, 0.85);
+        let fb = feedback.clamp(0.0, 0.92);
         let len = left.len().min(right.len());
         for i in 0..len {
             let (xl, xr) = (left[i], right[i]);
@@ -1494,6 +1795,11 @@ struct FunFxRack {
     autotune: AutoTuneProcessor,
     pitch: PitchEngine,
     ear_destroyer: EarDestroyer,
+    bitcrush: Bitcrusher,
+    chopper: Chopper,
+    chorus: DemonChoir,
+    flanger: JetFlanger,
+    alien_wah: AlienWah,
     // Walkie Radio 3-stage filter
     radio_hp_l: Biquad,
     radio_hp_r: Biquad,
@@ -1546,8 +1852,8 @@ impl FunFxRack {
         mega_hp_r.configure(BiquadKind::HighPass, sr, 450.0, 0.707, 0.0);
         mega_lp_l.configure(BiquadKind::LowPass, sr, 3200.0, 0.707, 0.0);
         mega_lp_r.configure(BiquadKind::LowPass, sr, 3200.0, 0.707, 0.0);
-        mega_mid_l.configure(BiquadKind::Peaking, sr, 1250.0, 2.0, 10.5);
-        mega_mid_r.configure(BiquadKind::Peaking, sr, 1250.0, 2.0, 10.5);
+        mega_mid_l.configure(BiquadKind::Peaking, sr, 1250.0, 2.0, 14.0);
+        mega_mid_r.configure(BiquadKind::Peaking, sr, 1250.0, 2.0, 14.0);
 
         let scale = sr / 48_000.0;
         let sz = |n: usize| ((n as f32 * scale) as usize).max(16);
@@ -1556,6 +1862,11 @@ impl FunFxRack {
             autotune: AutoTuneProcessor::new(sr),
             pitch: PitchEngine::new(),
             ear_destroyer: EarDestroyer::new(sr),
+            bitcrush: Bitcrusher::new(),
+            chopper: Chopper::new(sr),
+            chorus: DemonChoir::new(sr),
+            flanger: JetFlanger::new(sr),
+            alien_wah: AlienWah::new(sr),
             radio_hp_l,
             radio_hp_r,
             radio_lp_l,
@@ -1592,14 +1903,14 @@ impl FunFxRack {
             VoiceFxMode::Chipmunk if fx_mix > 0.01 => 6.5,
             _ => 0.0,
         };
-        let user_pitch = if p.pitch_shift { p.pitch_semitones.clamp(-12.0, 12.0) } else { 0.0 };
-        let total_pitch = legacy_pitch + user_pitch;
+        let user_pitch = if p.pitch_shift { p.pitch_semitones.clamp(-40.0, 40.0) } else { 0.0 };
+        let total_pitch = (legacy_pitch + user_pitch).clamp(-40.0, 40.0);
         if total_pitch.abs() >= 0.05 {
             let pmix = if user_pitch.abs() >= 0.05 { 1.0 } else { fx_mix };
             self.pitch.process(left, right, total_pitch, pmix);
         }
 
-        // 3. Robot (independent OR legacy VoiceFxMode::Robot)
+        // 3. Robot (independent OR legacy VoiceFxMode::Robot) — cranked up to 0.90 comb feedback!
         let robot_on = p.robot || (p.fx_mode == VoiceFxMode::Robot && fx_mix > 0.01);
         if robot_on {
             let mix = if p.robot { p.robot_mix.clamp(0.0, 1.0) } else { fx_mix };
@@ -1607,18 +1918,18 @@ impl FunFxRack {
             let dry = 1.0 - mix;
             let phase_inc = freq_hz / self.sr;
             let comb_delay = ((self.sr / freq_hz).round() as usize).clamp(24, ROBOT_COMB_LEN - 2);
-            let res = 0.65_f32;
+            let res = 0.65 + mix * 0.25;
             for i in 0..len {
                 let (xl, xr) = (left[i], right[i]);
                 let carrier = (TAU * self.robot_phase).sin();
                 self.robot_phase = (self.robot_phase + phase_inc).fract();
                 let ridx = (self.robot_idx + ROBOT_COMB_LEN - comb_delay) % ROBOT_COMB_LEN;
                 let (dl, dr) = (self.robot_comb_l[ridx], self.robot_comb_r[ridx]);
-                self.robot_comb_l[self.robot_idx] = xl + dl * res * 0.85;
-                self.robot_comb_r[self.robot_idx] = xr + dr * res * 0.85;
+                self.robot_comb_l[self.robot_idx] = (xl + dl * res).clamp(-2.0, 2.0);
+                self.robot_comb_r[self.robot_idx] = (xr + dr * res).clamp(-2.0, 2.0);
                 self.robot_idx = (self.robot_idx + 1) % ROBOT_COMB_LEN;
-                let wl = (xl * carrier * 1.15 * (1.0 - res * 0.45) + dl * (res * 0.55)).clamp(-1.5, 1.5);
-                let wr = (xr * carrier * 1.15 * (1.0 - res * 0.45) + dr * (res * 0.55)).clamp(-1.5, 1.5);
+                let wl = (xl * carrier * 1.45 * (1.0 - res * 0.35) + dl * (res * 0.55)).clamp(-1.5, 1.5);
+                let wr = (xr * carrier * 1.45 * (1.0 - res * 0.35) + dr * (res * 0.55)).clamp(-1.5, 1.5);
                 left[i] = xl * dry + wl * mix;
                 right[i] = xr * dry + wr * mix;
             }
@@ -1636,31 +1947,38 @@ impl FunFxRack {
             }
         }
 
-        // 5. Megaphone (independent OR legacy VoiceFxMode::Megaphone)
+        // 5. Megaphone (independent OR legacy VoiceFxMode::Megaphone) — screaming PA overdrive!
         let mega_on = p.megaphone || (p.fx_mode == VoiceFxMode::Megaphone && fx_mix > 0.01);
         if mega_on {
             let drv_amt = if p.megaphone { p.megaphone_drive.clamp(0.0, 1.0) } else { fx_mix };
-            let mix = if p.megaphone { 0.92 } else { fx_mix };
+            let mix = if p.megaphone { 0.96 } else { fx_mix };
             let dry = 1.0 - mix;
-            let drive = 2.2 + drv_amt * 5.8;
+            let drive = 3.0 + drv_amt * 15.0;
             for i in 0..len {
-                let fl = (self.mega_mid_l.process(self.mega_lp_l.process(self.mega_hp_l.process(left[i]))) * drive).tanh() * 1.05;
-                let fr = (self.mega_mid_r.process(self.mega_lp_r.process(self.mega_hp_r.process(right[i]))) * drive).tanh() * 1.05;
+                let fl = (self.mega_mid_l.process(self.mega_lp_l.process(self.mega_hp_l.process(left[i]))) * drive).tanh() * 1.15;
+                let fr = (self.mega_mid_r.process(self.mega_lp_r.process(self.mega_hp_r.process(right[i]))) * drive).tanh() * 1.15;
                 left[i] = left[i] * dry + fl * mix;
                 right[i] = right[i] * dry + fr * mix;
             }
         }
 
-        // 6. Ear Destroyer (independent chaotic bass-boosted distortion, safely brickwalled!)
+        // 5b. Bitcrusher, Chopper, Demon Choir, Jet Flanger, Alien Wah
+        self.bitcrush.process(left, right, p.bitcrush, p.bitcrush_amt);
+        self.chopper.process(left, right, p.chopper, p.chopper_rate, p.chopper_depth);
+        self.chorus.process(left, right, p.chorus, p.chorus_depth, p.chorus_mix);
+        self.flanger.process(left, right, p.flanger, p.flanger_rate, p.flanger_depth);
+        self.alien_wah.process(left, right, p.alien_wah, p.alien_rate, p.alien_depth);
+
+        // 6. Ear Destroyer (apocalyptic bass-boosted distortion, safely brickwalled <= -0.5 dBFS!)
         self.ear_destroyer.process(left, right, p.ear_destroyer, p.ear_destroyer_amt);
 
-        // 7. Cave / Hall Reverb (independent OR legacy VoiceFxMode::Cave)
+        // 7. Cave / Hall Reverb (independent OR legacy VoiceFxMode::Cave) — infinite cathedral tail up to 0.965!
         let rev_on = p.reverb || (p.fx_mode == VoiceFxMode::Cave && fx_mix > 0.01);
         if rev_on {
             let mix = if p.reverb { p.reverb_mix.clamp(0.0, 1.0) } else { fx_mix };
-            let size = if p.reverb { p.reverb_size.clamp(0.1, 1.0) } else { 0.78 };
-            let feedback = 0.62 + size * 0.30;
-            let damp = 0.42 - size * 0.16;
+            let size = if p.reverb { p.reverb_size.clamp(0.1, 1.0) } else { 0.85 };
+            let feedback = 0.62 + size * 0.345;
+            let damp = 0.42 - size * 0.24;
             let dry = 1.0 - mix * 0.35;
             for i in 0..len {
                 let (xl, xr) = (left[i], right[i]);
@@ -1911,17 +2229,18 @@ impl VoiceDspChain {
             }
         }
 
-        // 8. Hybrid RMS+Peak Soft-Knee (6 dB) Compressor + Optional Auto-Makeup Gain
+        // 8. Hybrid RMS+Peak Soft-Knee (8 dB) Program-Dependent Compressor + Calibrated Auto-Makeup
         if self.params.comp_enabled {
-            let atk = (-1.0 / (0.005 * self.sr).max(1.0)).exp();
-            let rel = (-1.0 / (0.085 * self.sr).max(1.0)).exp();
-            let rms_a = 1.0 - (-1.0 / (0.010 * self.sr).max(1.0)).exp();
+            let atk = (-1.0 / (0.004 * self.sr).max(1.0)).exp();
+            let rel_fast = (-1.0 / (0.055 * self.sr).max(1.0)).exp();
+            let rel_slow = (-1.0 / (0.130 * self.sr).max(1.0)).exp();
+            let rms_a = 1.0 - (-1.0 / (0.012 * self.sr).max(1.0)).exp();
             let thresh = self.params.comp_threshold_db.clamp(-50.0, 0.0);
             let ratio = self.params.comp_ratio.clamp(1.0, 20.0);
             let slope = 1.0 - 1.0 / ratio;
-            let knee = 6.0_f32;
+            let knee = 8.0_f32;
             let auto_db = if self.params.comp_auto_makeup {
-                ((-thresh) * slope * 0.42).clamp(0.0, 12.0)
+                ((-thresh - 10.0).max(0.0) * slope * 0.30).clamp(0.0, 9.0)
             } else {
                 0.0
             };
@@ -1929,7 +2248,8 @@ impl VoiceDspChain {
             for i in 0..len {
                 let pk = left[i].abs().max(right[i].abs());
                 self.comp_rms_sq += rms_a * (pk * pk - self.comp_rms_sq);
-                let det = 0.6 * pk + 0.4 * self.comp_rms_sq.max(0.0).sqrt();
+                let rms = self.comp_rms_sq.max(0.0).sqrt();
+                let det = 0.55 * pk + 0.45 * rms;
                 let in_db = lin_to_db(det);
                 let over = in_db - thresh;
                 let out_db = if 2.0 * over < -knee {
@@ -1941,6 +2261,9 @@ impl VoiceDspChain {
                     thresh + over / ratio
                 };
                 let target_gr = (out_db - in_db).min(0.0);
+                // Program-dependent release: faster on sharp peaks, smooth on sustained vowels (zero pumping)
+                let crest_t = if rms > 1e-4 { ((pk / rms - 1.5) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+                let rel = rel_slow + crest_t * (rel_fast - rel_slow);
                 let c = if target_gr < self.comp_gr_db { atk } else { rel };
                 self.comp_gr_db = target_gr + c * (self.comp_gr_db - target_gr);
                 let g = db_to_lin(self.comp_gr_db) * makeup;
@@ -1965,11 +2288,11 @@ impl VoiceDspChain {
             self.params.ping_pong_mix,
         );
 
-        // 11. Brickwall Safety Limiter (-0.5 dBFS soft ceiling; -1.0 dBFS under Ear Destroyer)
+        // 11. Transparent Brickwall Safety Limiter (-0.3 dBFS soft ceiling; -0.5 dBFS under Ear Destroyer)
         let eff_ceil_db = if self.params.ear_destroyer {
-            self.params.limiter_ceiling_db.min(-1.0)
+            self.params.limiter_ceiling_db.min(-0.5)
         } else {
-            self.params.limiter_ceiling_db.clamp(-12.0, -0.5)
+            self.params.limiter_ceiling_db.clamp(-12.0, -0.3)
         };
         let ceil = db_to_lin(eff_ceil_db);
         let l_atk = (-1.0 / (0.0002 * self.sr).max(1.0)).exp();
@@ -2079,15 +2402,79 @@ mod tests {
         let atten_db = lin_to_db(in_rms) - lin_to_db(out_rms);
         assert!(atten_db > 12.0, "expected >12 dB stationary noise suppression, got {atten_db:.1} dB");
 
-        // Now feed a clear 440 Hz vocal tone over the same noise floor -> signal stays strong!
+        // Now feed a clear 440 Hz vocal tone + crisp 6 kHz consonant over the same noise floor -> BOTH stay crystal clear!
         for i in 0..4096 {
-            let tone = (TAU * 440.0 * i as f32 / sr).sin() * 0.25;
+            let tone = (TAU * 440.0 * i as f32 / sr).sin() * 0.25 + (TAU * 6000.0 * i as f32 / sr).sin() * 0.12;
             l[i] = tone;
             r[i] = tone;
         }
         den.process(&mut l[..4096], &mut r[..4096], true, 0.92);
         let tone_rms = (l[1024..4096].iter().map(|x| x * x).sum::<f32>() / 3072.0).sqrt();
-        assert!(tone_rms > 0.10, "speech tone must be preserved, got rms={tone_rms:.4}");
+        assert!(tone_rms > 0.16, "speech + 6kHz consonant must be preserved crystal clear, got rms={tone_rms:.4}");
+    }
+
+    #[test]
+    fn exaggerated_pitch_40st_autotune_and_5_new_fx_are_finite_and_audible() {
+        let sr = 48_000.0;
+        let make_wave = |n: usize| -> (Vec<f32>, Vec<f32>) {
+            let mut l = vec![0.0; n];
+            let mut r = vec![0.0; n];
+            for i in 0..n {
+                let s = (TAU * 235.0 * i as f32 / sr).sin() * 0.4;
+                l[i] = s;
+                r[i] = s;
+            }
+            (l, r)
+        };
+
+        // ±40 semitone pitch shift runs cleanly with zero NaN/Inf
+        for semi in [-40.0_f32, 40.0_f32] {
+            let mut pe = PitchEngine::new();
+            let (mut l, mut r) = make_wave(4096);
+            pe.process(&mut l, &mut r, semi, 1.0);
+            assert!(l.iter().all(|s| s.is_finite()) && r.iter().all(|s| s.is_finite()));
+            let energy: f32 = l[1024..].iter().map(|x| x * x).sum();
+            assert!(energy > 1.0, "pitch {semi} st must produce strong finite output");
+        }
+
+        // Max 1.0 Autotune snaps cleanly with zero NaN/Inf
+        let mut at = AutoTuneProcessor::new(sr);
+        let (mut l, mut r) = make_wave(4096);
+        at.process(&mut l, &mut r, true, 1.0, 0, 1);
+        assert!(l.iter().all(|s| s.is_finite()) && r.iter().all(|s| s.is_finite()));
+
+        // All 5 new Fun FX at 100% max produce audible delta & strictly finite output
+        let (dry_l, _) = make_wave(4096);
+        let check_delta = |name: &str, out: &[f32]| {
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 2.5), "{name} produced non-finite/huge sample");
+            let diff: f32 = out[512..].iter().zip(&dry_l[512..]).map(|(a, b)| (a - b).abs()).sum::<f32>() / (out.len() - 512) as f32;
+            assert!(diff > 0.01, "{name} at 100% max had negligible delta ({diff:.5})");
+        };
+
+        let mut bc = Bitcrusher::new();
+        let (mut l, mut r) = make_wave(4096);
+        bc.process(&mut l, &mut r, true, 1.0);
+        check_delta("Bitcrusher", &l);
+
+        let mut ch = Chopper::new(sr);
+        let (mut l, mut r) = make_wave(4096);
+        ch.process(&mut l, &mut r, true, 16.0, 1.0);
+        check_delta("Chopper", &l);
+
+        let mut dc = DemonChoir::new(sr);
+        let (mut l, mut r) = make_wave(4096);
+        dc.process(&mut l, &mut r, true, 1.0, 1.0);
+        check_delta("DemonChoir", &l);
+
+        let mut jf = JetFlanger::new(sr);
+        let (mut l, mut r) = make_wave(4096);
+        jf.process(&mut l, &mut r, true, 2.0, 1.0);
+        check_delta("JetFlanger", &l);
+
+        let mut aw = AlienWah::new(sr);
+        let (mut l, mut r) = make_wave(4096);
+        aw.process(&mut l, &mut r, true, 4.0, 1.0);
+        check_delta("AlienWah", &l);
     }
 
     #[test]
@@ -2105,12 +2492,17 @@ mod tests {
         p.tone_x = -0.6;
         p.tone_y = 0.75;
         p.autotune = true;
-        p.autotune_speed = 0.9;
+        p.autotune_speed = 1.0;
         p.pitch_shift = true;
-        p.pitch_semitones = 3.0;
+        p.pitch_semitones = 40.0;
         p.robot = true;
         p.megaphone = true;
         p.reverb = true;
+        p.bitcrush = true;
+        p.chopper = true;
+        p.chorus = true;
+        p.flanger = true;
+        p.alien_wah = true;
         p.ear_destroyer = true;
         p.ear_destroyer_amt = 1.0;
         chain.set_params(p);
@@ -2124,8 +2516,8 @@ mod tests {
         }
         let m = chain.process_block(&mut l, &mut r);
         assert!(m.out_db.is_finite());
-        let ceil = db_to_lin(-1.0) + 1e-3;
-        assert!(l.iter().all(|s| s.is_finite() && s.abs() <= ceil), "Ear Destroyer must be strictly brickwalled <= -1 dBFS");
+        let ceil = db_to_lin(-0.5) + 1e-3;
+        assert!(l.iter().all(|s| s.is_finite() && s.abs() <= ceil), "Ear Destroyer must be strictly brickwalled <= -0.5 dBFS");
         assert!(r.iter().all(|s| s.is_finite() && s.abs() <= ceil));
     }
 

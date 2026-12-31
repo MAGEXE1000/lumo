@@ -3015,6 +3015,11 @@ impl App {
                     FxField::Robot => d.fun_fx.robot = val,
                     FxField::Megaphone => d.fun_fx.megaphone = val,
                     FxField::Reverb => d.fun_fx.reverb = val,
+                    FxField::Bitcrush => d.fun_fx.bitcrush = val,
+                    FxField::Chopper => d.fun_fx.chopper = val,
+                    FxField::Chorus => d.fun_fx.chorus = val,
+                    FxField::Flanger => d.fun_fx.flanger = val,
+                    FxField::AlienWah => d.fun_fx.alien_wah = val,
                     _ => {}
                 });
             }
@@ -3030,7 +3035,7 @@ impl App {
                     FxField::EarDestroyerAmt => d.fun_fx.ear_destroyer_amt = val.clamp(0.0, 1.0),
                     FxField::AutotuneSpeed => d.fun_fx.autotune_speed = val.clamp(0.0, 1.0),
                     FxField::PitchSemitones => {
-                        let s = val.clamp(-12.0, 12.0);
+                        let s = val.clamp(-40.0, 40.0);
                         d.fun_fx.pitch_semitones = s;
                         d.pitch_semitones = s;
                     }
@@ -3039,6 +3044,15 @@ impl App {
                     FxField::MegaphoneDrive => d.fun_fx.megaphone_drive = val.clamp(0.0, 1.0),
                     FxField::ReverbSize => d.fun_fx.reverb_size = val.clamp(0.0, 1.0),
                     FxField::ReverbMix => d.fun_fx.reverb_mix = val.clamp(0.0, 1.0),
+                    FxField::BitcrushAmt => d.fun_fx.bitcrush_amt = val.clamp(0.0, 1.0),
+                    FxField::ChopperRate => d.fun_fx.chopper_rate = val.clamp(2.0, 32.0),
+                    FxField::ChopperDepth => d.fun_fx.chopper_depth = val.clamp(0.0, 1.0),
+                    FxField::ChorusDepth => d.fun_fx.chorus_depth = val.clamp(0.0, 1.0),
+                    FxField::ChorusMix => d.fun_fx.chorus_mix = val.clamp(0.0, 1.0),
+                    FxField::FlangerRate => d.fun_fx.flanger_rate = val.clamp(0.1, 8.0),
+                    FxField::FlangerDepth => d.fun_fx.flanger_depth = val.clamp(0.0, 1.0),
+                    FxField::AlienRate => d.fun_fx.alien_rate = val.clamp(0.3, 12.0),
+                    FxField::AlienDepth => d.fun_fx.alien_depth = val.clamp(0.0, 1.0),
                     _ => {}
                 });
             }

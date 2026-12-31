@@ -1860,6 +1860,15 @@ fn slider_sprite_key(slide: &Slide) -> String {
         Slide::VoiceMegaphoneDrive => "sld:v:md".into(),
         Slide::VoiceReverbSize => "sld:v:rs".into(),
         Slide::VoiceReverbMix => "sld:v:rv".into(),
+        Slide::VoiceBitcrushAmt => "sld:v:bc".into(),
+        Slide::VoiceChopperRate => "sld:v:chr".into(),
+        Slide::VoiceChopperDepth => "sld:v:chd".into(),
+        Slide::VoiceChorusDepth => "sld:v:cod".into(),
+        Slide::VoiceChorusMix => "sld:v:com".into(),
+        Slide::VoiceFlangerRate => "sld:v:flr".into(),
+        Slide::VoiceFlangerDepth => "sld:v:fld".into(),
+        Slide::VoiceAlienRate => "sld:v:alr".into(),
+        Slide::VoiceAlienDepth => "sld:v:ald".into(),
     }
 }
 

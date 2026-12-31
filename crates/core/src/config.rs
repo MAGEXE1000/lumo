@@ -789,7 +789,7 @@ pub struct VoiceDspSettings {
     pub fx_mix: f32,
     /// Independent Fun Effects (all toggleable independently & persisted in presets!).
     pub fun_fx: VoiceFxCfg,
-    /// Pitch shift in semitones (`-12.0..=12.0`, default `0.0`).
+    /// Pitch shift in semitones (`-40.0..=40.0`, default `0.0`).
     pub pitch_semitones: f32,
     /// Master output limiter ceiling in dBFS (`-6.0..=-0.1`, default `-0.8`).
     pub limiter_ceiling_db: f32,
@@ -847,6 +847,20 @@ pub struct VoiceFxCfg {
     pub reverb: bool,
     pub reverb_size: f32,
     pub reverb_mix: f32,
+    pub bitcrush: bool,
+    pub bitcrush_amt: f32,
+    pub chopper: bool,
+    pub chopper_rate: f32,
+    pub chopper_depth: f32,
+    pub chorus: bool,
+    pub chorus_depth: f32,
+    pub chorus_mix: f32,
+    pub flanger: bool,
+    pub flanger_rate: f32,
+    pub flanger_depth: f32,
+    pub alien_wah: bool,
+    pub alien_rate: f32,
+    pub alien_depth: f32,
 }
 
 impl Default for VoiceFxCfg {
@@ -868,6 +882,20 @@ impl Default for VoiceFxCfg {
             reverb: false,
             reverb_size: 0.55,
             reverb_mix: 0.35,
+            bitcrush: false,
+            bitcrush_amt: 0.75,
+            chopper: false,
+            chopper_rate: 12.0,
+            chopper_depth: 0.85,
+            chorus: false,
+            chorus_depth: 0.75,
+            chorus_mix: 0.65,
+            flanger: false,
+            flanger_rate: 1.2,
+            flanger_depth: 0.80,
+            alien_wah: false,
+            alien_rate: 3.2,
+            alien_depth: 0.80,
         }
     }
 }
@@ -881,15 +909,34 @@ impl VoiceFxCfg {
         self.autotune_speed = clamp(self.autotune_speed, 0.0, 1.0, 0.85);
         self.autotune_key = self.autotune_key.min(11);
         self.autotune_scale = self.autotune_scale.min(2);
-        self.pitch_semitones = clamp(self.pitch_semitones, -12.0, 12.0, 0.0);
+        self.pitch_semitones = clamp(self.pitch_semitones, -40.0, 40.0, 0.0);
         self.robot_freq = clamp(self.robot_freq, 60.0, 400.0, 135.0);
         self.robot_mix = clamp(self.robot_mix, 0.0, 1.0, 0.75);
         self.megaphone_drive = clamp(self.megaphone_drive, 0.0, 1.0, 0.65);
         self.reverb_size = clamp(self.reverb_size, 0.0, 1.0, 0.55);
         self.reverb_mix = clamp(self.reverb_mix, 0.0, 1.0, 0.35);
+        self.bitcrush_amt = clamp(self.bitcrush_amt, 0.0, 1.0, 0.75);
+        self.chopper_rate = clamp(self.chopper_rate, 2.0, 32.0, 12.0);
+        self.chopper_depth = clamp(self.chopper_depth, 0.0, 1.0, 0.85);
+        self.chorus_depth = clamp(self.chorus_depth, 0.0, 1.0, 0.75);
+        self.chorus_mix = clamp(self.chorus_mix, 0.0, 1.0, 0.65);
+        self.flanger_rate = clamp(self.flanger_rate, 0.1, 8.0, 1.2);
+        self.flanger_depth = clamp(self.flanger_depth, 0.0, 1.0, 0.80);
+        self.alien_rate = clamp(self.alien_rate, 0.3, 12.0, 3.2);
+        self.alien_depth = clamp(self.alien_depth, 0.0, 1.0, 0.80);
     }
     pub const fn any_active(&self) -> bool {
-        self.ear_destroyer || self.autotune || self.pitch_shift || self.robot || self.megaphone || self.reverb
+        self.ear_destroyer
+            || self.autotune
+            || self.pitch_shift
+            || self.robot
+            || self.megaphone
+            || self.reverb
+            || self.bitcrush
+            || self.chopper
+            || self.chorus
+            || self.flanger
+            || self.alien_wah
     }
 }
 
@@ -908,9 +955,9 @@ impl VoiceDspSettings {
             gate_threshold_db: -48.0,
             gate_hold_ms: 65.0,
             gate_release_ms: 140.0,
-            denoise_on: true,
-            denoise_strength: 0.78,
-            ai_noise_strength: 0.78,
+            denoise_on: false,
+            denoise_strength: 0.45,
+            ai_noise_strength: 0.45,
             deesser_on: true,
             deesser_amount: 0.42,
             compressor_on: true,
@@ -955,9 +1002,9 @@ impl VoiceDspSettings {
             gate_threshold_db: -46.0,
             gate_hold_ms: 75.0,
             gate_release_ms: 160.0,
-            denoise_on: true,
-            denoise_strength: 0.65,
-            ai_noise_strength: 0.65,
+            denoise_on: false,
+            denoise_strength: 0.45,
+            ai_noise_strength: 0.45,
             deesser_on: true,
             deesser_amount: 0.50,
             compressor_on: true,
@@ -1003,8 +1050,8 @@ impl VoiceDspSettings {
             gate_hold_ms: 55.0,
             gate_release_ms: 120.0,
             denoise_on: true,
-            denoise_strength: 0.90,
-            ai_noise_strength: 0.90,
+            denoise_strength: 0.50,
+            ai_noise_strength: 0.50,
             deesser_on: true,
             deesser_amount: 0.45,
             compressor_on: true,
@@ -1096,7 +1143,7 @@ impl VoiceDspSettings {
         self.gate_threshold_db = clamp(self.gate_threshold_db, -80.0, -10.0, -48.0);
         self.gate_hold_ms = clamp(self.gate_hold_ms, 5.0, 400.0, 65.0);
         self.gate_release_ms = clamp(self.gate_release_ms, 20.0, 600.0, 140.0);
-        self.denoise_strength = clamp(self.denoise_strength, 0.0, 1.0, 0.78);
+        self.denoise_strength = clamp(self.denoise_strength, 0.0, 1.0, 0.45);
         self.ai_noise_strength = clamp(self.ai_noise_strength, 0.0, 1.0, self.denoise_strength);
         self.deesser_amount = clamp(self.deesser_amount, 0.0, 1.0, 0.42);
         self.compressor_threshold_db = clamp(self.compressor_threshold_db, -40.0, 0.0, -18.0);
@@ -1109,7 +1156,7 @@ impl VoiceDspSettings {
         self.tone_y = clamp(self.tone_y, 0.0, 1.0, 0.0);
         self.fx_mix = clamp(self.fx_mix, 0.0, 1.0, 0.85);
         self.fun_fx.repair();
-        self.pitch_semitones = clamp(self.pitch_semitones, -12.0, 12.0, 0.0);
+        self.pitch_semitones = clamp(self.pitch_semitones, -40.0, 40.0, 0.0);
         self.limiter_ceiling_db = clamp(self.limiter_ceiling_db, -6.0, -0.1, -0.8);
         self.voice_tone_warmth = clamp(self.voice_tone_warmth, -1.0, 1.0, 0.0);
         self.voice_tone_presence = clamp(self.voice_tone_presence, 0.0, 1.0, 0.35);
@@ -1120,7 +1167,7 @@ impl VoiceDspSettings {
         self.sub_bass_freq_hz = clamp(self.sub_bass_freq_hz, 40.0, 160.0, 95.0);
         self.sub_bass_mix = clamp(self.sub_bass_mix, 0.0, 1.0, 0.45);
         self.ping_pong_time_ms = clamp(self.ping_pong_time_ms, 60.0, 800.0, 280.0);
-        self.ping_pong_feedback = clamp(self.ping_pong_feedback, 0.0, 0.85, 0.45);
+        self.ping_pong_feedback = clamp(self.ping_pong_feedback, 0.0, 0.92, 0.45);
         self.ping_pong_mix = clamp(self.ping_pong_mix, 0.0, 1.0, 0.35);
     }
 }
@@ -3045,7 +3092,7 @@ sources = ["https://example.com/quota.json"]
 
         // 4. Out-of-range values are clamped cleanly by `Config::repair()`.
         let repaired = Config::parse(
-            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain_db = -99.0\nmic_pan = 9.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -40.0\nlimiter_ceiling_db = 2.0\nvoice_tone_warmth = -9.0\nvoice_tone_presence = 4.0\nair_exciter_range_khz = 99.0\nsub_bass_freq_hz = 10.0\nping_pong_time_ms = 2000.0\nping_pong_feedback = 1.5\n",
+            "[bar.live_pos]\nedge = \"top\"\nslot = 42\n[voice]\nactive_preset = \"missing\"\npresets = []\nmonitor_gain = 99.0\ninput_gain_db = -99.0\nmic_pan = 9.0\nrouted_app = \"   \"\nrouted_app_gain = 9.0\n[voice.dsp]\nhigh_pass_hz = 999.0\ngate_threshold_db = -120.0\ndenoise_strength = 5.0\ncompressor_ratio = 50.0\npitch_semitones = -90.0\nlimiter_ceiling_db = 2.0\nvoice_tone_warmth = -9.0\nvoice_tone_presence = 4.0\nair_exciter_range_khz = 99.0\nsub_bass_freq_hz = 10.0\nping_pong_time_ms = 2000.0\nping_pong_feedback = 1.5\n",
         );
         assert_eq!(repaired.bar.live_pos, LiveFloatPos { edge: FloatEdge::Top, slot: 4 });
         assert_eq!(repaired.voice.presets.len(), 4);
@@ -3059,14 +3106,14 @@ sources = ["https://example.com/quota.json"]
         assert_eq!(repaired.voice.dsp.gate_threshold_db, -80.0);
         assert_eq!(repaired.voice.dsp.denoise_strength, 1.0);
         assert_eq!(repaired.voice.dsp.compressor_ratio, 12.0);
-        assert_eq!(repaired.voice.dsp.pitch_semitones, -12.0);
+        assert_eq!(repaired.voice.dsp.pitch_semitones, -40.0);
         assert_eq!(repaired.voice.dsp.limiter_ceiling_db, -0.1);
         assert_eq!(repaired.voice.dsp.voice_tone_warmth, -1.0);
         assert_eq!(repaired.voice.dsp.voice_tone_presence, 1.0);
         assert_eq!(repaired.voice.dsp.air_exciter_range_khz, 12.0);
         assert_eq!(repaired.voice.dsp.sub_bass_freq_hz, 40.0);
         assert_eq!(repaired.voice.dsp.ping_pong_time_ms, 800.0);
-        assert_eq!(repaired.voice.dsp.ping_pong_feedback, 0.85);
+        assert_eq!(repaired.voice.dsp.ping_pong_feedback, 0.92);
     }
 
     #[test]
