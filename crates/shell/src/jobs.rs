@@ -71,6 +71,8 @@ pub enum Msg {
     Uninstalled(String, String, Result<(), String>),
     /// Structured inspection / progress / completion events from the on-demand Uninstaller.
     Uninstall(os::uninstall::UninstallEvent),
+    /// Async off-UI-thread Task Manager snapshot (`What::Tasks`).
+    TasksSnapshot(os::taskmgr::TaskMgrSnapshot),
     Apps(Vec<os::apps::App>),
     /// Installed apps changed on this computer.
     AppsChanged,
@@ -238,6 +240,24 @@ pub fn startup(link: &Link) {
     let link = link.clone();
     thread("startup", move || {
         link.send(Msg::StartupApps(os::startup::list_all(false)));
+    });
+}
+
+/// Sample the built-in Task Manager completely off the UI thread (0 blocking, instant open!).
+pub fn tasks_sample(
+    link: &Link,
+    sampler: Arc<Mutex<Option<os::taskmgr::TaskMgrSampler>>>,
+    include_services: bool,
+    need_ports: bool,
+) {
+    let link = link.clone();
+    thread("tasks-sample", move || {
+        let snap = {
+            let Ok(mut guard) = sampler.lock() else { return };
+            let s = guard.get_or_insert_with(os::taskmgr::TaskMgrSampler::new);
+            s.sample(include_services, need_ports)
+        };
+        link.send(Msg::TasksSnapshot(snap));
     });
 }
 

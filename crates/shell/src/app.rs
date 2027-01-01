@@ -314,8 +314,10 @@ pub struct App {
     /// while newly arriving unread emails fire both a Lumo toast and a clickable Notification Center card!
     seen_mail_uids: HashSet<(String, u32)>,
     mail_seeded: bool,
-    /// Lazy native Win32 Task Manager sampler (allocated ONLY while `What::Tasks` is open).
-    pub(crate) tasks_sampler: Option<os::taskmgr::TaskMgrSampler>,
+    /// Lazy native Win32 Task Manager sampler (shared with async worker thread; `None` when closed).
+    pub(crate) tasks_sampler: std::sync::Arc<std::sync::Mutex<Option<os::taskmgr::TaskMgrSampler>>>,
+    /// In-flight guard so async Task Manager snapshots never pile up.
+    tasks_sampling: bool,
     /// Monotonic synthetic notification ID generator for Lumo-originated Mail alerts (`0x7E00_0000+`).
     next_mail_note_id: u32,
     /// In-memory Lumo Mail notifications preserved across Windows `UserNotificationListener` snapshots
@@ -540,7 +542,8 @@ impl App {
             pending_clip_absorb: Vec::new(),
             seen_mail_uids: HashSet::new(),
             mail_seeded: false,
-            tasks_sampler: None,
+            tasks_sampler: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            tasks_sampling: false,
             next_mail_note_id: 0x7E00_0001,
             mail_notifs: Vec::new(),
             seen_mail_otp_uids: HashSet::new(),
@@ -1286,9 +1289,9 @@ impl App {
             Tick::Tasks => {
                 if matches!(self.panel(), Some(What::Tasks)) {
                     let ms = match self.st.tasks_mgr.tab {
-                        TaskTab::Performance => 1000,
-                        TaskTab::Processes | TaskTab::Details => 1800,
-                        TaskTab::Services => 4000,
+                        TaskTab::Performance => 1500,
+                        TaskTab::Processes | TaskTab::Details => 2500,
+                        TaskTab::Services => 5000,
                         TaskTab::Startup => return,
                     };
                     self.refresh_tasks_snapshot();
@@ -1718,6 +1721,13 @@ impl App {
                     st.memory_apps = m;
                 }
                 self.dirty |= topic::STATS;
+            }
+            Msg::TasksSnapshot(snap) => {
+                self.tasks_sampling = false;
+                if matches!(self.panel(), Some(What::Tasks)) {
+                    self.st.tasks_mgr.snapshot = Some(snap);
+                    self.dirty |= topic::VIEW;
+                }
             }
             Msg::StartupApps(v) => {
                 // Preload crisp high-res startup icons (`startup::icon`) into the bounded icon cache.
@@ -3314,13 +3324,13 @@ impl App {
             What::Tasks => {
                 self.st.tasks_mgr.ctx_menu = None;
                 self.refresh_tasks_snapshot();
-                if self.st.startup_apps.is_empty() {
-                    self.st.startup_apps = os::startup::list();
+                if self.st.tasks_mgr.tab == TaskTab::Startup && self.st.startup_apps.is_empty() {
+                    jobs::startup(&self.link);
                 }
                 let ms = match self.st.tasks_mgr.tab {
-                    TaskTab::Performance => 1000,
-                    TaskTab::Processes | TaskTab::Details => 1800,
-                    TaskTab::Services => 4000,
+                    TaskTab::Performance => 1500,
+                    TaskTab::Processes | TaskTab::Details => 2500,
+                    TaskTab::Services => 5000,
                     TaskTab::Startup => 0,
                 };
                 if ms > 0 {
@@ -3570,7 +3580,10 @@ impl App {
         self.cancel(Tick::Tasks);
         self.cancel(Tick::WeatherAnim);
         if p.what == What::Tasks {
-            self.tasks_sampler = None;
+            if let Ok(mut g) = self.tasks_sampler.lock() {
+                *g = None;
+            }
+            self.tasks_sampling = false;
             self.st.tasks_mgr.snapshot = None;
             self.st.tasks_mgr.ctx_menu = None;
             self.st.drafts.remove(&Field::TasksSearch);
@@ -3589,7 +3602,7 @@ impl App {
                     || k.starts_with(crate::icons::WALL_PRESET)
                     || k.starts_with(crate::icons::FACE)
             });
-            self.gfx.shared.trim();
+            self.gfx.trim();
             os::util::trim_memory();
         }
         if p.what == What::Weather {
@@ -5646,13 +5659,15 @@ impl App {
         }
     }
 
-    /// Lazy single-shot sample for the built-in Task Manager (0 threads & 0 bytes when closed!).
+    /// Async off-UI-thread sample for the built-in Task Manager (0 ms UI stall, 0 threads/bytes when closed!).
     pub fn refresh_tasks_snapshot(&mut self) {
+        if self.tasks_sampling {
+            return;
+        }
+        self.tasks_sampling = true;
         let include_svc = self.st.tasks_mgr.tab == TaskTab::Services;
         let need_ports = self.st.draft(Field::TasksSearch).contains(':');
-        let sampler = self.tasks_sampler.get_or_insert_with(os::taskmgr::TaskMgrSampler::new);
-        self.st.tasks_mgr.snapshot = Some(sampler.sample(include_svc, need_ports));
-        self.dirty |= topic::VIEW;
+        jobs::tasks_sample(&self.link, self.tasks_sampler.clone(), include_svc, need_ports);
     }
 
     /// Push live DSP/bus/gain parameters lock-free into a running `VoiceEngine` (zero glitches mid-call!).

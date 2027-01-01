@@ -2950,15 +2950,15 @@ impl App {
                         TaskTab::Startup => {
                             self.cancel(Tick::Tasks);
                             if self.st.startup_apps.is_empty() {
-                                self.st.startup_apps = startup::list();
+                                jobs::startup(&self.link);
                             }
                         }
                         TaskTab::Services => {
                             self.refresh_tasks_snapshot();
-                            self.after(Tick::Tasks, 4000);
+                            self.after(Tick::Tasks, 5000);
                         }
-                        TaskTab::Performance => self.after(Tick::Tasks, 1000),
-                        TaskTab::Processes | TaskTab::Details => self.after(Tick::Tasks, 1800),
+                        TaskTab::Performance => self.after(Tick::Tasks, 1500),
+                        TaskTab::Processes | TaskTab::Details => self.after(Tick::Tasks, 2500),
                     }
                     self.dirty |= topic::VIEW;
                 }
@@ -3058,8 +3058,10 @@ impl App {
                     .is_some_and(|c| c.efficiency);
                 let next = !was;
                 taskmgr::set_efficiency_mode(pid, next);
-                if let Some(s) = self.tasks_sampler.as_mut() {
-                    s.mark_efficiency(pid, next);
+                if let Ok(mut g) = self.tasks_sampler.lock() {
+                    if let Some(s) = g.as_mut() {
+                        s.mark_efficiency(pid, next);
+                    }
                 }
                 self.refresh_tasks_snapshot();
             }

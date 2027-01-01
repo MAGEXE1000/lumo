@@ -9,7 +9,6 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCPTABLE_OWNER_PID,
     MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
@@ -309,6 +308,10 @@ impl TaskMgrSampler {
                     let pid = pe.th32ProcessID;
                     if pid > 4 {
                         let raw_name = utf16_z(&pe.szExeFile);
+                        if pid == 0 || pid == 4 {
+                            more = Process32NextW(snap, &mut pe).is_ok();
+                            continue;
+                        }
                         let (mut exe, mut mem_bytes, mut cpu_pct, mut disk_bps, mut priority, mut aumid) =
                             (String::new(), 0u64, 0.0f32, 0u64, ProcPriority::Normal, String::new());
                         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -349,7 +352,9 @@ impl TaskMgrSampler {
                                         priority = ProcPriority::from_class(pc);
                                     }
                                     let mut al = aumid_buf.len() as u32;
-                                    if GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok() {
+                                    if (exe.contains("\\WindowsApps\\") || exe.contains("\\SystemApps\\"))
+                                        && GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok()
+                                    {
                                         aumid = String::from_utf16_lossy(&aumid_buf[..(al as usize).saturating_sub(1)]);
                                     }
                                     self.pid_meta.insert(pid, (created, exe.clone(), aumid.clone(), priority));
@@ -364,7 +369,9 @@ impl TaskMgrSampler {
                                     priority = ProcPriority::from_class(pc);
                                 }
                                 let mut al = aumid_buf.len() as u32;
-                                if GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok() {
+                                if (exe.contains("\\WindowsApps\\") || exe.contains("\\SystemApps\\"))
+                                    && GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok()
+                                {
                                     aumid = String::from_utf16_lossy(&aumid_buf[..(al as usize).saturating_sub(1)]);
                                 }
                                 self.pid_meta.insert(pid, (created, exe.clone(), aumid.clone(), priority));
@@ -657,20 +664,35 @@ fn read_cpu_name() -> String {
     "Processor".into()
 }
 
+/// Read primary GPU description directly from the Windows Registry (0.05 ms, ZERO DXGI/GPU-driver DLL load!).
 fn read_gpu_name() -> String {
+    let mut fallback = String::new();
     unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            if let Ok(adapter) = factory.EnumAdapters1(0) {
-                if let Ok(desc) = adapter.GetDesc1() {
-                    let s = utf16_z(&desc.Description).trim().to_string();
+        let val: Vec<u16> = "DriverDesc\0".encode_utf16().collect();
+        for idx in 0..4u32 {
+            let path = format!("SYSTEM\\CurrentControlSet\\Control\\Class\\{{4d36e968-e325-11ce-bfc1-08002be10318}}\\{idx:04}\0");
+            let sub: Vec<u16> = path.encode_utf16().collect();
+            let mut hk = Default::default();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), Some(0), KEY_READ, &mut hk).is_ok() {
+                let mut buf = [0u16; 128];
+                let mut sz = (buf.len() * 2) as u32;
+                let ok = RegQueryValueExW(hk, PCWSTR(val.as_ptr()), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut sz)).is_ok();
+                let _ = RegCloseKey(hk);
+                if ok {
+                    let s = utf16_z(&buf).trim().to_string();
                     if !s.is_empty() {
-                        return s;
+                        if !s.eq_ignore_ascii_case("Microsoft Basic Display Adapter") {
+                            return s;
+                        }
+                        if fallback.is_empty() {
+                            fallback = s;
+                        }
                     }
                 }
             }
         }
     }
-    "GPU".into()
+    if fallback.is_empty() { "GPU".into() } else { fallback }
 }
 
 pub fn enumerate_services() -> Vec<ServiceRow> {

@@ -28,7 +28,7 @@ pub struct Cx<'a> {
     pub lens: &'a Lens,
 }
 
-const TILE: f32 = 480.0;
+const TILE: f32 = 280.0;
 /// Closest two card-gap cuts may sit (DIP): thinner slivers are not worth a layer of their own.
 const MIN_CUT_GAP: f32 = 28.0;
 /// Most cuts a panel / body may get (`<= 8` layers).
@@ -264,11 +264,14 @@ impl Body {
     /// Run the body view once on a short-lived scrap layer (nothing visible, released at once) just to
     /// learn where its cards leave gaps, and cut the strips there.
     fn probe_cuts(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        if matches!(w, What::Tasks) {
+            return Ok(());
+        }
         let k = cx.scale;
         let pal = cx.st.palette_for(w);
         let mut breaks = Vec::new();
         let scrap = cx.gfx.layer()?;
-        let drawn = scrap.paint(self.area.w, 96.0_f32.min(self.total), k, |p| {
+        let drawn = scrap.paint(1.0, 1.0, 1.0, |p| {
             p.inner(rect(0.0, 0.0, self.area.w, self.total), |p| {
                 let mut ui = Ui::with_palette(p, cx.st, cx.ctx, pal);
                 views::body(&mut ui, w);
@@ -287,7 +290,7 @@ impl Body {
         let lo_pos = cur.min(tgt);
         let hi_pos = cur.max(tgt);
         let last = self.last_strip(k);
-        let (lo, hi) = (lo_pos - tile, hi_pos + self.area.h + tile);
+        let (lo, hi) = (lo_pos - tile * 0.65, hi_pos + self.area.h + tile * 0.65);
         if !self.cuts.is_empty() {
             let mut from = None;
             let mut to = 0;
@@ -340,10 +343,42 @@ impl Body {
             }
         }
         let (from, to) = self.strip_range(k);
+        // On periodic data ticks (`again == true`), repaint ONLY strictly visible strips and drop
+        // stale off-screen strips so live updates never waste CPU/RAM on rows you cannot see!
+        let (paint_from, paint_to, keep_lo, keep_hi) = if again {
+            let tile = tile(k);
+            let cur = self.scroll.value(Instant::now());
+            let tgt = self.scroll.target();
+            let lo = cur.min(tgt);
+            let hi = cur.max(tgt) + self.area.h;
+            let last = self.last_strip(k);
+            if !self.cuts.is_empty() {
+                let mut vf = None;
+                let mut vt = 0;
+                for i in 0..=last {
+                    let (y, h) = strip_at(&self.cuts, i, self.total, k);
+                    if vf.is_none() && y + h > lo {
+                        vf = Some(i);
+                    }
+                    if y < hi {
+                        vt = i;
+                    }
+                }
+                let vf = vf.unwrap_or(last);
+                let vt = vt.max(vf);
+                (vf, vt, vf, vt)
+            } else {
+                let vf = ((lo / tile).floor() as i32).clamp(0, last);
+                let vt = ((hi / tile).floor() as i32).clamp(0, last);
+                (vf, vt, vf, vt)
+            }
+        } else {
+            (from, to, from - 1, to + 1)
+        };
         let kids = self.scroller.Children()?;
         let strip_kids = self.strips_host.Children()?;
         self.strips.retain(|i, l| {
-            let keep = (from - 1..=to + 1).contains(i);
+            let keep = (keep_lo..=keep_hi).contains(i);
             if !keep {
                 let _ = strip_kids.Remove(&l.visual);
                 l.release();
@@ -351,7 +386,7 @@ impl Body {
             keep
         });
         self.strip_outs.retain(|i, _| self.strips.contains_key(i));
-        for i in from..=to {
+        for i in paint_from..=paint_to {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
@@ -1326,17 +1361,22 @@ impl Page {
         if resized_after_enter {
             self.band_cuts.clear();
             self.cascaded = false;
-        } else if fresh_cascade {
+        } else if fresh_cascade && views::has_chrome_breaks(w) {
             let mut breaks = Vec::new();
             let scrap = cx.gfx.layer()?;
-            let drawn = scrap.paint(at.w, at.h, k, |painter| {
-                let mut ui = Ui::with_palette(painter, cx.st, cx.ctx, pal);
-                views::draw(&mut ui, w);
-                breaks = ui.out.breaks;
+            let drawn = scrap.paint(1.0, 1.0, 1.0, |painter| {
+                painter.inner(rect(0.0, 0.0, at.w, at.h), |painter| {
+                    let mut ui = Ui::with_palette(painter, cx.st, cx.ctx, pal);
+                    views::draw(&mut ui, w);
+                    breaks = ui.out.breaks;
+                })
             });
             scrap.release();
             drawn?;
             self.band_cuts = snap_cuts(&breaks, p.h, k);
+            self.cascaded = true;
+        } else if fresh_cascade {
+            self.band_cuts.clear();
             self.cascaded = true;
         }
         let band_count = self.band_cuts.len() + 1;

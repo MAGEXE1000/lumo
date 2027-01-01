@@ -56,7 +56,7 @@ fn memory_body_height(st: &State) -> f32 {
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
-        What::Weather => (412.0, if st.weather_menu { 456.0 } else { 392.0 }),
+        What::Weather => (424.0, if st.weather_menu { 476.0 } else { 434.0 }),
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
             let cols = n.min(4) as f32;
@@ -310,11 +310,6 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
     }
 }
 
-/// Custom layered vector weather illustration (true geometric crescent moon, sun corona, clouds, raindrops, lightning, snow).
-pub fn draw_weather_art(p: &lumo_compose::Painter, r: Rect, sky: lumo_core::feeds::Sky, day: bool) {
-    draw_weather_art_anim(p, r, sky, day, 0.0);
-}
-
 fn draw_crescent_moon(p: &lumo_compose::Painter, cx: f32, cy: f32, r_outer: f32, col: lumo_core::color::Color) {
     // True transparent geometric crescent via outer arc + concave inner arc (NEVER an opaque dark cutout circle!).
     let r_inner = r_outer * 0.80;
@@ -350,7 +345,8 @@ fn draw_crescent_moon(p: &lumo_compose::Painter, cx: f32, cy: f32, r_outer: f32,
     p.polygon(&pts, col);
 }
 
-pub fn draw_weather_art_anim(p: &lumo_compose::Painter, r: Rect, sky: lumo_core::feeds::Sky, day: bool, phase: f32) {
+/// Custom layered vector weather illustration (true geometric crescent moon, sun corona, clouds, raindrops, lightning, snow).
+pub fn draw_weather_art_themed(p: &lumo_compose::Painter, r: Rect, sky: lumo_core::feeds::Sky, day: bool, phase: f32, dark: bool) {
     use lumo_core::color::rgb;
     use lumo_core::feeds::Sky::*;
     let s = r.w.min(r.h);
@@ -380,13 +376,18 @@ pub fn draw_weather_art_anim(p: &lumo_compose::Painter, r: Rect, sky: lumo_core:
             } else {
                 let float_y = (phase * 1.35).sin() * (s * 0.025);
                 let my = cy + float_y;
-                p.circle(cx - s * 0.02, my, s * (0.40 + pulse * 0.04), rgb(0x93C5FD).alpha(0.08 + pulse * 0.03));
-                p.circle(cx - s * 0.02, my, s * (0.31 + pulse * 0.025), rgb(0xBFDBFE).alpha(0.14 + pulse * 0.04));
-                draw_crescent_moon(p, cx, my, s * 0.255, rgb(0xF1F5F9));
+                let (halo, moon_col, spark_col) = if dark {
+                    (rgb(0x93C5FD), rgb(0xF1F5F9), rgb(0xF8FAFC))
+                } else {
+                    (rgb(0x6366F1), rgb(0x4338CA), rgb(0x6366F1))
+                };
+                p.circle(cx - s * 0.02, my, s * (0.40 + pulse * 0.04), halo.alpha(0.08 + pulse * 0.03));
+                p.circle(cx - s * 0.02, my, s * (0.31 + pulse * 0.025), halo.alpha(0.14 + pulse * 0.04));
+                draw_crescent_moon(p, cx, my, s * 0.255, moon_col);
                 // Subtle drifting star sparkles beside the crescent
                 for (dx, dy, sr, sp) in [(0.24, -0.22, 0.022, 2.2), (0.31, 0.06, 0.017, 3.1), (-0.28, -0.24, 0.016, 1.7)] {
                     let tw = ((phase * sp + dx * 19.0).sin() * 0.5 + 0.5).clamp(0.15, 1.0);
-                    p.circle(cx + s * dx, cy + s * dy, (s * sr).max(1.2), rgb(0xF8FAFC).alpha(0.30 + tw * 0.60));
+                    p.circle(cx + s * dx, cy + s * dy, (s * sr).max(1.2), spark_col.alpha(0.30 + tw * 0.60));
                 }
             }
         }
@@ -395,8 +396,9 @@ pub fn draw_weather_art_anim(p: &lumo_compose::Painter, r: Rect, sky: lumo_core:
                 draw_sun(cx + s * 0.18, cy - s * 0.16, s * 0.19, pulse);
             } else {
                 let my = cy - s * 0.16 + (phase * 1.2).sin() * (s * 0.018);
-                p.circle(cx + s * 0.18, my, s * 0.22, rgb(0x93C5FD).alpha(0.14));
-                draw_crescent_moon(p, cx + s * 0.18, my, s * 0.16, rgb(0xE2E8F0));
+                let (halo, moon_col) = if dark { (rgb(0x93C5FD), rgb(0xE2E8F0)) } else { (rgb(0x6366F1), rgb(0x4F46E5)) };
+                p.circle(cx + s * 0.18, my, s * 0.22, halo.alpha(0.14));
+                draw_crescent_moon(p, cx + s * 0.18, my, s * 0.16, moon_col);
             }
             draw_cloud(cx - s * 0.04 + drift_f, cy + s * 0.09, s * 0.88, rgb(0xF8FAFC), rgb(0xCBD5E1));
         }
@@ -450,36 +452,55 @@ pub fn draw_weather_art_anim(p: &lumo_compose::Painter, r: Rect, sky: lumo_core:
     }
 }
 
-/// Atmospheric dark sky palette matching `sky` & `day` (for both Home Weather Card and `What::Weather`).
-pub fn sky_backdrop(p: &mut lumo_compose::Painter, r: Rect, rad: f32, sky: lumo_core::feeds::Sky, day: bool) {
-    sky_backdrop_anim(p, r, rad, sky, day, 0.0);
-}
-
-pub fn sky_backdrop_anim(p: &mut lumo_compose::Painter, r: Rect, rad: f32, sky: lumo_core::feeds::Sky, day: bool, phase: f32) {
+/// Atmospheric sky palette matching `sky`, `day`, and active theme (`dark` obsidian vs light porcelain).
+#[allow(clippy::too_many_arguments)]
+pub fn sky_backdrop_themed(
+    p: &mut lumo_compose::Painter,
+    r: Rect,
+    rad: f32,
+    sky: lumo_core::feeds::Sky,
+    day: bool,
+    dark: bool,
+    base: lumo_core::color::Color,
+    phase: f32,
+) {
     use lumo_core::color::rgb;
     use lumo_core::feeds::Sky::*;
-    let stops = match (sky, day) {
-        (Clear, true) => [(0.0, rgb(0x1E3A5F)), (0.55, rgb(0x142238)), (1.0, rgb(0x0B0F17))],
-        (Clear, false) => [(0.0, rgb(0x1E1B4B)), (0.55, rgb(0x0F1326)), (1.0, rgb(0x080A11))],
-        (Partly, true) => [(0.0, rgb(0x2B435E)), (0.55, rgb(0x16202F)), (1.0, rgb(0x0B0E14))],
-        (Partly, false) => [(0.0, rgb(0x252B46)), (0.55, rgb(0x131726)), (1.0, rgb(0x090B11))],
-        (Cloudy | Fog, _) => [(0.0, rgb(0x334155)), (0.55, rgb(0x18202B)), (1.0, rgb(0x0C0F14))],
-        (Rain, _) => [(0.0, rgb(0x2C3E52)), (0.55, rgb(0x141D28)), (1.0, rgb(0x0B0E13))],
-        (Snow, _) => [(0.0, rgb(0x3A4A5E)), (0.55, rgb(0x1B2634)), (1.0, rgb(0x0D1117))],
-        (Storm, _) => [(0.0, rgb(0x2D2047)), (0.55, rgb(0x141326)), (1.0, rgb(0x0A0B11))],
+    let top_tint = if dark {
+        match (sky, day) {
+            (Clear, true) => rgb(0x1E3A5F),
+            (Clear, false) => rgb(0x1F204D),
+            (Partly, true) => rgb(0x283E58),
+            (Partly, false) => rgb(0x232944),
+            (Cloudy | Fog, _) => rgb(0x2B3748),
+            (Rain, _) => rgb(0x24364A),
+            (Snow, _) => rgb(0x314154),
+            (Storm, _) => rgb(0x2A1F42),
+        }
+    } else {
+        match (sky, day) {
+            (Clear, true) => rgb(0xDBEAFE),
+            (Clear, false) => rgb(0xE0E7FF),
+            (Partly, true) => rgb(0xE0F2FE),
+            (Partly, false) => rgb(0xE2E8F0),
+            (Cloudy | Fog, _) => rgb(0xE2E8F0),
+            (Rain, _) => rgb(0xCFE4F5),
+            (Snow, _) => rgb(0xE8F1FA),
+            (Storm, _) => rgb(0xDDD6FE),
+        }
     };
-    p.fill_gradient(r, rad, &stops, false);
+    let mid = top_tint.mix(base, if dark { 0.62 } else { 0.56 });
+    p.fill_gradient(r, rad, &[(0.0, top_tint), (0.52, mid), (1.0, base)], false);
     if matches!(sky, Storm) && phase > 0.0 {
         let m = (phase * 0.85).fract();
         if m < 0.07 {
-            p.fill(r, rad, rgb(0xE0F2FE).alpha((0.07 - m) * 1.4));
+            p.fill(r, rad, rgb(0xE0F2FE).alpha((0.07 - m) * if dark { 1.4 } else { 0.9 }));
         }
     }
-    // Subtle atmospheric motif: falling rain streaks, drifting snowflakes, or twinkling night stars
     p.clip(r);
     match sky {
         Rain | Storm => {
-            let streak = rgb(0xFFFFFF).alpha(0.085);
+            let streak = (if dark { rgb(0xFFFFFF) } else { rgb(0x334155) }).alpha(if dark { 0.085 } else { 0.07 });
             for i in 0..16 {
                 let speed = 0.42 + (i % 4) as f32 * 0.09;
                 let fx = (((i * 73) % 100) as f32 / 100.0 - phase * 0.08).rem_euclid(1.0);
@@ -494,23 +515,25 @@ pub fn sky_backdrop_anim(p: &mut lumo_compose::Painter, r: Rect, rad: f32, sky: 
                 let speed = 0.09 + (i % 3) as f32 * 0.04;
                 let fx = (((i * 67 + 11) % 98) as f32 / 100.0 + (phase * 0.9 + i as f32).sin() * 0.025).clamp(0.0, 1.0);
                 let fy = (((i * 37 + 5) % 96) as f32 / 100.0 + phase * speed).rem_euclid(1.0);
-                let flake = rgb(0xFFFFFF).alpha(0.14 + (i % 3) as f32 * 0.06);
+                let col = if dark { rgb(0xFFFFFF) } else { rgb(0x64748B) };
+                let flake = col.alpha((if dark { 0.14 } else { 0.11 }) + (i % 3) as f32 * 0.05);
                 p.circle(r.x + fx * r.w, r.y + fy * r.h, if i % 3 == 0 { 2.1 } else { 1.3 }, flake);
             }
         }
         Clear if !day => {
+            let star_base = if dark { rgb(0xE2E8F0) } else { rgb(0x4F46E5) };
             for i in 0..18 {
                 let fx = ((i * 59 + 17) % 96) as f32 / 100.0;
-                let fy = ((i * 29 + 7) % 66) as f32 / 100.0;
+                let fy = ((i * 29 + 7) % 62) as f32 / 100.0;
                 let tw = if phase == 0.0 {
-                    0.26
+                    if dark { 0.24 } else { 0.14 }
                 } else {
-                    0.12 + 0.40 * ((phase * (1.1 + (i % 5) as f32 * 0.35) + i as f32 * 1.9).sin() * 0.5 + 0.5)
+                    let s = (phase * (1.1 + (i % 5) as f32 * 0.35) + i as f32 * 1.9).sin() * 0.5 + 0.5;
+                    if dark { 0.12 + 0.38 * s } else { 0.08 + 0.22 * s }
                 };
-                p.circle(r.x + fx * r.w, r.y + fy * r.h, if i % 4 == 0 { 1.7 } else { 1.05 }, rgb(0xE2E8F0).alpha(tw));
+                p.circle(r.x + fx * r.w, r.y + fy * r.h, if i % 4 == 0 { 1.65 } else { 1.05 }, star_base.alpha(tw));
             }
-            // Gentle periodic shooting star glint across upper sky
-            if phase > 0.0 {
+            if phase > 0.0 && dark {
                 let cycle = (phase * 0.22).fract();
                 if cycle < 0.14 {
                     let t = cycle / 0.14;
@@ -532,28 +555,37 @@ fn weather(ui: &mut Ui, _a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let full = ui.p.area();
     let rad = c.panel_radius.max(22.0);
-    let sky_now = st.weather.as_ref().map(|w| (w.sky, w.day))
+    let dark = (c.text.r + c.text.g + c.text.b) > 1.5;
+    let sky_now = st
+        .weather
+        .as_ref()
+        .map(|w| (w.sky, w.day))
         .or_else(|| st.current_weather.as_ref().map(|cw| (cw.sky, cw.day)))
         .unwrap_or((lumo_core::feeds::Sky::Partly, true));
     let phase = st.weather_anim_t;
-    sky_backdrop_anim(ui.p, full, rad, sky_now.0, sky_now.1, phase);
-    ui.p.stroke(full, rad, 1.0, rgb(0xFFFFFF).alpha(0.08));
+    sky_backdrop_themed(ui.p, full, rad, sky_now.0, sky_now.1, dark, c.solid, phase);
+    ui.p.stroke(full, rad, 1.0, c.line);
 
-    let mut a = full.inset(22.0, 20.0);
+    let chip_bg = if dark { rgb(0xFFFFFF).alpha(0.065) } else { rgb(0xFFFFFF).alpha(0.68) };
+    let chip_on = if dark { rgb(0xFFFFFF).alpha(0.14) } else { rgb(0xFFFFFF).alpha(0.92) };
+    let card_bg = if dark { rgb(0xFFFFFF).alpha(0.05) } else { rgb(0xFFFFFF).alpha(0.62) };
+    let card_line = if dark { rgb(0xFFFFFF).alpha(0.075) } else { c.line };
+
+    let mut a = full.inset(20.0, 18.0);
     let Some(w) = &st.weather else {
         let mut head = a.cut_top(34.0);
         if st.can_go_back() {
             let back = head.cut_left(30.0).center(28.0, 28.0);
-            ui.p.circle(back.cx(), back.cy(), 14.0, rgb(0xFFFFFF).alpha(0.10));
-            ui.p.icon(g::LEFT, back, 14.0, rgb(0xFFFFFF));
+            ui.p.circle(back.cx(), back.cy(), 14.0, chip_bg);
+            ui.p.icon(g::LEFT, back, 14.0, c.text);
             ui.spot(back, tr("Back"), 14.0, Act::PanelBack);
             head.cut_left(8.0);
         }
         let ref_r = head.cut_right(32.0).center(30.0, 30.0);
-        ui.p.circle(ref_r.cx(), ref_r.cy(), 15.0, rgb(0xFFFFFF).alpha(0.10));
-        ui.p.icon(g::REFRESH, ref_r, 14.5, rgb(0xFFFFFF));
+        ui.p.circle(ref_r.cx(), ref_r.cy(), 15.0, chip_bg);
+        ui.p.icon(g::REFRESH, ref_r, 14.5, c.text);
         ui.spot(ref_r, tr("Refresh"), 15.0, Act::RefreshWeather);
-        ui.enter_heading("weather:hdr:title", tr("Weather"), head, 18.0, 700, rgb(0xFFFFFF), lumo_compose::Align::Left);
+        ui.enter_heading("weather:hdr:title", tr("Weather"), head, 18.0, 700, c.text, lumo_compose::Align::Left);
         a.cut_top(18.0);
         ui.empty(rect(a.x, a.y, a.w, (a.h - 46.0).max(80.0)), g::SKY_PARTLY, tr("Loading forecast…"), tr("Detecting your location automatically"));
         ui.button(a.cut_bottom(36.0), Some(g::REFRESH), tr("Refresh"), Kind::Normal, Act::RefreshWeather);
@@ -568,26 +600,23 @@ fn weather(ui: &mut Ui, _a: Rect) {
         .map(|t| t.name.as_str())
         .or_else(|| st.current_weather.as_ref().map(|cw| cw.town.as_str()))
         .unwrap_or("Local");
-    let white = rgb(0xF8FAFC);
-    let soft = rgb(0xCBD5E1);
-    let dim_w = rgb(0x94A3B8);
 
-    // Top row: city + optional back button on left, `•••` menu pill on right.
-    let mut top = a.cut_top(28.0);
+    // Top bar: Back pill + City name on left, `•••` menu pill on right.
+    let mut top = a.cut_top(30.0);
     if st.can_go_back() {
         let back = top.cut_left(28.0).center(26.0, 26.0);
-        ui.p.circle(back.cx(), back.cy(), 13.0, rgb(0xFFFFFF).alpha(0.12));
-        ui.p.icon(g::LEFT, back, 13.0, white);
+        ui.p.circle(back.cx(), back.cy(), 13.0, chip_bg);
+        ui.p.icon(g::LEFT, back, 13.0, c.text);
         ui.spot(back, tr("Back"), 13.0, Act::PanelBack);
         top.cut_left(8.0);
     }
-    let more_r = top.cut_right(32.0).center(30.0, 30.0);
-    ui.p.circle(more_r.cx(), more_r.cy(), 15.0, rgb(0xFFFFFF).alpha(if st.weather_menu { 0.22 } else { 0.12 }));
-    ui.p.icon(g::MORE, more_r, 15.0, white);
-    ui.spot(more_r, tr("More"), 15.0, Act::WeatherMenuToggle);
-    ui.enter_text_line("weather:hdr:town", town, top, 16.5, 700, white, lumo_compose::Align::Left, 1);
+    let more_r = top.cut_right(30.0).center(28.0, 28.0);
+    ui.p.circle(more_r.cx(), more_r.cy(), 14.0, if st.weather_menu { chip_on } else { chip_bg });
+    ui.p.icon(g::MORE, more_r, 14.5, c.text);
+    ui.spot(more_r, tr("More"), 14.0, Act::WeatherMenuToggle);
+    ui.enter_text_line("weather:hdr:town", town, top, 16.5, 700, c.text, lumo_compose::Align::Left, 1);
 
-    // Optional compact `•••` options row (Refresh, °C/°F toggle, Change city)
+    // Optional compact `•••` action pills (Refresh, °C ↔ °F, Change city)
     if st.weather_menu {
         a.cut_top(8.0);
         let opts = a.cut_top(34.0).columns(3, 8.0);
@@ -597,55 +626,80 @@ fn weather(ui: &mut Ui, _a: Rect) {
             (g::SUN, unit_lbl, Act::WeatherToggleUnits),
             (g::SEARCH, tr("Change city"), Act::Open(What::Settings(Page::Feeds))),
         ]) {
-            ui.p.fill(r, 11.0, rgb(0xFFFFFF).alpha(0.10));
+            ui.p.fill(r, 11.0, chip_bg);
+            ui.p.stroke(r, 11.0, 1.0, card_line);
             let mut inner = r.inset(8.0, 0.0);
-            ui.p.icon(icon, inner.cut_left(16.0), 13.0, white);
+            ui.p.icon(icon, inner.cut_left(15.0), 12.5, c.text);
             inner.cut_left(4.0);
-            ui.text(lbl, inner, 11.0, 600, white);
+            ui.text(&super::ai::fit_line(ui, lbl, inner.w, 11.0, 600), inner, 11.0, 600, c.text);
             ui.spot(r, lbl, 11.0, act);
         }
-        a.cut_top(10.0);
+        a.cut_top(8.0);
     }
 
-    // Iconic hero section: huge 54px temp + condition + feels/wind left, animated custom weather art right.
-    let mut hero = a.cut_top(122.0);
-    let art_r = hero.cut_right(134.0).center(128.0, 112.0);
-    draw_weather_art_anim(ui.p, art_r, w.sky, w.day, phase);
+    // Hero: huge 54px tabular temp + condition on left, animated custom weather art on right.
+    a.cut_top(6.0);
+    let mut hero = a.cut_top(108.0);
+    let art_r = hero.cut_right(128.0).center(120.0, 104.0);
+    draw_weather_art_themed(ui.p, art_r, w.sky, w.day, phase, dark);
     hero.cut_right(8.0);
     let temp_str = degrees(st, w.temp);
-    ui.enter_heading("weather:hdr:temp", &temp_str, hero.cut_top(66.0), 54.0, 700, white, lumo_compose::Align::Left);
-    hero.cut_top(4.0);
-    ui.enter_text_line("weather:hdr:sky", sky_name(w.sky), hero.cut_top(22.0), 15.5, 700, white, lumo_compose::Align::Left, 1);
-    let sub = format!("{} {}, {} {:.0} {}", tr("Feels like"), degrees(st, w.feels), tr("wind"), w.wind, tr("km/h"));
-    ui.enter_text_line("weather:hdr:sub", &sub, hero.cut_top(20.0), 12.2, 500, soft, lumo_compose::Align::Left, 2);
+    ui.enter_heading("weather:hdr:temp", &temp_str, hero.cut_top(64.0), 54.0, 700, c.text, lumo_compose::Align::Left);
+    hero.cut_top(2.0);
+    ui.enter_text_line("weather:hdr:sky", sky_name(w.sky), hero.cut_top(22.0), 15.5, 700, c.text, lumo_compose::Align::Left, 1);
+    let hi_lo = w.days.first().map(|d| format!("H {}  ·  L {}", degrees(st, d.2), degrees(st, d.1))).unwrap_or_default();
+    if !hi_lo.is_empty() {
+        ui.enter_text_line("weather:hdr:sub", &hi_lo, hero.cut_top(18.0), 11.8, 500, c.dim, lumo_compose::Align::Left, 1);
+    }
 
-    a.cut_top(14.0);
-    // Subtle translucent divider
-    ui.p.fill(rect(a.x, a.y, a.w, 1.0), 0.5, rgb(0xFFFFFF).alpha(0.08));
-    a.cut_top(14.0);
+    // Sculpted 3-pill Bento telemetry row: Feels like | Wind | Humidity
+    a.cut_top(12.0);
+    let stats_row = a.cut_top(52.0).columns(3, 8.0);
+    let metrics = [
+        (tr("Feels like"), degrees(st, w.feels)),
+        (tr("Wind"), format!("{:.0} {}", w.wind, tr("km/h"))),
+        (tr("Humidity"), lumo_core::i18n::percent(w.humidity.round())),
+    ];
+    for (cell, (label, val)) in stats_row.into_iter().zip(metrics) {
+        ui.p.fill(cell, 12.0, card_bg);
+        ui.p.stroke(cell, 12.0, 1.0, card_line);
+        let mut inner = cell.inset(11.0, 7.0);
+        ui.text(label, inner.cut_top(15.0), 10.6, 500, c.dim);
+        ui.text(&super::ai::fit_line(ui, &val, inner.w, 14.2, 700), inner, 14.2, 700, c.text);
+    }
 
-    // 4-Day vertical gradient bar forecast with staggered spring reveal!
+    // Sculpted 4-Day Forecast Bento Card
+    a.cut_top(12.0);
+    let fcard = a.cut_top(164.0);
+    ui.p.fill(fcard, c.card_radius.max(16.0), card_bg);
+    ui.p.stroke(fcard, c.card_radius.max(16.0), 1.0, card_line);
+
     let days4: Vec<_> = w.days.iter().take(4).collect();
     let (lo_all, hi_all) = days4.iter().fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
     let span_all = (hi_all - lo_all).max(1.0);
     let reveal_all = st.weather_reveal.value(std::time::Instant::now()).clamp(0.0, 1.15);
-    let cols = a.cut_top(142.0).columns(4, 10.0);
+    let cols = fcard.inset(10.0, 12.0).columns(4, 6.0);
     let day_labels = [tr("Today"), tr("Tomorrow"), tr("In 2 days"), tr("In 3 days")];
+    let track_bg = if dark { rgb(0xFFFFFF).alpha(0.09) } else { rgb(0x0F172A).alpha(0.08) };
+    let bar_stops = if dark {
+        [(0.0, rgb(0xFBBF24)), (0.5, rgb(0x34D399)), (1.0, rgb(0x38BDF8))]
+    } else {
+        [(0.0, rgb(0xF59E0B)), (0.5, rgb(0x10B981)), (1.0, rgb(0x0EA5E9))]
+    };
     for (idx, (col, d)) in cols.into_iter().zip(days4.iter()).enumerate() {
         let mut cr = col;
         let lbl = day_labels.get(idx).copied().unwrap_or(tr("Today"));
-        ui.center(lbl, cr.cut_top(20.0), 12.2, if idx == 0 { 700 } else { 500 }, if idx == 0 { white } else { soft });
+        ui.center(&super::ai::fit_line(ui, lbl, cr.w, 11.4, if idx == 0 { 700 } else { 500 }), cr.cut_top(18.0), 11.4, if idx == 0 { 700 } else { 500 }, if idx == 0 { c.text } else { c.dim });
         cr.cut_top(4.0);
         let mini_r = cr.cut_top(38.0).center(42.0, 34.0);
-        draw_weather_art_anim(ui.p, mini_r, d.3, true, phase + idx as f32 * 0.9);
+        draw_weather_art_themed(ui.p, mini_r, d.3, true, phase + idx as f32 * 0.9, dark);
         cr.cut_top(8.0);
-        // Vertical temperature-range gradient pill bar + bold high / dim low beside it!
         let bar_area = cr.cut_top(68.0);
         let bar_h = bar_area.h - 4.0;
-        let bar_x = bar_area.x + bar_area.w * 0.24;
-        let bar_w = 10.0;
+        let bar_x = bar_area.x + bar_area.w * 0.22;
+        let bar_w = 9.0;
         let track = rect(bar_x, bar_area.y + 2.0, bar_w, bar_h);
-        ui.p.fill(track, bar_w * 0.5, rgb(0xFFFFFF).alpha(0.10));
+        ui.p.fill(track, bar_w * 0.5, track_bg);
         let top_frac = ((hi_all - d.2) / span_all).clamp(0.0, 0.78);
         let bot_frac = ((hi_all - d.1) / span_all).clamp(top_frac + 0.22, 1.0);
         let full_fy = track.y + bar_h * top_frac;
@@ -653,23 +707,11 @@ fn weather(ui: &mut Ui, _a: Rect) {
         let stagger = ((reveal_all - idx as f32 * 0.08) / 0.76).clamp(0.08, 1.0);
         let fh = (full_fh * stagger).max(8.0);
         let fy = (full_fy + full_fh) - fh;
-        ui.p.fill_gradient(
-            rect(track.x, fy, bar_w, fh),
-            bar_w * 0.5,
-            &[(0.0, rgb(0xBEF264)), (0.5, rgb(0x6EE7B7)), (1.0, rgb(0x5EEAD4))],
-            false,
-        );
-        let tx = track.right() + 9.0;
-        let tw = (bar_area.right() - tx).max(26.0);
-        ui.text(&degrees(st, d.2), rect(tx, full_fy - 4.0, tw, 20.0), 13.8, 700, white);
-        ui.text(&degrees(st, d.1), rect(tx, (full_fy + full_fh - 16.0).max(full_fy + 16.0), tw, 18.0), 12.2, 500, dim_w);
-    }
-
-    // Compact humidity/wind footer pill if room remains
-    if a.h >= 24.0 && !w.hours.is_empty() {
-        a.cut_top(8.0);
-        let hum = format!("{} {}", tr("Humidity"), lumo_core::i18n::percent(w.humidity.round()));
-        ui.center(&hum, a.cut_top(20.0), 11.2, 500, dim_w);
+        ui.p.fill_gradient(rect(track.x, fy, bar_w, fh), bar_w * 0.5, &bar_stops, false);
+        let tx = track.right() + 8.0;
+        let tw = (bar_area.right() - tx).max(24.0);
+        ui.text(&degrees(st, d.2), rect(tx, full_fy - 4.0, tw, 18.0), 13.0, 700, c.text);
+        ui.text(&degrees(st, d.1), rect(tx, (full_fy + full_fh - 15.0).max(full_fy + 15.0), tw, 16.0), 11.4, 500, c.dim);
     }
 }
 fn sky_name(s: lumo_core::feeds::Sky) -> &'static str {

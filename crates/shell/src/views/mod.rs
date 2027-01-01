@@ -170,6 +170,12 @@ pub fn topics(w: &What) -> u32 {
     }
 }
 
+/// True only for views that emit `Ui::section_break(...)` card-gap cuts.
+/// All other panels skip the scrap probe pass completely for instant opening!
+pub fn has_chrome_breaks(w: &What) -> bool {
+    matches!(w, What::Home | What::Start | What::Quick(_) | What::Tools | What::Call | What::Notifications)
+}
+
 /// What a surface is, in two parts: the panel around the list, and the list in it. The month
 /// in Home is in neither: opening it only makes the panel taller, painted in place.
 #[derive(Debug, PartialEq, Eq)]

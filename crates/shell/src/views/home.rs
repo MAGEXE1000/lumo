@@ -299,7 +299,6 @@ pub fn draw(ui: &mut Ui) {
 }
 
 fn weather_strip(ui: &mut Ui, r: Rect) {
-    use lumo_core::color::rgb;
     let st = ui.st;
     let (town, temp_c, feels_c, wind_k, sky, day) = if let Some(w) = &st.weather {
         let tn = st
@@ -317,26 +316,27 @@ fn weather_strip(ui: &mut Ui, r: Rect) {
         return;
     };
     let rad = ui.c.card_radius.max(18.0);
-    super::widgets::sky_backdrop(ui.p, r, rad, sky, day);
-    ui.p.stroke(r, rad, 1.0, rgb(0xFFFFFF).alpha(0.08));
+    let dark = (ui.c.text.r + ui.c.text.g + ui.c.text.b) > 1.5;
+    super::widgets::sky_backdrop_themed(ui.p, r, rad, sky, day, dark, ui.c.card, 0.0);
+    ui.p.stroke(r, rad, 1.0, ui.c.line);
     let mut inner = r.inset(14.0, 10.0);
-    let art_r = inner.cut_right(84.0).center(80.0, 62.0);
-    super::widgets::draw_weather_art(ui.p, art_r, sky, day);
+    ui.p.icon(g::RIGHT, inner.cut_right(14.0), 13.0, ui.c.faint);
+    inner.cut_right(4.0);
+    let art_r = inner.cut_right(78.0).center(74.0, 58.0);
+    super::widgets::draw_weather_art_themed(ui.p, art_r, sky, day, 0.0, dark);
     inner.cut_right(6.0);
 
-    let white = rgb(0xF8FAFC);
-    let soft = rgb(0xCBD5E1);
     let temp = super::bar::degrees(st, temp_c);
     let tw = ui.p.measure(&temp, 30.0, 800).ceil() + 10.0;
     let mut left_col = inner;
     let temp_r = left_col.cut_left(tw.min(92.0));
-    ui.enter_heading("home:wx:temp", &temp, temp_r, 30.0, 800, white, Align::Left);
+    ui.enter_heading("home:wx:temp", &temp, temp_r, 30.0, 800, ui.c.text, Align::Left);
     left_col.cut_left(6.0);
     let sky_lbl = tr(lumo_platform::weather::condition_label(sky));
     let top_line = format!("{town} · {sky_lbl}");
-    ui.enter_text_line("home:wx:title", &top_line, rect(left_col.x, left_col.y + 8.0, left_col.w, 20.0), 13.5, 700, white, Align::Left, 1);
+    ui.enter_text_line("home:wx:title", &top_line, rect(left_col.x, left_col.y + 8.0, left_col.w, 20.0), 13.5, 700, ui.c.text, Align::Left, 1);
     let sub = format!("{} {}, {:.0} {}", tr("Feels like"), super::bar::degrees(st, feels_c), wind_k, tr("km/h"));
-    ui.enter_text_line("home:wx:sub", &sub, rect(left_col.x, left_col.y + 30.0, left_col.w, 18.0), 11.4, 500, soft, Align::Left, 2);
+    ui.enter_text_line("home:wx:sub", &sub, rect(left_col.x, left_col.y + 30.0, left_col.w, 18.0), 11.4, 500, ui.c.dim, Align::Left, 2);
     ui.spot(r, tr("Weather"), rad, Act::Open(What::Weather)).tip = Some(tr("Weather").into());
 }
 
