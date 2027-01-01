@@ -534,11 +534,9 @@ impl Glass {
         }
         Ok(())
     }
-    /// Exact reverse mirror of `corner_pop_in`: starts from the live animated value (no snap if
-    /// dismissed mid-entry), gives a crisp subtle reverse-bounce anticipation at `t = 0.20`
-    /// (`Scale = 1.038`, `Offset = (-dx * 0.12, -dy * 0.12)`), then collapses right back INTO the
-    /// exact chosen corner (`Scale = 0.26`, `Offset = (dx, dy)`), holding opacity solid until
-    /// `t = 0.72` so it never reads as a plain fade-out. `tick()` finishes hiding it.
+    /// Clean zero-bounce reverse of `corner_pop_in`: starts directly from the live animated value
+    /// (zero recoil bounce, zero snap if dismissed mid-entry) and slides smoothly straight back INTO
+    /// the exact chosen corner (`Scale = 0.36`, `Offset = (dx, dy)`). `tick()` finishes hiding it.
     pub fn corner_collapse_out(&self, dx: f32, dy: f32, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
             return self.hide();
@@ -549,12 +547,10 @@ impl Glass {
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.x + r.w * ax, Y: r.y + r.h * ay, Z: 0.0 })?;
         let c = &self.gfx.compositor;
-        let recoil_ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.22, Y: 0.92 }, Vector2 { X: 0.42, Y: 1.0 })?;
-        let exit_ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.46, Y: 0.0 }, Vector2 { X: 0.90, Y: 0.52 })?;
+        let exit_ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.36, Y: 0.0 }, Vector2 { X: 0.68, Y: 1.0 })?;
         let run_axis = |prop: &HSTRING, delta: f32| -> Result<()> {
             let a = c.CreateScalarKeyFrameAnimation()?;
             // Omit keyframe 0.0 so Composition smoothly interpolates from the live offset.
-            a.InsertKeyFrameWithEasingFunction(0.20, -delta * 0.12, &recoil_ease)?;
             a.InsertKeyFrameWithEasingFunction(1.0, delta, &exit_ease)?;
             a.SetDuration(span(time))?;
             self.root.StartAnimation(prop, &a)
@@ -567,13 +563,12 @@ impl Glass {
         }
         for prop in SIDES {
             let a = c.CreateScalarKeyFrameAnimation()?;
-            a.InsertKeyFrameWithEasingFunction(0.20, 1.038, &recoil_ease)?;
-            a.InsertKeyFrameWithEasingFunction(1.0, 0.26, &exit_ease)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, 0.36, &exit_ease)?;
             a.SetDuration(span(time))?;
             self.root.StartAnimation(prop, &a)?;
         }
         let op = c.CreateScalarKeyFrameAnimation()?;
-        op.InsertKeyFrame(0.72, 1.0)?;
+        op.InsertKeyFrame(0.30, 1.0)?;
         op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &exit_ease)?;
         op.SetDuration(span(time))?;
         self.root.StartAnimation(h!("Opacity"), &op)
@@ -741,23 +736,37 @@ impl Glass {
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         self.pop_out_fluid(0.0, None, time)
     }
-    /// Smoothly shrink and tuck back toward the owner edge while fading out.
-    pub fn pop_out_fluid(&self, dy: f32, spring: Option<Spring>, time: Duration) -> Result<()> {
+    /// Exact smooth reverse mirror of `pop_in_fluid`: refreshes `CenterPoint` to the live anchored
+    /// origin and eases scale (`-> 0.90`), offset (`-> dy`), and opacity (`-> 0.0`) straight back
+    /// with zero overshoot or bounce.
+    pub fn pop_out_fluid(&self, dy: f32, _spring: Option<Spring>, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
             return self.hide();
         }
         self.visible.set(false);
         self.fade_until.set(Some(Instant::now() + time));
-        fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        if let Some(s) = spring {
-            scale(&self.root, None, 0.92, Some(s), Duration::ZERO)?;
-            if dy != 0.0 {
-                go(&self.root, h!("Offset.Y"), None, dy, Some(s), Duration::ZERO)?;
-            }
-            Ok(())
-        } else {
-            zoom(&self.root, None, 0.92, time)
+        let (ax, ay) = self.anchor.get();
+        let cur = self.shape(Instant::now()).rect;
+        self.root.SetCenterPoint(Vector3 { X: cur.x + cur.w * ax, Y: cur.y + cur.h * ay, Z: 0.0 })?;
+        let c = &self.gfx.compositor;
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.36, Y: 0.0 }, Vector2 { X: 0.68, Y: 1.0 })?;
+        for prop in SIDES {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, 0.90, &ease)?;
+            a.SetDuration(span(time))?;
+            self.root.StartAnimation(prop, &a)?;
         }
+        if dy != 0.0 {
+            let oy = c.CreateScalarKeyFrameAnimation()?;
+            oy.InsertKeyFrameWithEasingFunction(1.0, dy, &ease)?;
+            oy.SetDuration(span(time))?;
+            self.root.StartAnimation(h!("Offset.Y"), &oy)?;
+        }
+        let op = c.CreateScalarKeyFrameAnimation()?;
+        op.InsertKeyFrame(0.24, 0.92)?;
+        op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+        op.SetDuration(span(time))?;
+        self.root.StartAnimation(h!("Opacity"), &op)
     }
     /// Liquid-gooey elastic morph opening a taskbar app group popup straight out of its exact
     /// icon rectangle `from_icon_px` into `to_card_px`:
@@ -841,8 +850,8 @@ impl Glass {
         self.fade_until.set(Some(Instant::now() + dur));
         self.root.SetCenterPoint(Vector3 { X: to_icon_px.cx(), Y: to_icon_px.cy(), Z: 0.0 })?;
 
-        let pull_primary = Spring { omega: 24.0, zeta: 0.78 };
-        let pull_secondary = Spring { omega: 20.5, zeta: 0.74 };
+        let pull_primary = Spring { omega: 24.0, zeta: 0.96 };
+        let pull_secondary = Spring { omega: 21.5, zeta: 0.94 };
         // `grow_h_leads = true` -> vertical height & corner radius tuck back into the bar first,
         // with width following cleanly for liquid-droplet suction.
         self.move_to_fluid(to_shape, Some(pull_primary), Some(pull_secondary), true)?;

@@ -258,11 +258,11 @@ impl Motion {
             Style::Calm => self.spring(20.0, 1.0),
         }
     }
-    /// Shrinking back lands decisively without sloppy re-opening bounce.
+    /// Shrinking back lands cleanly with zero bounce or wobble.
     pub fn retreat(&self) -> Option<Spring> {
         match self.style {
-            Style::Fluid => self.spring(25.2, 0.92),
-            Style::Springy => self.spring(20.7, 0.84),
+            Style::Fluid => self.spring(23.5, 0.98),
+            Style::Springy => self.spring(21.5, 0.96),
             Style::Calm => self.spring(22.5, 1.0),
         }
     }
@@ -277,9 +277,9 @@ impl Motion {
     /// Smooth reverse-morph exit spring for left-click and context menus tucking back into their anchor.
     pub fn menu_close(&self) -> Option<Spring> {
         match self.style {
-            Style::Fluid => self.spring(23.5, 0.90),
-            Style::Springy => self.spring(20.2, 0.82),
-            Style::Calm => self.spring(22.0, 1.0),
+            Style::Fluid => self.spring(24.0, 1.0),
+            Style::Springy => self.spring(22.0, 0.98),
+            Style::Calm => self.spring(22.5, 1.0),
         }
     }
     /// Duration of a smooth left-click / context menu open transition.
@@ -375,20 +375,20 @@ impl Motion {
             Style::Calm => self.spring(22.0, 1.0),
         }
     }
-    /// Smooth bouncy collapse for dismissed notifications and disappearing mini-pills.
+    /// Smooth non-bouncing collapse for dismissed notifications and disappearing mini-pills.
     pub fn collapse(&self) -> Option<Spring> {
         match self.style {
-            Style::Fluid => self.spring(25.2, 0.88),
-            Style::Springy => self.spring(21.6, 0.80),
+            Style::Fluid => self.spring(24.0, 0.98),
+            Style::Springy => self.spring(22.0, 0.96),
             Style::Calm => self.spring(23.4, 1.0),
         }
     }
-    /// Duration of a juicy reverse-bounce corner collapse for dismissed or expired notifications.
+    /// Duration of a clean zero-bounce corner collapse for dismissed or expired notifications.
     pub fn notify_out(&self) -> Duration {
         match self.style {
-            Style::Calm => self.time(230.0),
-            Style::Fluid => self.time(330.0),
-            Style::Springy => self.time(355.0),
+            Style::Calm => self.time(185.0),
+            Style::Fluid => self.time(220.0),
+            Style::Springy => self.time(235.0),
         }
     }
     /// Spring for Apple-style window open-from-icon and collapse-to-icon morph animations.

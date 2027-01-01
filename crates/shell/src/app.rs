@@ -3597,9 +3597,14 @@ impl App {
             self.st.weather_reveal.set(1.0);
         }
         self.shown.dragging_panel = false;
-        // Graceful dwell window after closing any panel so auto-hide NEVER collapses the bar instantly!
-        self.grace_until = Some((p.monitor, Instant::now() + Duration::from_millis(850)));
-        self.later(Tick::Aside, 860);
+        // Cursor-aware dwell window: keep the bar up while the pointer is near/over it or closing a menu,
+        // otherwise blend straight off the edge in one seamless reverse motion (no naked-island freeze!).
+        let near_bar = matches!(p.what, What::Menu(_))
+            || self.revealed == Some(p.monitor)
+            || self.screens.iter().any(|s| s.m.id == p.monitor && self.near(s));
+        let dwell_ms = if near_bar { 700 } else { 140 };
+        self.grace_until = Some((p.monitor, Instant::now() + Duration::from_millis(dwell_ms)));
+        self.later(Tick::Aside, dwell_ms + 10);
         self.commit_field();
         self.set_field(None);
         self.forget_password();

@@ -1879,13 +1879,19 @@ impl Page {
     }
 
     fn leave(&self, time: Duration, spring: Option<Spring>) -> Result<()> {
+        self.leave_toward(time, (0.5, 0.5), 0.0, spring)
+    }
+    fn leave_toward(&self, time: Duration, anchor: (f32, f32), dy: f32, spring: Option<Spring>) -> Result<()> {
         fade(&self.pin_root, None, 0.0, time, Duration::ZERO)?;
         fade(&self.pin_above, None, 0.0, time, Duration::ZERO)?;
         if !time.is_zero() {
             for v in [&self.root, &self.above] {
-                v.SetCenterPoint(Vector3 { X: self.size.w * 0.5, Y: self.size.h * 0.5, Z: 0.0 })?;
+                v.SetCenterPoint(Vector3 { X: self.size.w * anchor.0, Y: self.size.h * anchor.1, Z: 0.0 })?;
                 if spring.is_some() {
                     scale(v, None, 0.92, spring, Duration::ZERO)?;
+                    if dy != 0.0 {
+                        go(v, h!("Offset.Y"), None, dy, spring, Duration::ZERO)?;
+                    }
                 } else {
                     zoom(v, None, 0.94, time)?;
                 }
@@ -2003,6 +2009,8 @@ impl Surface {
             && (matches!(what, What::Toast)
                 || (matches!(what, What::Island(lumo_core::config::Island::Pill)) && cx.st.pill() == crate::state::Pill::Toast));
         let pal = cx.st.palette_for(what);
+        let prev_what = self.what.clone();
+        let closing_to_island = !matches!(prev_what, What::Island(_)) && matches!(what, What::Island(_));
         self.what = what.clone();
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
         if change == views::Change::Content {
@@ -2033,6 +2041,22 @@ impl Surface {
                 let old_above: Visual = was.above.cast()?;
                 play::crossfade_slide(&next_root, Some(&old_root), 0.0, 14.0 * cx.scale, cx.motion.notify(), into, out)?;
                 play::crossfade_slide(&next_above, Some(&old_above), 0.0, 14.0 * cx.scale, cx.motion.notify(), into, out)?;
+            } else if closing_to_island && !into.is_zero() {
+                // Smooth exact reverse tuck back into the island: leaving panel glides toward the anchor
+                // edge while the restored island cross-fades cleanly in place with zero premature bounce!
+                let (ax, ay) = self.glass.anchor();
+                let out_close = out.mul_f32(1.45);
+                let dy_out = if ay > 0.7 {
+                    16.0 * cx.scale
+                } else if ay < 0.3 {
+                    -16.0 * cx.scale
+                } else {
+                    0.0
+                };
+                for v in [&self.page.root, &self.page.above] {
+                    fade(v, Some(0.0), 1.0, into, out_close.mul_f32(0.50))?;
+                }
+                was.leave_toward(out_close, (ax, ay), dy_out, cx.motion.retreat())?;
             } else {
                 if !into.is_zero() {
                     let (ax, ay) = self.glass.anchor();

@@ -576,7 +576,7 @@ impl Overlay {
                         let spring = match panel {
                             _ if held || unseen => None,
                             _ if edge_throw => motion.panel(),
-                            None if closes && !island_visible => None,
+                            None if closes => motion.retreat(),
                             None if otp_elevating => motion.notify(),
                             None if pill_alert && growing => motion.notify(),
                             None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
@@ -585,7 +585,7 @@ impl Overlay {
                             _ if panel_resize && !growing => motion.retreat(),
                             _ => motion.panel(),
                         };
-                        let secondary = if st.cfg.bar.venom && !held && !unseen && (opens || closes || pill_morph || panel_resize || edge_throw) {
+                        let secondary = if st.cfg.bar.venom && !held && !unseen && !closes && (opens || pill_morph || panel_resize || edge_throw) {
                             motion.morph_lag()
                         } else {
                             None
@@ -794,14 +794,13 @@ impl Overlay {
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    let dy = if anchor == (0.5, 0.5) { 0.0 } else if bottom { 12.0 } else { -12.0 } * self.scale;
+                    let dy = if anchor == (0.5, 0.5) { 0.0 } else if bottom { 16.0 } else { -16.0 } * self.scale;
                     let out_dur = if is_menu {
                         let (ax, ay) = s.glass.anchor();
                         let pr = px(s.rect, self.scale);
                         let fallback = (pr.x + pr.w * ax, pr.y + pr.h * ay);
-                        let sec = st.cfg.bar.venom.then(|| motion.morph_lag()).flatten();
                         let dur = motion.menu_out();
-                        s.glass.menu_close(fallback, dy, motion.menu_close(), sec, dur)?;
+                        s.glass.menu_close(fallback, dy, motion.menu_close(), None, dur)?;
                         dur
                     } else if let What::BarGroup(gid) = &s.what {
                         let apps_origin = places
@@ -819,9 +818,13 @@ impl Overlay {
                             .and_then(|local| apps_origin.map(|(ox, oy)| rect(ox + local.x, oy + local.y, local.w, local.h)))
                             .unwrap_or(fallback_icon);
                         lumo_compose::play::group_morph_out(&s.glass, px(s.rect, self.scale), px(to_icon, self.scale), self.scale, motion.reduced)?;
-                        Duration::from_millis(if motion.reduced { 90 } else { 280 })
+                        Duration::from_millis(if motion.reduced { 90 } else { 250 })
                     } else {
-                        let dur = motion.popover().mul_f32(0.85);
+                        let dur = if motion.reduced {
+                            Duration::ZERO
+                        } else {
+                            motion.popover().max(Duration::from_millis(185))
+                        };
                         s.glass.pop_out_fluid(dy, motion.retreat(), dur)?;
                         dur
                     };
