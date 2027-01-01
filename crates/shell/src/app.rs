@@ -702,10 +702,22 @@ impl App {
         self.leave();
     }
 
+    /// True while any toast, drag, exit morph, or animation tick is active (suppresses background trims).
+    fn is_animating(&self) -> bool {
+        !matches!(self.grab, crate::input::Grab::None)
+            || self.st.toast.is_some()
+            || self.screens.iter().any(|s| s.is_animating())
+            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal))
+    }
+
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
         if self.dirty != 0 {
-            self.aside();
+            let pure_panel_tick = self.shown.panel.is_some()
+                && (self.dirty & !(topic::WEATHER | topic::SOUND | topic::STATS | topic::EDIT)) == 0;
+            if !pure_panel_tick {
+                self.aside();
+            }
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
         }
@@ -743,23 +755,10 @@ impl App {
                 }
             }
         }
-        // Release WARP/D2D intermediate scratch buffers immediately after any actual paint so
-        // software rasterizer staging textures never spike WorkingSetPrivate above 20 MB.
-        // Skip synchronous GPU trim during pure `topic::EDIT` keystroke repaints so typing stays
-        // 120Hz-instant (deferred cleanly to `Tick::Trim` 400 ms after typing pauses).
-        if painted {
-            if dirty != topic::EDIT {
-                self.gfx.trim_scratch();
-            } else {
-                self.after(Tick::Trim, 400);
-            }
-            if self.shown.panel.is_none() && self.shown.menu.is_none() && matches!(self.grab, crate::input::Grab::None) {
-                let (ws, priv_bytes) = util::process_memory();
-                if ws > 12 * 1024 * 1024 || priv_bytes > 22 * 1024 * 1024 {
-                    util::give_back();
-                    self.after(Tick::Trim, 500);
-                }
-            }
+        // Defer ALL memory/GPU scratch trimming until animations settle so notification pop-ins,
+        // panel opens, and live animations never incur synchronous Direct2D/heap stalls on Frame 0!
+        if painted && !self.is_animating() {
+            self.after(Tick::Trim, 2200);
         }
         let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
@@ -1092,30 +1091,25 @@ impl App {
                 }
             }
             Tick::Trim => {
-                let dragging = !matches!(self.grab, crate::input::Grab::None);
-                if dragging {
-                    self.after(Tick::Trim, 350);
+                if self.is_animating() {
+                    self.after(Tick::Trim, 2000);
                 } else if self.startup_trims > 0 {
                     self.reclaim_memory();
                     self.startup_trims -= 1;
-                    self.after(Tick::Trim, 2000);
+                    self.after(Tick::Trim, 3000);
                 } else {
                     let open = self.shown.panel.is_some() || self.shown.menu.is_some();
                     let (ws, priv_bytes) = util::process_memory();
-                    let high = if !open && (ws > 8 * 1024 * 1024 || priv_bytes > 16 * 1024 * 1024) {
+                    let high = if !open && (ws > 16 * 1024 * 1024 || priv_bytes > 24 * 1024 * 1024) {
                         self.reclaim_memory();
                         true
-                    } else if open && (ws > 14 * 1024 * 1024 || priv_bytes > 22 * 1024 * 1024) {
+                    } else if open && (ws > 18 * 1024 * 1024 || priv_bytes > 28 * 1024 * 1024) {
                         self.trim_while_open();
                         true
-                    } else if priv_bytes > 15 * 1024 * 1024 {
-                        self.gfx.trim();
-                        util::give_back();
-                        false
                     } else {
                         false
                     };
-                    self.after(Tick::Trim, if open || high { 2500 } else { 6000 });
+                    self.after(Tick::Trim, if open || high { 4500 } else { 15_000 });
                 }
             }
             Tick::Aside => {
@@ -1300,9 +1294,11 @@ impl App {
             }
             Tick::WeatherAnim => {
                 if matches!(self.panel(), Some(What::Weather)) && !self.motion.reduced {
-                    self.st.weather_anim_t = (self.st.weather_anim_t + 0.033) % 600.0;
+                    let revealing = !self.st.weather_reveal.settled(Instant::now());
+                    let dt_ms = if revealing { 16 } else { 40 };
+                    self.st.weather_anim_t = (self.st.weather_anim_t + dt_ms as f32 * 0.001) % 600.0;
                     self.dirty |= topic::WEATHER;
-                    self.later(Tick::WeatherAnim, 33);
+                    self.later(Tick::WeatherAnim, dt_ms);
                 }
             }
         }
@@ -3267,7 +3263,7 @@ impl App {
                 self.st.home_split.set(0.50);
                 self.cancel(Tick::HomeLeave);
                 self.cancel(Tick::HomeAnim);
-                self.later(Tick::Stats, 0);
+                self.later(Tick::Stats, 320);
                 if self.st.current_weather.is_none() {
                     jobs::weather(&self.link, self.st.cfg.weather.town.as_ref());
                 }
@@ -3505,8 +3501,8 @@ impl App {
             }
             _ => {}
         }
-        // Reclaim WARP/D2D rasterization scratch right after the open animation settles.
-        self.after(Tick::Trim, 450);
+        // Reclaim WARP/D2D scratch lazily well after the open animation finishes.
+        self.after(Tick::Trim, 2200);
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
@@ -3602,8 +3598,7 @@ impl App {
                     || k.starts_with(crate::icons::WALL_PRESET)
                     || k.starts_with(crate::icons::FACE)
             });
-            self.gfx.trim();
-            os::util::trim_memory();
+            self.after(Tick::Trim, 900);
         }
         if p.what == What::Weather {
             self.st.weather_menu = false;
@@ -4043,7 +4038,9 @@ impl App {
         let news = self.memory.begin(own);
         if self.memory != was {
             crate::install::refresh();
-            let _ = store::save(&crate::update::memory_file(), &self.memory);
+            if let Ok(b) = store::to_json_bytes(&self.memory) {
+                self.save_bytes_async(crate::update::memory_file(), b);
+            }
         }
         // Whoever has just updated may ask at once what is new. Otherwise there is no hurry, and maybe no network yet.
         self.after(Tick::Update, if news == Some(News::Updated) { 1000 } else { 40_000 });
@@ -4067,7 +4064,9 @@ impl App {
         self.st.update_dismissed = true;
         if let Some(v) = self.st.update.newer().map(|r| r.version) {
             self.memory.dismiss_update(v);
-            let _ = store::save(&crate::update::memory_file(), &self.memory);
+            if let Ok(b) = store::to_json_bytes(&self.memory) {
+                self.save_bytes_async(crate::update::memory_file(), b);
+            }
         }
         self.dirty |= topic::UPDATE | topic::PILL | topic::VIEW;
     }
@@ -4078,7 +4077,9 @@ impl App {
         self.memory.mark_changelog_seen(own);
         self.memory.pending_notes.clear();
         if changed {
-            let _ = store::save(&crate::update::memory_file(), &self.memory);
+            if let Ok(b) = store::to_json_bytes(&self.memory) {
+                self.save_bytes_async(crate::update::memory_file(), b);
+            }
         }
         self.dirty |= topic::UPDATE | topic::VIEW;
     }
@@ -4141,7 +4142,9 @@ impl App {
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
         let looking = asked || matches!(self.panel(), Some(What::Update | What::Changelog));
         if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
-            let _ = store::save(&crate::update::memory_file(), &self.memory);
+            if let Ok(b) = store::to_json_bytes(&self.memory) {
+                self.save_bytes_async(crate::update::memory_file(), b);
+            }
             if looking {
                 return;
             }
@@ -4151,11 +4154,15 @@ impl App {
             );
         }
     }
-    /// A timer goes on in the next copy.
+    fn save_bytes_async(&self, path: std::path::PathBuf, bytes: Vec<u8>) {
+        self.to.saver.push(jobs::SaveBatch { files: vec![(path, bytes)] });
+    }
     fn keep_timer(&self) {
         if let Some(t) = &self.st.timer {
             let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus };
-            let _ = store::save(&file("timer.json"), &t);
+            if let Ok(b) = store::to_json_bytes(&t) {
+                self.save_bytes_async(file("timer.json"), b);
+            }
         }
     }
 
@@ -4632,31 +4639,12 @@ impl App {
         }
     }
 
-    /// Lightweight `< 20 MB` RAM trim safe while a panel or menu is open: evicts duplicate
-    /// Direct2D bitmap copies (preserving CPU pixels), clears WARP/DXGI scratch buffers, and
-    /// trims unused working-set pages without disrupting the visible panel's data.
+    /// Stutter-free trim safe while a panel or menu is open: prunes excess icon entries and
+    /// clears WARP/D2D intermediate scratch without evicting live GPU bitmaps, DirectWrite caches,
+    /// or paging out the OS working set.
     pub fn trim_while_open(&mut self) {
         self.thin_out();
-        {
-            let icons = self.st.icons.borrow();
-            for bmp in icons.values().flatten() {
-                bmp.evict_gpu();
-            }
-        }
-        if let Some((_, bmp, _)) = &self.st.cover {
-            bmp.evict_gpu();
-        }
-        if let Some(bmp) = &self.st.wallpaper {
-            bmp.evict_gpu();
-        }
-        for (_, bmp) in &self.min_shots {
-            bmp.evict_gpu();
-        }
-        for bmp in self.st.mail.images.values() {
-            bmp.evict_gpu();
-        }
-        self.gfx.trim();
-        util::trim_memory();
+        self.gfx.trim_scratch();
     }
 
     /// Strict `< 20 MB` RAM reclamation: evict unused icon/wallpaper/panel caches, drop idle DWM

@@ -439,21 +439,14 @@ pub fn process_alive(pid: u32) -> bool {
 
 /// Hand memory that was freed, but kept at hand by EVERY heap in the process, back to Windows,
 /// and unload idle COM server DLLs immediately instead of waiting 10 minutes.
+/// Non-blocking hint letting Windows asynchronously optimize heap pages without stalling the UI thread
+/// (`CoFreeUnusedLibrariesEx` and synchronous 32-heap `HeapCompact` caused severe frame-0 micro-stutters).
 pub fn give_back() {
     use windows::Win32::System::Memory::*;
-    use windows::Win32::System::SystemServices::*;
+    use windows::Win32::System::SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
     let how = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
     unsafe {
-        CoFreeUnusedLibrariesEx(0, Some(0));
         let _ = HeapSetInformation(None, HeapOptimizeResources, Some(&how as *const _ as _), size_of_val(&how));
-        let mut heaps = [HANDLE::default(); 32];
-        let count = GetProcessHeaps(&mut heaps) as usize;
-        for h in heaps.into_iter().take(count.min(heaps.len())) {
-            if !h.is_invalid() {
-                let _ = HeapSetInformation(Some(h), HeapOptimizeResources, Some(&how as *const _ as _), size_of_val(&how));
-                let _ = HeapCompact(h, HEAP_FLAGS(0));
-            }
-        }
     }
 }
 

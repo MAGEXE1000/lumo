@@ -1554,6 +1554,14 @@ impl Overlay {
     }
 
     /// Finish what was scheduled. Returns when to look again.
+    /// True while any surface transition, toast, window morph, clip drop, or drag fade is active.
+    pub fn is_animating(&self) -> bool {
+        !self.leaving.is_empty()
+            || !self.window_morphs.is_empty()
+            || !self.clip_drops.is_empty()
+            || !self.fading_drags.is_empty()
+            || self.toast.is_some()
+    }
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let mut soon = |t: Option<Instant>| {

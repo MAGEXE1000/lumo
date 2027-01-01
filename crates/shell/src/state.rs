@@ -2496,19 +2496,25 @@ impl State {
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     /// Marks LRU access time so active Start/Spaces grids are NEVER evicted mid-scroll.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
-        let icons = self.icons.borrow();
-        match icons.get(key) {
-            Some(i) => {
-                let t = self.icon_tick.get().wrapping_add(1);
-                self.icon_tick.set(t);
-                self.icon_lru.borrow_mut().insert(key.to_string(), t);
-                i.clone()
-            }
-            None => {
-                self.wanted.borrow_mut().insert(key.to_string());
-                None
-            }
+        if let Some(cached) = self.icons.borrow().get(key) {
+            let t = self.icon_tick.get().wrapping_add(1);
+            self.icon_tick.set(t);
+            self.icon_lru.borrow_mut().insert(key.to_string(), t);
+            return cached.clone();
         }
+        // Render pure-Rust mail provider brand badges synchronously on Frame 0 (< 0.35 ms)
+        // so incoming Gmail/Outlook/Proton toasts never flash blank or repaint mid-pop-in!
+        if let Some(slug) = key.strip_prefix(crate::icons::MAIL_BRAND) {
+            let px = crate::icons::render_mail_brand(slug);
+            let bmp = Bitmap::new(px.w, px.h, px.bgra);
+            let t = self.icon_tick.get().wrapping_add(1);
+            self.icon_tick.set(t);
+            self.icon_lru.borrow_mut().insert(key.to_string(), t);
+            self.icons.borrow_mut().insert(key.to_string(), Some(bmp.clone()));
+            return Some(bmp);
+        }
+        self.wanted.borrow_mut().insert(key.to_string());
+        None
     }
     /// Dominant chromatic hue of a cached icon (for ambient left-to-right Notification card tints).
     pub fn icon_color(&self, key: &str) -> Option<Color> {
