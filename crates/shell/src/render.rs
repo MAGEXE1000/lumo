@@ -526,6 +526,34 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             });
             What::Uninstall
         }
+        "tasks" | "tasks-perf" => {
+            let mut s = os::taskmgr::TaskMgrSampler::new();
+            let _ = s.sample(false);
+            let snap = s.sample(true);
+            st.tasks_mgr.tab = if name == "tasks-perf" { TaskTab::Performance } else { TaskTab::Processes };
+            if let Some(first) = snap.groups.first() {
+                st.tasks_mgr.selected_group = Some(first.key.clone());
+                st.tasks_mgr.expanded.insert(first.key.clone());
+            }
+            st.tasks_mgr.snapshot = Some(snap);
+            What::Tasks
+        }
+        "toast-gmail" => {
+            let px = crate::icons::render_mail_brand("gmail");
+            st.icons.borrow_mut().insert(format!("{}gmail", crate::icons::MAIL_BRAND), Some(Bitmap::new(px.w, px.h, px.bgra)));
+            let note = os::notify::Note {
+                id: 0x7E00_0042,
+                app: "Gmail".into(),
+                aumid: "lumo:mail:gmail:user@gmail.com:42".into(),
+                title: "Alex Rivera".into(),
+                body: "Weekend trip — Flight tickets attached!".into(),
+                at: st.now - 10,
+                face: None,
+                link: None,
+            };
+            st.toast = Some(Toast::new(note, Duration::from_secs(6), To::Sender));
+            What::Toast
+        }
         "uninstall" => {
             st.uninstall = Some(UninstallState {
                 app_id: "Discord".into(),

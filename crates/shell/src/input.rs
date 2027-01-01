@@ -555,7 +555,16 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        let Some((slot, place)) = hit else { return };
+        let Some((slot, place)) = hit else {
+            // Clicking outside any open floating window/sheet/popover closes it cleanly
+            // (except Task Manager when pinned Always on top).
+            if self.shown.panel.is_some()
+                && !matches!(self.panel(), Some(What::Tasks) if self.st.tasks_mgr.always_on_top)
+            {
+                self.close(false);
+            }
+            return;
+        };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of a bar island, left-click or right-click morphs the bar menu cleanly.
             if self.is_island(n, slot) && matches!(button, Button::Right | Button::Left) {

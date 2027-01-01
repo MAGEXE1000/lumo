@@ -52,6 +52,10 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if st.active_live().is_some() {
         y += 62.0 + 12.0;
     }
+    let show_wx_card = h.weather && (st.current_weather.is_some() || st.weather.is_some());
+    if show_wx_card {
+        y += 82.0 + 12.0;
+    }
     if h.media && st.track.is_some() {
         y += 108.0 + 12.0;
     }
@@ -156,7 +160,8 @@ pub fn draw(ui: &mut Ui) {
     let long_s = capital(&long_date(today));
     let short_s = format!("{} {} {}", weekday_short(today.weekday()).trim_end_matches('.'), lumo_core::i18n::month_short(today.m), today.d);
     let base_date = if ui.p.measure(&long_s, 11.8, 500) <= top_row.w - 2.0 { long_s } else { short_s };
-    let wx_temp = (!bar_shows_weather(st)).then(|| {
+    let wx_card_shown = h.weather && (st.current_weather.is_some() || st.weather.is_some());
+    let wx_temp = (!wx_card_shown && !bar_shows_weather(st)).then(|| {
         st.current_weather
             .as_ref()
             .map(|cw| super::bar::degrees(st, cw.temp_c))
@@ -182,6 +187,12 @@ pub fn draw(ui: &mut Ui) {
 
     if let Some(live) = st.active_live().cloned() {
         live_call_strip(ui, a.cut_top(62.0), &live);
+        ui.section_break(a.y + 6.0);
+        a.cut_top(12.0);
+    }
+
+    if wx_card_shown {
+        weather_strip(ui, a.cut_top(82.0));
         ui.section_break(a.y + 6.0);
         a.cut_top(12.0);
     }
@@ -285,6 +296,48 @@ pub fn draw(ui: &mut Ui) {
             }
         }
     }
+}
+
+fn weather_strip(ui: &mut Ui, r: Rect) {
+    use lumo_core::color::rgb;
+    let st = ui.st;
+    let (town, temp_c, feels_c, wind_k, sky, day) = if let Some(w) = &st.weather {
+        let tn = st
+            .cfg
+            .weather
+            .town
+            .as_ref()
+            .map(|t| t.name.as_str())
+            .or_else(|| st.current_weather.as_ref().map(|cw| cw.town.as_str()))
+            .unwrap_or("Local");
+        (tn, w.temp, w.feels, w.wind, w.sky, w.day)
+    } else if let Some(cw) = &st.current_weather {
+        (cw.town.as_str(), cw.temp_c, cw.feels_c, cw.full.wind, cw.sky, cw.day)
+    } else {
+        return;
+    };
+    let rad = ui.c.card_radius.max(18.0);
+    super::widgets::sky_backdrop(ui.p, r, rad, sky, day);
+    ui.p.stroke(r, rad, 1.0, rgb(0xFFFFFF).alpha(0.08));
+    let mut inner = r.inset(14.0, 10.0);
+    let art_r = inner.cut_right(84.0).center(80.0, 62.0);
+    super::widgets::draw_weather_art(ui.p, art_r, sky, day);
+    inner.cut_right(6.0);
+
+    let white = rgb(0xF8FAFC);
+    let soft = rgb(0xCBD5E1);
+    let temp = super::bar::degrees(st, temp_c);
+    let tw = ui.p.measure(&temp, 30.0, 800).ceil() + 10.0;
+    let mut left_col = inner;
+    let temp_r = left_col.cut_left(tw.min(92.0));
+    ui.enter_heading("home:wx:temp", &temp, temp_r, 30.0, 800, white, Align::Left);
+    left_col.cut_left(6.0);
+    let sky_lbl = tr(lumo_platform::weather::condition_label(sky));
+    let top_line = format!("{town} · {sky_lbl}");
+    ui.enter_text_line("home:wx:title", &top_line, rect(left_col.x, left_col.y + 8.0, left_col.w, 20.0), 13.5, 700, white, Align::Left, 1);
+    let sub = format!("{} {}, {:.0} {}", tr("Feels like"), super::bar::degrees(st, feels_c), wind_k, tr("km/h"));
+    ui.enter_text_line("home:wx:sub", &sub, rect(left_col.x, left_col.y + 30.0, left_col.w, 18.0), 11.4, 500, soft, Align::Left, 2);
+    ui.spot(r, tr("Weather"), rad, Act::Open(What::Weather)).tip = Some(tr("Weather").into());
 }
 
 fn live_call_strip(ui: &mut Ui, r: Rect, call: &LiveCall) {
@@ -1738,7 +1791,7 @@ fn draw_music_mini(ui: &mut Ui) {
 /// Focus hero card, Clock/Calendar/Reminders 3-tile row, Notes & Habits cards,
 /// and a quiet grouped list (`Calculator & Convert`, `Voice Mixer`, `Passwords`, `Accounts`, `Spaces`).
 pub fn tools_size(_st: &State, ctx: Ctx) -> (f32, f32) {
-    (412.0_f32.min(ctx.w - 24.0), 618.0_f32.min(ctx.h - 24.0))
+    (412.0_f32.min(ctx.w - 24.0), 661.0_f32.min(ctx.h - 24.0))
 }
 
 pub fn draw_tools(ui: &mut Ui) {
@@ -1928,9 +1981,10 @@ pub fn draw_tools(ui: &mut Ui) {
         lumo_core::i18n::plural(st.cfg.spaces.items.len() as u64, "space", "spaces")
     };
 
-    let rows: [(char, Color, &str, String, Color, Act); 5] = [
+    let rows: [(char, Color, &str, String, Color, Act); 6] = [
         (g::CALC, c.dim, tr("Calculator & Convert"), calc_hint, c.dim, Act::Open(What::Calc)),
         (g::VOICE_MIXER, if voice_on { voice_green } else { c.dim }, tr("Voice Mixer"), voice_hint, c.dim, Act::OpenVoice),
+        (g::ACTIVITY, c.dim, tr("Task Manager"), tr("Processes & performance").to_string(), c.dim, Act::Open(What::Tasks)),
         (g::KEY_ICON, c.dim, tr("Passwords"), vault_hint, c.dim, Act::OpenVault),
         (g::USER_PLUS, c.dim, tr("Accounts"), accts_hint, c.dim, Act::OpenAccounts(AccountsTab::Ai)),
         (g::SPACES, c.dim, tr("Spaces"), spaces_hint, c.dim, Act::Open(What::Spaces)),

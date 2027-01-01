@@ -147,6 +147,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(g::TOOLS, tr("Tools"), Act::Open(What::Tools)),
                 i(g::CLIPBOARD, tr("Clipboard"), Act::Open(What::Clips)),
                 i(g::SPACES, tr("Spaces"), Act::Open(What::Spaces)),
+                i(g::ACTIVITY, tr("Task Manager"), Act::Open(What::Tasks)),
                 i(g::SNIP, tr("Screenshot"), Act::Url("ms-screenclip:".into())),
                 i(g::TILE, tr("Tile the windows"), Act::TileWindows),
                 i(g::TASK_VIEW, tr("Switch windows"), Act::OpenSwitcher),

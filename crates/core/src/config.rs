@@ -1905,6 +1905,7 @@ pub struct Home {
     pub todo: bool,
     pub notifications: bool,
     pub calendar: bool,
+    pub weather: bool,
     pub focus_minutes: i64,
 }
 
@@ -2302,7 +2303,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, weather: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {

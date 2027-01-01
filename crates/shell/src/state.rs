@@ -82,6 +82,8 @@ pub enum What {
     Changelog,
     /// On-demand Uninstaller & Force Uninstaller sheet (inspects remnants, locks & cleans cleanly).
     Uninstall,
+    /// Built-in native Task Manager (`Processes`, `Performance`, `Startup`, `Details`, `Services`).
+    Tasks,
     Switcher,
     Quick(Quick),
     Widget(Island),
@@ -270,6 +272,8 @@ pub enum Field {
     VoicePresetName,
     /// Inline rename input for a taskbar app group inside `What::BarGroup`.
     BarGroupName,
+    /// Live search input inside built-in Task Manager (`Name, :port, file`).
+    TasksSearch,
 }
 
 /// Top-level screen inside the compact Coda Voice Mixer (`What::Voice`).
@@ -332,6 +336,74 @@ pub enum DiskMode {
 impl DiskMode {
     #[allow(dead_code)]
     pub const ALL: [DiskMode; 2] = [DiskMode::Quick, DiskMode::Deep];
+}
+
+/// Lazy built-in Task Manager navigation tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TaskTab {
+    #[default]
+    Processes,
+    Performance,
+    Startup,
+    Details,
+    Services,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PerfKind {
+    #[default]
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Gpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TaskSort {
+    Name,
+    Cpu,
+    #[default]
+    Memory,
+    Disk,
+    Gpu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServiceOp {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TaskCtxTarget {
+    Group { key: String, name: String, exe: String, pids: Vec<u32>, primary_pid: u32, efficiency: bool },
+    Process { pid: u32, name: String, exe: String, efficiency: bool },
+    Service { name: String, running: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskCtxMenu {
+    pub x: f32,
+    pub y: f32,
+    pub target: TaskCtxTarget,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TaskMgrState {
+    pub tab: TaskTab,
+    pub perf_kind: PerfKind,
+    pub sort: TaskSort,
+    pub sort_asc: bool,
+    pub expanded: std::collections::HashSet<String>,
+    pub selected_group: Option<String>,
+    pub selected_pid: Option<u32>,
+    pub selected_service: Option<String>,
+    pub simple_view: bool,
+    pub always_on_top: bool,
+    pub ctx_menu: Option<TaskCtxMenu>,
+    pub snapshot: Option<os::taskmgr::TaskMgrSnapshot>,
 }
 
 /// Live runtime state of the Coda / VoxMix Voice Mixer (`What::Voice`).
@@ -1121,6 +1193,31 @@ pub enum Act {
     VoiceTogglePower,
     /// Master enable/bypass toggle for all Voice FX & DSP processing without stopping the mic engine.
     VoiceToggleFxMaster,
+    /// Toggle `•••` options drawer inside `What::Weather`.
+    WeatherMenuToggle,
+    /// Toggle `°C` / `°F` units directly from `What::Weather`.
+    WeatherToggleUnits,
+    /// Built-in Task Manager actions.
+    TasksOpenTab(TaskTab),
+    TasksSelectPerf(PerfKind),
+    TasksSortBy(TaskSort),
+    TasksToggleGroup(String),
+    TasksSelectGroup(String),
+    TasksSelectPid(u32),
+    TasksSelectService(String),
+    TasksToggleSimple,
+    TasksToggleOnTop,
+    TasksRunAsAdmin,
+    TasksEndSelected,
+    TasksEndPid(u32),
+    TasksEndTree(Vec<u32>),
+    TasksToggleEfficiency(u32),
+    TasksCyclePriority(u32),
+    TasksOpenLocation(String),
+    TasksSearchOnline(String),
+    TasksCopyPath(String),
+    TasksServiceAction(String, ServiceOp),
+    TasksCtxMenu(Option<TaskCtxMenu>),
     /// Switch active Voice Mixer preset (loads DSP settings & pushes lock-free live update).
     VoiceSelectPreset(String),
     /// Open inline custom preset name input in `What::Voice`.
@@ -1892,6 +1989,10 @@ pub struct State {
     pub voice_ptt_capturing: bool,
     /// Live Push-to-Talk transmit active flag (glows emerald while held / in release tail).
     pub voice_ptt_active: bool,
+    /// True when the `•••` quick-options drawer is open inside `What::Weather`.
+    pub weather_menu: bool,
+    /// Built-in lazy native Task Manager UI & cached snapshot state.
+    pub tasks_mgr: TaskMgrState,
     /// Preserved owning island for in-place same-island subpanel navigation (`Vault`, `Accounts`, `Shelf`, `Voice`).
     pub panel_anchor: Option<Island>,
     /// In-place back-navigation history stack within the currently open island (cleared on close).
@@ -2206,6 +2307,8 @@ impl State {
             live_snap_preview: None,
             voice_ptt_capturing: false,
             voice_ptt_active: false,
+            weather_menu: false,
+            tasks_mgr: TaskMgrState::default(),
             panel_anchor: None,
             panel_back: Vec::new(),
             capturing_shortcut: None,
@@ -2531,7 +2634,7 @@ impl State {
             What::Quick(_) | What::Background => ThemePart::Quick,
             What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Voice | What::Shot | What::Code => ThemePart::Home,
             What::Toast | What::Notifications => ThemePart::Notifications,
-            What::Settings(_) | What::Accounts | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
+            What::Settings(_) | What::Accounts | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Tasks | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
         }
     }
     /// Map a surface `What` to its optional per-panel style key (`Settings -> Panels`).
@@ -2590,6 +2693,26 @@ impl State {
     pub fn sender(&self, n: &os::notify::Note) -> String {
         let (id, name) = (n.aumid.trim(), n.app.trim());
         let id_low = id.to_ascii_lowercase();
+        if let Some(rest) = id_low.strip_prefix("lumo:mail:") {
+            let mut parts = rest.split(':');
+            let first = parts.next().unwrap_or("");
+            let slug = match first {
+                "gmail" | "outlook" | "proton" | "yahoo" | "icloud" | "fastmail" | "imap" => first,
+                _ => {
+                    let prov = lumo_platform::mail::Provider::infer(first);
+                    match prov {
+                        lumo_platform::mail::Provider::Gmail => "gmail",
+                        lumo_platform::mail::Provider::Outlook => "outlook",
+                        lumo_platform::mail::Provider::Proton => "proton",
+                        lumo_platform::mail::Provider::Yahoo => "yahoo",
+                        lumo_platform::mail::Provider::ICloud => "icloud",
+                        lumo_platform::mail::Provider::Fastmail => "fastmail",
+                        lumo_platform::mail::Provider::Custom => "imap",
+                    }
+                }
+            };
+            return format!("{}{slug}", crate::icons::MAIL_BRAND);
+        }
         let fam = id_low.split('!').next().unwrap_or("");
         let name_low = name.to_ascii_lowercase();
         let under = |a: &str| {

@@ -15,6 +15,7 @@ pub mod shelf;
 pub mod spaces;
 pub mod start;
 pub mod switcher;
+pub mod tasks;
 pub mod tools;
 pub mod uninstall;
 pub mod update;
@@ -87,6 +88,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Voice => tr("Voice Mixer").into(),
         What::Shot => tr("Screenshot").into(),
         What::Uninstall => tr("Uninstall").into(),
+        What::Tasks => tr("Task Manager").into(),
         What::Update => tr("New version").into(),
         What::Changelog => tr("What's New").into(),
         What::Quick(_) => tr("Quick settings").into(),
@@ -151,6 +153,7 @@ pub fn topics(w: &What) -> u32 {
         What::Voice => SOUND | EDIT | VIEW,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Uninstall => VIEW | APPS | ICONS,
+        What::Tasks => VIEW | APPS | ICONS | STATS,
         What::Update | What::Changelog => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
@@ -293,6 +296,7 @@ pub fn key(st: &State, w: &What) -> Key {
         ),
         // Keep `shell` constant so Inspecting -> Plan -> Running -> Done morphs smoothly in place!
         What::Uninstall => ("uninstall".into(), String::new()),
+        What::Tasks => (format!("tasks:{:?}:{:?}:{}", st.tasks_mgr.tab, st.tasks_mgr.perf_kind, st.tasks_mgr.simple_view), st.draft(Field::TasksSearch).to_lowercase()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Changelog => ("changelog".into(), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}:{}", st.draft(Field::SettingsSearch).trim().to_lowercase())),
@@ -330,6 +334,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Voice => voice::size(st, ctx),
         What::Shot => clips::shot_size(st),
         What::Uninstall => uninstall::size(st, ctx),
+        What::Tasks => tasks::size(st, ctx),
         What::Update => update::size(st, sh, ctx),
         What::Changelog => update::changelog_size(st, sh, ctx),
         What::Switcher => switcher::size(st, ctx),
@@ -415,6 +420,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Voice => voice::draw(ui),
         What::Shot => clips::shot(ui),
         What::Uninstall => uninstall::draw(ui),
+        What::Tasks => tasks::draw(ui),
         What::Update => update::draw(ui),
         What::Changelog => update::draw_changelog(ui),
         What::Switcher => switcher::draw(ui),
@@ -561,6 +567,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Uninstall => uninstall::body(ui),
+        What::Tasks => tasks::body(ui),
         What::Update => update::body(ui),
         What::Changelog => update::changelog_body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),

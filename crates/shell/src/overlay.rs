@@ -91,7 +91,7 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
 pub fn in_the_middle(st: &State, w: &What) -> bool {
     match w {
         What::Accounts => st.panel_anchor.is_none(),
-        What::Settings(_) | What::Welcome(_) | What::Switcher | What::Uninstall => true,
+        What::Settings(_) | What::Welcome(_) | What::Switcher | What::Uninstall | What::Tasks => true,
         _ => false,
     }
 }

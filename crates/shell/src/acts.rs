@@ -12,7 +12,7 @@ use lumo_core::removal::Remove;
 use lumo_core::stash::StashKind;
 use lumo_core::store::{Habit, OwnEvent, QuickNote, Todo};
 use lumo_core::{quickadd, rect, Rect};
-use lumo_platform::{apps, audio, clipboard, desktop, media, net, notify, power, startup, taskbar, tray, util, wallpaper, wins};
+use lumo_platform::{apps, audio, clipboard, desktop, media, net, notify, power, startup, taskbar, taskmgr, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -2925,6 +2925,170 @@ impl App {
                 self.push_voice_live();
                 self.save_voice_debounced();
             }
+            Act::WeatherMenuToggle => {
+                self.st.weather_menu ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::WeatherToggleUnits => {
+                self.set(|c| {
+                    c.weather.units = match c.weather.units {
+                        lumo_core::config::Units::Celsius => lumo_core::config::Units::Fahrenheit,
+                        lumo_core::config::Units::Fahrenheit => lumo_core::config::Units::Celsius,
+                    };
+                });
+                self.dirty |= topic::VIEW | topic::CLOCK;
+            }
+            Act::TasksOpenTab(tab) => {
+                self.st.tasks_mgr.tab = tab;
+                self.st.tasks_mgr.ctx_menu = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksSelectPerf(kind) => {
+                self.st.tasks_mgr.perf_kind = kind;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksSortBy(sort) => {
+                if self.st.tasks_mgr.sort == sort {
+                    self.st.tasks_mgr.sort_asc ^= true;
+                } else {
+                    self.st.tasks_mgr.sort = sort;
+                    self.st.tasks_mgr.sort_asc = sort == TaskSort::Name;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksToggleGroup(key) => {
+                if !self.st.tasks_mgr.expanded.remove(&key) {
+                    self.st.tasks_mgr.expanded.insert(key);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksSelectGroup(key) => {
+                self.st.tasks_mgr.selected_group = Some(key);
+                self.st.tasks_mgr.selected_pid = None;
+                self.st.tasks_mgr.ctx_menu = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksSelectPid(pid) => {
+                self.st.tasks_mgr.selected_pid = Some(pid);
+                self.st.tasks_mgr.ctx_menu = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksSelectService(name) => {
+                self.st.tasks_mgr.selected_service = Some(name);
+                self.st.tasks_mgr.ctx_menu = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksToggleSimple => {
+                self.st.tasks_mgr.simple_view ^= true;
+                self.st.tasks_mgr.ctx_menu = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksToggleOnTop => {
+                self.st.tasks_mgr.always_on_top ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::TasksRunAsAdmin => {
+                taskmgr::relaunch_as_admin();
+            }
+            Act::TasksEndSelected => {
+                match self.st.tasks_mgr.tab {
+                    TaskTab::Processes => {
+                        if let Some(pid) = self.st.tasks_mgr.selected_pid.take() {
+                            taskmgr::end_task(pid);
+                        } else if let Some(key) = self.st.tasks_mgr.selected_group.take() {
+                            if let Some(pids) = self.st.tasks_mgr.snapshot.as_ref().and_then(|s| s.groups.iter().find(|g| g.key == key).map(|g| g.pids.clone())) {
+                                taskmgr::end_tree(&pids);
+                            }
+                        }
+                        self.refresh_tasks_snapshot();
+                    }
+                    TaskTab::Details => {
+                        if let Some(pid) = self.st.tasks_mgr.selected_pid.take() {
+                            taskmgr::end_task(pid);
+                            self.refresh_tasks_snapshot();
+                        }
+                    }
+                    TaskTab::Services => {
+                        if let Some(name) = self.st.tasks_mgr.selected_service.clone() {
+                            let _ = taskmgr::stop_service(&name);
+                            self.refresh_tasks_snapshot();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Act::TasksEndPid(pid) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                taskmgr::end_task(pid);
+                self.refresh_tasks_snapshot();
+            }
+            Act::TasksEndTree(pids) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                taskmgr::end_tree(&pids);
+                self.refresh_tasks_snapshot();
+            }
+            Act::TasksToggleEfficiency(pid) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                let was = self
+                    .st
+                    .tasks_mgr
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.groups.iter().flat_map(|g| g.children.iter()).find(|c| c.pid == pid))
+                    .is_some_and(|c| c.efficiency);
+                let next = !was;
+                taskmgr::set_efficiency_mode(pid, next);
+                if let Some(s) = self.tasks_sampler.as_mut() {
+                    s.mark_efficiency(pid, next);
+                }
+                self.refresh_tasks_snapshot();
+            }
+            Act::TasksCyclePriority(pid) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                let cur = self
+                    .st
+                    .tasks_mgr
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.groups.iter().flat_map(|g| g.children.iter()).find(|c| c.pid == pid))
+                    .map_or(taskmgr::ProcPriority::Normal, |c| c.priority);
+                let next = cur.next();
+                taskmgr::set_priority(pid, next);
+                self.say(tr("Priority"), next.label());
+                self.refresh_tasks_snapshot();
+            }
+            Act::TasksOpenLocation(path) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                taskmgr::open_file_location(&path);
+            }
+            Act::TasksSearchOnline(name) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                let url = format!("https://www.google.com/search?q={}", lumo_core::search::encode(&format!("{name} windows process")));
+                util::open(&url);
+            }
+            Act::TasksCopyPath(path) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                if !path.is_empty() {
+                    self.copy(&path);
+                    self.say(tr("Copied"), &path);
+                }
+            }
+            Act::TasksServiceAction(name, op) => {
+                self.st.tasks_mgr.ctx_menu = None;
+                let ok = match op {
+                    ServiceOp::Start => taskmgr::start_service(&name),
+                    ServiceOp::Stop => taskmgr::stop_service(&name),
+                    ServiceOp::Restart => taskmgr::restart_service(&name),
+                };
+                if !ok {
+                    self.say(tr("Services"), tr("Run as admin"));
+                }
+                self.refresh_tasks_snapshot();
+            }
+            Act::TasksCtxMenu(menu) => {
+                self.st.tasks_mgr.ctx_menu = menu;
+                self.dirty |= topic::VIEW;
+            }
             Act::VoiceSelectPreset(id) => {
                 if self.st.cfg.voice.select_preset(&id) {
                     self.push_voice_live();
@@ -3669,7 +3833,7 @@ impl App {
                 }
                 self.set_field(None);
             }
-            Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch => self.set_field(None),
+            Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch | Field::TasksSearch => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.

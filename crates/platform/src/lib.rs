@@ -28,6 +28,7 @@ pub mod shelf_ops;
 pub mod sqlite;
 pub mod startup;
 pub mod stats;
+pub mod taskmgr;
 pub mod taskbar;
 pub mod tray;
 pub mod uninstall;

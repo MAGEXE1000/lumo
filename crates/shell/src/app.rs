@@ -115,6 +115,8 @@ pub enum Tick {
     BtBattery,
     /// Periodic background IMAP Mail poll (every 40s when any mail account is configured, even with Mail closed).
     MailPoll,
+    /// Lazy 1s Task Manager snapshot refresh ONLY while `What::Tasks` is open (0% idle CPU/RAM).
+    Tasks,
 }
 
 struct TrayMenu {
@@ -310,6 +312,8 @@ pub struct App {
     /// while newly arriving unread emails fire both a Lumo toast and a clickable Notification Center card!
     seen_mail_uids: HashSet<(String, u32)>,
     mail_seeded: bool,
+    /// Lazy native Win32 Task Manager sampler (allocated ONLY while `What::Tasks` is open).
+    pub(crate) tasks_sampler: Option<os::taskmgr::TaskMgrSampler>,
     /// Monotonic synthetic notification ID generator for Lumo-originated Mail alerts (`0x7E00_0000+`).
     next_mail_note_id: u32,
     /// In-memory Lumo Mail notifications preserved across Windows `UserNotificationListener` snapshots
@@ -534,6 +538,7 @@ impl App {
             pending_clip_absorb: Vec::new(),
             seen_mail_uids: HashSet::new(),
             mail_seeded: false,
+            tasks_sampler: None,
             next_mail_note_id: 0x7E00_0001,
             mail_notifs: Vec::new(),
             seen_mail_otp_uids: HashSet::new(),
@@ -1276,6 +1281,12 @@ impl App {
                     self.after(Tick::MailPoll, 40_000);
                 }
             }
+            Tick::Tasks => {
+                if matches!(self.panel(), Some(What::Tasks)) {
+                    self.refresh_tasks_snapshot();
+                    self.after(Tick::Tasks, 1000);
+                }
+            }
         }
     }
 
@@ -1298,14 +1309,15 @@ impl App {
                 }
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
-                // Settings and Welcome stay open beside other windows; Switcher and bar panels close when clicking away.
-                if !on && !self.soft && here(&self.shown.panel) && !matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
+                // Click outside or switch to another app: close Settings, Welcome, Uninstall, and unpinned Task Manager cleanly.
+                let keep_tasks = matches!(self.panel(), Some(What::Tasks)) && self.st.tasks_mgr.always_on_top;
+                if !on && !self.soft && here(&self.shown.panel) && !keep_tasks {
                     self.close(false);
                 } else if !on {
                     if here(&self.shown.menu) {
                         self.close_menu();
                     }
-                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
+                    if keep_tasks {
                         // What is typed now goes elsewhere.
                         self.set_field(None);
                     }
@@ -3107,7 +3119,7 @@ impl App {
                 let is_same_island_sub = is_anchored_sub
                     || matches!(
                         what,
-                        What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Clips | What::Mail
+                        What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Clips | What::Mail | What::Weather
                     );
                 if let Some(owner) = prev_owner.filter(|_| is_same_island_sub) {
                     if is_anchored_sub {
@@ -3275,6 +3287,14 @@ impl App {
                     self.st.disk_loading = true;
                     jobs::disk_scan_all(&self.link, false);
                 }
+            }
+            What::Tasks => {
+                self.st.tasks_mgr.ctx_menu = None;
+                self.refresh_tasks_snapshot();
+                if self.st.startup_apps.is_empty() {
+                    self.st.startup_apps = os::startup::list();
+                }
+                self.after(Tick::Tasks, 1000);
             }
             What::Voice => {
                 self.st.voice.error = None;
@@ -3516,6 +3536,16 @@ impl App {
         }
         self.cancel(Tick::VoiceMeters);
         self.cancel(Tick::DiskReveal);
+        self.cancel(Tick::Tasks);
+        if p.what == What::Tasks {
+            self.tasks_sampler = None;
+            self.st.tasks_mgr.snapshot = None;
+            self.st.tasks_mgr.ctx_menu = None;
+            self.st.drafts.remove(&Field::TasksSearch);
+        }
+        if p.what == What::Weather {
+            self.st.weather_menu = false;
+        }
         self.shown.dragging_panel = false;
         // Graceful dwell window after closing any panel so auto-hide NEVER collapses the bar instantly!
         self.grace_until = Some((p.monitor, Instant::now() + Duration::from_millis(850)));
@@ -4801,10 +4831,47 @@ impl App {
             } else {
                 m.snippet.trim().to_string()
             };
+            let acct_low = m.account.trim().to_ascii_lowercase();
+            let prov = self
+                .st
+                .cfg
+                .mail
+                .accounts
+                .iter()
+                .find(|a| a.email.trim().eq_ignore_ascii_case(&acct_low))
+                .map(|a| {
+                    let p = a.provider.trim().to_ascii_lowercase();
+                    let h = a.imap_host.trim().to_ascii_lowercase();
+                    if p.contains("gmail") || p.contains("google") {
+                        os::mail::Provider::Gmail
+                    } else if p.contains("outlook") || p.contains("microsoft") || p.contains("hotmail") {
+                        os::mail::Provider::Outlook
+                    } else if p.contains("proton") || h.contains("127.0.0.1") || h.contains("localhost") {
+                        os::mail::Provider::Proton
+                    } else if p.contains("yahoo") {
+                        os::mail::Provider::Yahoo
+                    } else if p.contains("icloud") || p.contains("apple") {
+                        os::mail::Provider::ICloud
+                    } else if p.contains("fastmail") {
+                        os::mail::Provider::Fastmail
+                    } else {
+                        os::mail::Provider::infer(&acct_low)
+                    }
+                })
+                .unwrap_or_else(|| os::mail::Provider::infer(&acct_low));
+            let (app_name, slug) = match prov {
+                os::mail::Provider::Gmail => ("Gmail", "gmail"),
+                os::mail::Provider::Outlook => ("Outlook", "outlook"),
+                os::mail::Provider::Proton => ("Proton Mail", "proton"),
+                os::mail::Provider::Yahoo => ("Yahoo Mail", "yahoo"),
+                os::mail::Provider::ICloud => ("iCloud Mail", "icloud"),
+                os::mail::Provider::Fastmail => ("Fastmail", "fastmail"),
+                os::mail::Provider::Custom => ("Mail", "imap"),
+            };
             let note = notify::Note {
                 id: nid,
-                app: "Mail".into(),
-                aumid: format!("lumo:mail:{}:{}", m.account.trim().to_ascii_lowercase(), m.uid),
+                app: app_name.into(),
+                aumid: format!("lumo:mail:{slug}:{acct_low}:{}", m.uid),
                 title,
                 body,
                 at: if m.at > 0 { m.at } else { util::now() },
@@ -5522,6 +5589,14 @@ impl App {
             self.stop_voice_engine();
             self.start_voice_engine();
         }
+    }
+
+    /// Lazy single-shot sample for the built-in Task Manager (0 threads & 0 bytes when closed!).
+    pub fn refresh_tasks_snapshot(&mut self) {
+        let include_svc = self.st.tasks_mgr.tab == TaskTab::Services;
+        let sampler = self.tasks_sampler.get_or_insert_with(os::taskmgr::TaskMgrSampler::new);
+        self.st.tasks_mgr.snapshot = Some(sampler.sample(include_svc));
+        self.dirty |= topic::VIEW;
     }
 
     /// Push live DSP/bus/gain parameters lock-free into a running `VoiceEngine` (zero glitches mid-call!).
