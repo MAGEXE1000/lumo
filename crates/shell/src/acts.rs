@@ -1220,11 +1220,7 @@ impl App {
                 });
             }
             Act::OpenTaskManager => {
-                self.expect();
-                self.close(false);
-                util::thread("taskmgr", || {
-                    let _ = startup::open_task_manager();
-                });
+                self.open(What::Tasks, Some(at.monitor), None);
             }
             Act::SpaceRun(idx) => self.run_space(idx, at.monitor),
             Act::SpaceEnd => self.end_space(),
@@ -2939,9 +2935,33 @@ impl App {
                 self.dirty |= topic::VIEW | topic::CLOCK;
             }
             Act::TasksOpenTab(tab) => {
-                self.st.tasks_mgr.tab = tab;
-                self.st.tasks_mgr.ctx_menu = None;
-                self.dirty |= topic::VIEW;
+                if self.st.tasks_mgr.tab != tab {
+                    let ord = |t| match t {
+                        TaskTab::Processes => 0,
+                        TaskTab::Performance => 1,
+                        TaskTab::Startup => 2,
+                        TaskTab::Details => 3,
+                        TaskTab::Services => 4,
+                    };
+                    self.st.page_swipe_dir = if ord(tab) > ord(self.st.tasks_mgr.tab) { 1 } else { -1 };
+                    self.st.tasks_mgr.tab = tab;
+                    self.st.tasks_mgr.ctx_menu = None;
+                    match tab {
+                        TaskTab::Startup => {
+                            self.cancel(Tick::Tasks);
+                            if self.st.startup_apps.is_empty() {
+                                self.st.startup_apps = startup::list();
+                            }
+                        }
+                        TaskTab::Services => {
+                            self.refresh_tasks_snapshot();
+                            self.after(Tick::Tasks, 4000);
+                        }
+                        TaskTab::Performance => self.after(Tick::Tasks, 1000),
+                        TaskTab::Processes | TaskTab::Details => self.after(Tick::Tasks, 1800),
+                    }
+                    self.dirty |= topic::VIEW;
+                }
             }
             Act::TasksSelectPerf(kind) => {
                 self.st.tasks_mgr.perf_kind = kind;

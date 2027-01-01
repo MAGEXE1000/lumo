@@ -528,8 +528,8 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "tasks" | "tasks-perf" => {
             let mut s = os::taskmgr::TaskMgrSampler::new();
-            let _ = s.sample(false);
-            let snap = s.sample(true);
+            let _ = s.sample(false, false);
+            let snap = s.sample(true, false);
             st.tasks_mgr.tab = if name == "tasks-perf" { TaskTab::Performance } else { TaskTab::Processes };
             if let Some(first) = snap.groups.first() {
                 st.tasks_mgr.selected_group = Some(first.key.clone());
@@ -1026,6 +1026,37 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "sound" => What::Quick(Quick::Sound),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
+        "weather-night" => {
+            if let Some(w) = st.weather.as_mut() {
+                w.sky = lumo_core::feeds::Sky::Clear;
+                w.day = false;
+                w.temp = 18.0;
+                w.feels = 17.0;
+                w.wind = 10.0;
+                w.humidity = 65.0;
+                if w.days.len() >= 4 {
+                    w.days[0] = (w.days[0].0, 9.0, 25.0, lumo_core::feeds::Sky::Clear);
+                    w.days[1] = (w.days[1].0, 11.0, 25.0, lumo_core::feeds::Sky::Cloudy);
+                    w.days[2] = (w.days[2].0, 15.0, 25.0, lumo_core::feeds::Sky::Cloudy);
+                    w.days[3] = (w.days[3].0, 15.0, 27.0, lumo_core::feeds::Sky::Clear);
+                }
+            }
+            if let Some(cw) = st.current_weather.as_mut() {
+                cw.town = "García".into();
+                cw.sky = lumo_core::feeds::Sky::Clear;
+                cw.day = false;
+                cw.full.temp = 18.0;
+                cw.full.feels = 17.0;
+                cw.full.wind = 10.0;
+            }
+            st.cfg.weather.town = Some(lumo_core::feeds::Town {
+                name: "García".into(),
+                region: "Nuevo León".into(),
+                lat: 25.81,
+                lon: -100.59,
+            });
+            What::Weather
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-bar" => What::Menu(Menu::Bar),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),

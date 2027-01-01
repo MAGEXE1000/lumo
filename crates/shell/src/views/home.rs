@@ -1791,7 +1791,7 @@ fn draw_music_mini(ui: &mut Ui) {
 /// Focus hero card, Clock/Calendar/Reminders 3-tile row, Notes & Habits cards,
 /// and a quiet grouped list (`Calculator & Convert`, `Voice Mixer`, `Passwords`, `Accounts`, `Spaces`).
 pub fn tools_size(_st: &State, ctx: Ctx) -> (f32, f32) {
-    (412.0_f32.min(ctx.w - 24.0), 661.0_f32.min(ctx.h - 24.0))
+    (412.0_f32.min(ctx.w - 24.0), 618.0_f32.min(ctx.h - 24.0))
 }
 
 pub fn draw_tools(ui: &mut Ui) {
@@ -1981,10 +1981,9 @@ pub fn draw_tools(ui: &mut Ui) {
         lumo_core::i18n::plural(st.cfg.spaces.items.len() as u64, "space", "spaces")
     };
 
-    let rows: [(char, Color, &str, String, Color, Act); 6] = [
+    let rows: [(char, Color, &str, String, Color, Act); 5] = [
         (g::CALC, c.dim, tr("Calculator & Convert"), calc_hint, c.dim, Act::Open(What::Calc)),
         (g::VOICE_MIXER, if voice_on { voice_green } else { c.dim }, tr("Voice Mixer"), voice_hint, c.dim, Act::OpenVoice),
-        (g::ACTIVITY, c.dim, tr("Task Manager"), tr("Processes & performance").to_string(), c.dim, Act::Open(What::Tasks)),
         (g::KEY_ICON, c.dim, tr("Passwords"), vault_hint, c.dim, Act::OpenVault),
         (g::USER_PLUS, c.dim, tr("Accounts"), accts_hint, c.dim, Act::OpenAccounts(AccountsTab::Ai)),
         (g::SPACES, c.dim, tr("Spaces"), spaces_hint, c.dim, Act::Open(What::Spaces)),

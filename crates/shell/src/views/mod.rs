@@ -157,7 +157,7 @@ pub fn topics(w: &What) -> u32 {
         What::Update | What::Changelog => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
-        What::Weather => WEATHER,
+        What::Weather => WEATHER | VIEW,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::BarGroup(_) => APPS | ICONS | VIEW | EDIT,
         What::Carried(_) => APPS | ICONS,
@@ -296,7 +296,7 @@ pub fn key(st: &State, w: &What) -> Key {
         ),
         // Keep `shell` constant so Inspecting -> Plan -> Running -> Done morphs smoothly in place!
         What::Uninstall => ("uninstall".into(), String::new()),
-        What::Tasks => (format!("tasks:{:?}:{:?}:{}", st.tasks_mgr.tab, st.tasks_mgr.perf_kind, st.tasks_mgr.simple_view), st.draft(Field::TasksSearch).to_lowercase()),
+        What::Tasks => ("tasks".into(), format!("{:?}", st.tasks_mgr.tab)),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Changelog => ("changelog".into(), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}:{}", st.draft(Field::SettingsSearch).trim().to_lowercase())),

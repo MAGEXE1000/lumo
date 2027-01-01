@@ -115,8 +115,10 @@ pub enum Tick {
     BtBattery,
     /// Periodic background IMAP Mail poll (every 40s when any mail account is configured, even with Mail closed).
     MailPoll,
-    /// Lazy 1s Task Manager snapshot refresh ONLY while `What::Tasks` is open (0% idle CPU/RAM).
+    /// Lazy Task Manager snapshot refresh ONLY while `What::Tasks` is open (0% idle CPU/RAM).
     Tasks,
+    /// Lightweight ~30 FPS atmospheric weather animation tick ONLY while `What::Weather` is open.
+    WeatherAnim,
 }
 
 struct TrayMenu {
@@ -1283,8 +1285,21 @@ impl App {
             }
             Tick::Tasks => {
                 if matches!(self.panel(), Some(What::Tasks)) {
+                    let ms = match self.st.tasks_mgr.tab {
+                        TaskTab::Performance => 1000,
+                        TaskTab::Processes | TaskTab::Details => 1800,
+                        TaskTab::Services => 4000,
+                        TaskTab::Startup => return,
+                    };
                     self.refresh_tasks_snapshot();
-                    self.after(Tick::Tasks, 1000);
+                    self.after(Tick::Tasks, ms);
+                }
+            }
+            Tick::WeatherAnim => {
+                if matches!(self.panel(), Some(What::Weather)) && !self.motion.reduced {
+                    self.st.weather_anim_t = (self.st.weather_anim_t + 0.033) % 600.0;
+                    self.dirty |= topic::WEATHER;
+                    self.later(Tick::WeatherAnim, 33);
                 }
             }
         }
@@ -3254,6 +3269,14 @@ impl App {
             }
             What::Call => {}
             What::Weather => {
+                self.st.weather_anim_t = 0.0;
+                if self.motion.reduced {
+                    self.st.weather_reveal.set(1.0);
+                } else {
+                    self.st.weather_reveal.set(0.0);
+                    self.st.weather_reveal.go(Instant::now(), 1.0, Some(lumo_motion::Spring::new(11.0, 0.86)));
+                    self.later(Tick::WeatherAnim, 33);
+                }
                 if self.st.current_weather.is_none() || self.st.weather.is_none() {
                     jobs::weather(&self.link, self.st.cfg.weather.town.as_ref());
                 }
@@ -3294,7 +3317,15 @@ impl App {
                 if self.st.startup_apps.is_empty() {
                     self.st.startup_apps = os::startup::list();
                 }
-                self.after(Tick::Tasks, 1000);
+                let ms = match self.st.tasks_mgr.tab {
+                    TaskTab::Performance => 1000,
+                    TaskTab::Processes | TaskTab::Details => 1800,
+                    TaskTab::Services => 4000,
+                    TaskTab::Startup => 0,
+                };
+                if ms > 0 {
+                    self.after(Tick::Tasks, ms);
+                }
             }
             What::Voice => {
                 self.st.voice.error = None;
@@ -3537,14 +3568,33 @@ impl App {
         self.cancel(Tick::VoiceMeters);
         self.cancel(Tick::DiskReveal);
         self.cancel(Tick::Tasks);
+        self.cancel(Tick::WeatherAnim);
         if p.what == What::Tasks {
             self.tasks_sampler = None;
             self.st.tasks_mgr.snapshot = None;
             self.st.tasks_mgr.ctx_menu = None;
             self.st.drafts.remove(&Field::TasksSearch);
+            // Evict transient task-process icons so RAM drops immediately back under baseline!
+            let keep: HashSet<String> = self
+                .st
+                .tasks
+                .iter()
+                .map(|t| t.id.clone())
+                .chain(self.st.apps.iter().map(|a| a.id.clone()))
+                .collect();
+            self.st.icons.borrow_mut().retain(|k, _| {
+                keep.contains(k)
+                    || k.starts_with(crate::icons::MAIL_BRAND)
+                    || k.starts_with(crate::icons::BRAND)
+                    || k.starts_with(crate::icons::WALL_PRESET)
+                    || k.starts_with(crate::icons::FACE)
+            });
+            self.gfx.shared.trim();
+            os::util::trim_memory();
         }
         if p.what == What::Weather {
             self.st.weather_menu = false;
+            self.st.weather_reveal.set(1.0);
         }
         self.shown.dragging_panel = false;
         // Graceful dwell window after closing any panel so auto-hide NEVER collapses the bar instantly!
@@ -5594,8 +5644,9 @@ impl App {
     /// Lazy single-shot sample for the built-in Task Manager (0 threads & 0 bytes when closed!).
     pub fn refresh_tasks_snapshot(&mut self) {
         let include_svc = self.st.tasks_mgr.tab == TaskTab::Services;
+        let need_ports = self.st.draft(Field::TasksSearch).contains(':');
         let sampler = self.tasks_sampler.get_or_insert_with(os::taskmgr::TaskMgrSampler::new);
-        self.st.tasks_mgr.snapshot = Some(sampler.sample(include_svc));
+        self.st.tasks_mgr.snapshot = Some(sampler.sample(include_svc, need_ports));
         self.dirty |= topic::VIEW;
     }
 

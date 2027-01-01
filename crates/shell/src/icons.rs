@@ -127,37 +127,30 @@ pub fn render_mail_brand(slug: &str) -> Pixels {
                     let u = ((ox * SS + sx) as f32 + 0.5) / HI as f32;
                     let v = ((oy * SS + sy) as f32 + 0.5) / HI as f32;
                     let mut p = [0.0f32; 4];
+                    if s == "gmail" {
+                        // Iconic 4-color Google Gmail `M` ONLY — 100% transparent background!
+                        let bl = sd_round_box(u, v, 0.175, 0.56, 0.088, 0.255, 0.042);
+                        over(&mut p, rgb(0x4285F4), cov(bl, 0.008));
+                        let gr = sd_round_box(u, v, 0.825, 0.56, 0.088, 0.255, 0.042);
+                        over(&mut p, rgb(0x34A853), cov(gr, 0.008));
+                        let r1 = sd_seg(u, v, 0.175, 0.305, 0.50, 0.565) - 0.088;
+                        let r2 = sd_seg(u, v, 0.50, 0.565, 0.825, 0.305) - 0.088;
+                        over(&mut p, rgb(0xEA4335), cov(r1.min(r2), 0.008));
+                        let cl = sd_circle(u, v, 0.175, 0.305, 0.088);
+                        over(&mut p, rgb(0xC5221F), cov(cl, 0.008));
+                        let yl = sd_circle(u, v, 0.825, 0.305, 0.088);
+                        over(&mut p, rgb(0xFBBC04), cov(yl, 0.008));
+                        for k in 0..4 {
+                            acc[k] += p[k];
+                        }
+                        continue;
+                    }
                     let card = sd_round_box(u, v, 0.5, 0.5, 0.46, 0.46, 0.21);
                     let card_a = cov(card, 0.008);
                     if card_a <= 0.0 {
                         continue;
                     }
                     match s.as_str() {
-                        "gmail" => {
-                            // Clean white rounded squircle + authentic 4-color Google M!
-                            over(&mut p, rgb(0xFFFFFF), 1.0);
-                            // Blue left pillar
-                            let bl = sd_round_box(u, v, 0.235, 0.54, 0.068, 0.215, 0.032);
-                            over(&mut p, rgb(0x4285F4), cov(bl, 0.008));
-                            // Green right pillar
-                            let gr = sd_round_box(u, v, 0.765, 0.54, 0.068, 0.215, 0.032);
-                            over(&mut p, rgb(0x34A853), cov(gr, 0.008));
-                            // Red V center strokes
-                            let r1 = sd_seg(u, v, 0.235, 0.34, 0.50, 0.55) - 0.068;
-                            let r2 = sd_seg(u, v, 0.50, 0.55, 0.765, 0.34) - 0.068;
-                            over(&mut p, rgb(0xEA4335), cov(r1.min(r2), 0.008));
-                            // Crimson left shoulder cap
-                            let cl = sd_circle(u, v, 0.235, 0.34, 0.068);
-                            over(&mut p, rgb(0xC5221F), cov(cl, 0.008));
-                            // Yellow right shoulder cap
-                            let yl = sd_circle(u, v, 0.765, 0.34, 0.068);
-                            over(&mut p, rgb(0xFBBC04), cov(yl, 0.008));
-                            // Crisp subtle outer bevel so white squircle reads cleanly on light themes too
-                            let ring = (card.abs() - 0.006).max(0.0);
-                            if card > -0.022 {
-                                over(&mut p, rgb(0xD8DCE3), cov(ring, 0.008) * 0.55);
-                            }
-                        }
                         "outlook" => {
                             let base = [0.0, 0.47 - v * 0.14, 0.83 - v * 0.18];
                             over(&mut p, base, 1.0);
@@ -259,11 +252,19 @@ mod tests {
             let px = render_mail_brand(slug);
             assert_eq!((px.w, px.h), (128, 128));
             assert_eq!(px.bgra.len(), 128 * 128 * 4);
-            // Center pixel must be fully opaque!
-            let c = (64 * 128 + 64) * 4;
-            assert!(px.bgra[c + 3] > 240, "{slug} center alpha should be opaque");
-            // Top-left corner outside squircle must be transparent!
+            // Top-left corner must be transparent on every icon!
             assert_eq!(px.bgra[3], 0, "{slug} corner should be transparent");
+            if slug == "gmail" {
+                // Gmail M has NO white background box: top-center V-gap is transparent, V-valley is opaque red!
+                let gap = (16 * 128 + 64) * 4;
+                assert_eq!(px.bgra[gap + 3], 0, "gmail top-center gap must be transparent");
+                let valley = (72 * 128 + 64) * 4;
+                assert!(px.bgra[valley + 3] > 200, "gmail V-valley should be opaque");
+            } else {
+                // Center pixel must be fully opaque on card-backed icons!
+                let c = (64 * 128 + 64) * 4;
+                assert!(px.bgra[c + 3] > 240, "{slug} center alpha should be opaque");
+            }
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for &b in &px.bgra {
                 h ^= u64::from(b);

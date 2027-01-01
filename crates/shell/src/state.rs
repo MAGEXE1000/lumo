@@ -1991,6 +1991,10 @@ pub struct State {
     pub voice_ptt_active: bool,
     /// True when the `•••` quick-options drawer is open inside `What::Weather`.
     pub weather_menu: bool,
+    /// Continuous animation clock (seconds) while `What::Weather` is open (0% idle CPU when closed).
+    pub weather_anim_t: f32,
+    /// Smooth upward bar-reveal spring (`0.0 -> 1.0`) when `What::Weather` opens.
+    pub weather_reveal: lumo_motion::Animated,
     /// Built-in lazy native Task Manager UI & cached snapshot state.
     pub tasks_mgr: TaskMgrState,
     /// Preserved owning island for in-place same-island subpanel navigation (`Vault`, `Accounts`, `Shelf`, `Voice`).
@@ -2308,6 +2312,8 @@ impl State {
             voice_ptt_capturing: false,
             voice_ptt_active: false,
             weather_menu: false,
+            weather_anim_t: 0.0,
+            weather_reveal: lumo_motion::Animated::new(1.0),
             tasks_mgr: TaskMgrState::default(),
             panel_anchor: None,
             panel_back: Vec::new(),

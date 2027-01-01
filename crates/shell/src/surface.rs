@@ -282,10 +282,13 @@ impl Body {
     }
     fn strip_range(&self, k: f32) -> (i32, i32) {
         let tile = tile(k);
-        let pos = self.scroll_pos();
+        let cur = self.scroll.value(Instant::now());
+        let tgt = self.scroll.target();
+        let lo_pos = cur.min(tgt);
+        let hi_pos = cur.max(tgt);
         let last = self.last_strip(k);
+        let (lo, hi) = (lo_pos - tile, hi_pos + self.area.h + tile);
         if !self.cuts.is_empty() {
-            let (lo, hi) = (pos - tile * 0.5, pos + self.area.h + tile * 0.5);
             let mut from = None;
             let mut to = 0;
             for i in 0..=last {
@@ -300,8 +303,8 @@ impl Body {
             let from = from.unwrap_or(last);
             return (from, to.max(from));
         }
-        let from = (((pos - tile * 0.5) / tile).floor() as i32).clamp(0, last);
-        let to = (((pos + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let from = ((lo / tile).floor() as i32).clamp(0, last);
+        let to = ((hi / tile).floor() as i32).clamp(0, last);
         (from, to)
     }
     /// Update scroll viewport/content bounds IN PLACE across background data refreshes
@@ -340,7 +343,7 @@ impl Body {
         let kids = self.scroller.Children()?;
         let strip_kids = self.strips_host.Children()?;
         self.strips.retain(|i, l| {
-            let keep = (from - !again as i32..=to + !again as i32).contains(i);
+            let keep = (from - 1..=to + 1).contains(i);
             if !keep {
                 let _ = strip_kids.Remove(&l.visual);
                 l.release();

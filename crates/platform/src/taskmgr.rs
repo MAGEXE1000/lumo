@@ -210,6 +210,8 @@ pub struct TaskMgrSnapshot {
 pub struct TaskMgrSampler {
     sys_cpu: (u64, u64),
     prev_proc: HashMap<u32, (u64, u64, u64, Instant)>,
+    /// Per-PID immutable metadata cache (`(created_ft, exe, aumid, priority)`) to avoid repeated kernel queries!
+    pid_meta: HashMap<u32, (u64, String, String, ProcPriority)>,
     prev_net: Option<(u64, Instant)>,
     last_services: Option<(Instant, Vec<ServiceRow>)>,
     meta_cache: HashMap<String, (String, String)>,
@@ -257,8 +259,8 @@ impl TaskMgrSampler {
         }
     }
 
-    /// Collect one fresh Task Manager snapshot (intended for a background worker thread).
-    pub fn sample(&mut self, include_services: bool) -> TaskMgrSnapshot {
+    /// Collect one fresh Task Manager snapshot (intended to run strictly on-demand while `What::Tasks` is open).
+    pub fn sample(&mut self, include_services: bool, need_ports: bool) -> TaskMgrSnapshot {
         let now = Instant::now();
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.sys_cpu.0), total.saturating_sub(self.sys_cpu.1));
@@ -291,7 +293,7 @@ impl TaskMgrSampler {
         let net_pct = ((net_bps as f64 / 12_500_000.0) * 100.0).clamp(0.0, 100.0) as f32;
 
         let visible_pids = visible_window_pids();
-        let ports_map = local_ports_by_pid();
+        let ports_map = if need_ports { local_ports_by_pid() } else { HashMap::new() };
 
         let mut by_group: HashMap<String, ProcessGroup> = HashMap::new();
         let mut next_prev: HashMap<u32, (u64, u64, u64, Instant)> = HashMap::with_capacity(self.prev_proc.len());
@@ -332,17 +334,40 @@ impl TaskMgrSampler {
                                 }
                             }
                             next_prev.insert(pid, (created, used, io_bytes, now));
-                            let mut len = proc_buf.len() as u32;
-                            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(proc_buf.as_mut_ptr()), &mut len).is_ok() {
-                                exe = String::from_utf16_lossy(&proc_buf[..len as usize]);
-                            }
-                            let pc = GetPriorityClass(h);
-                            if pc != 0 {
-                                priority = ProcPriority::from_class(pc);
-                            }
-                            let mut al = aumid_buf.len() as u32;
-                            if GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok() {
-                                aumid = String::from_utf16_lossy(&aumid_buf[..(al as usize).saturating_sub(1)]);
+                            if let Some((c_ft, c_exe, c_aumid, c_pri)) = self.pid_meta.get(&pid) {
+                                if *c_ft == created {
+                                    exe = c_exe.clone();
+                                    aumid = c_aumid.clone();
+                                    priority = *c_pri;
+                                } else {
+                                    let mut len = proc_buf.len() as u32;
+                                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(proc_buf.as_mut_ptr()), &mut len).is_ok() {
+                                        exe = String::from_utf16_lossy(&proc_buf[..len as usize]);
+                                    }
+                                    let pc = GetPriorityClass(h);
+                                    if pc != 0 {
+                                        priority = ProcPriority::from_class(pc);
+                                    }
+                                    let mut al = aumid_buf.len() as u32;
+                                    if GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok() {
+                                        aumid = String::from_utf16_lossy(&aumid_buf[..(al as usize).saturating_sub(1)]);
+                                    }
+                                    self.pid_meta.insert(pid, (created, exe.clone(), aumid.clone(), priority));
+                                }
+                            } else {
+                                let mut len = proc_buf.len() as u32;
+                                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(proc_buf.as_mut_ptr()), &mut len).is_ok() {
+                                    exe = String::from_utf16_lossy(&proc_buf[..len as usize]);
+                                }
+                                let pc = GetPriorityClass(h);
+                                if pc != 0 {
+                                    priority = ProcPriority::from_class(pc);
+                                }
+                                let mut al = aumid_buf.len() as u32;
+                                if GetApplicationUserModelId(h, &mut al, Some(PWSTR(aumid_buf.as_mut_ptr()))).is_ok() {
+                                    aumid = String::from_utf16_lossy(&aumid_buf[..(al as usize).saturating_sub(1)]);
+                                }
+                                self.pid_meta.insert(pid, (created, exe.clone(), aumid.clone(), priority));
                             }
                             let _ = CloseHandle(h);
                         }
@@ -400,6 +425,7 @@ impl TaskMgrSampler {
                 let _ = CloseHandle(snap);
             }
         }
+        self.pid_meta.retain(|pid, _| next_prev.contains_key(pid));
         self.prev_proc = next_prev;
 
         let mut groups: Vec<ProcessGroup> = by_group.into_values().collect();
@@ -429,8 +455,8 @@ impl TaskMgrSampler {
             .map(|g| (g.name.clone(), g.icon_key.clone(), g.cpu_pct))
             .collect();
 
-        let services = if include_services || self.last_services.is_none() {
-            let need = self.last_services.as_ref().is_none_or(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_secs(3));
+        let services = if include_services {
+            let need = self.last_services.as_ref().is_none_or(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_secs(5));
             if need {
                 let s = enumerate_services();
                 self.last_services = Some((now, s.clone()));
@@ -439,7 +465,7 @@ impl TaskMgrSampler {
                 self.last_services.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
             }
         } else {
-            self.last_services.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
+            Vec::new()
         };
 
         let uptime_secs = unsafe { GetTickCount64() / 1000 };
@@ -829,7 +855,7 @@ mod tests {
     #[test]
     fn sampler_reads_live_processes_perf_and_services_cleanly() {
         let mut s = TaskMgrSampler::new();
-        let snap = s.sample(true);
+        let snap = s.sample(true, false);
         assert!(!snap.groups.is_empty(), "should discover running processes");
         assert!(snap.perf.mem_total > 0);
         assert!(snap.perf.processes > 0);

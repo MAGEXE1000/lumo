@@ -229,30 +229,14 @@ pub fn draw(ui: &mut Ui) {
 
     let mut body_area = content.inset(12.0, 8.0);
     match st.tasks_mgr.tab {
-        TaskTab::Processes => {
-            draw_process_headers(ui, body_area.cut_top(42.0));
-            ui.section_break(body_area.y + 2.0);
-            ui.out.body = Some((body_area, body_height(st).max(body_area.h)));
-        }
-        TaskTab::Performance => {
-            if let Some(snap) = &st.tasks_mgr.snapshot {
-                draw_performance(ui, body_area, &snap.perf);
-            } else {
-                ui.empty(body_area, g::ACTIVITY, tr("Loading…"), "");
-            }
-        }
-        TaskTab::Startup => {
-            ui.out.body = Some((body_area, body_height(st).max(body_area.h)));
-        }
-        TaskTab::Details => {
-            draw_detail_headers(ui, body_area.cut_top(30.0));
-            ui.out.body = Some((body_area, body_height(st).max(body_area.h)));
-        }
-        TaskTab::Services => {
-            draw_service_headers(ui, body_area.cut_top(30.0));
-            ui.out.body = Some((body_area, body_height(st).max(body_area.h)));
-        }
+        TaskTab::Processes => draw_process_headers(ui, body_area.cut_top(42.0)),
+        TaskTab::Details => draw_detail_headers(ui, body_area.cut_top(30.0)),
+        TaskTab::Services => draw_service_headers(ui, body_area.cut_top(30.0)),
+        TaskTab::Performance | TaskTab::Startup => {}
     }
+    // Always mount `ui.out.body` on ALL 5 tabs so switching tabs plays the GPU morph/swipe transition
+    // with ZERO full-window reload while the rail, gliding pill, search bar, and End task stay rock solid!
+    ui.out.body = Some((body_area, body_height(st).max(body_area.h)));
 
     // Floating right-click obsidian action menu (matching Image 2 panel 4!)
     if let Some(menu) = st.tasks_mgr.ctx_menu.clone() {
@@ -367,8 +351,34 @@ pub fn body(ui: &mut Ui) {
         TaskTab::Startup => body_startup(ui),
         TaskTab::Details => body_details(ui),
         TaskTab::Services => body_services(ui),
-        TaskTab::Performance => {}
+        TaskTab::Performance => {
+            let a = ui.p.area();
+            if let Some(snap) = &st.tasks_mgr.snapshot {
+                draw_performance(ui, a, &snap.perf);
+            } else {
+                ui.empty(a, g::ACTIVITY, tr("Loading…"), "");
+            }
+        }
     }
+}
+
+fn is_system_daemon(exe: &str) -> bool {
+    let low = exe.to_ascii_lowercase();
+    if !low.contains("\\windows\\system32\\") && !low.contains("\\windows\\syswow64\\") {
+        return false;
+    }
+    low.ends_with("svchost.exe")
+        || low.ends_with("conhost.exe")
+        || low.ends_with("dllhost.exe")
+        || low.ends_with("csrss.exe")
+        || low.ends_with("runtimebroker.exe")
+        || low.ends_with("sihost.exe")
+        || low.ends_with("taskhostw.exe")
+        || low.ends_with("lsass.exe")
+        || low.ends_with("wininit.exe")
+        || low.ends_with("services.exe")
+        || low.ends_with("dwm.exe")
+        || low.ends_with("fontdrvhost.exe")
 }
 
 fn body_processes(ui: &mut Ui) {
@@ -389,56 +399,70 @@ fn body_processes(ui: &mut Ui) {
             continue;
         }
         let hdr = a.cut_top(26.0);
-        let lbl = format!("{title}  {}", list.len());
-        ui.text(&lbl, hdr.inset(8.0, 0.0), 11.6, 700, c.dim);
+        if ui.p.sees(hdr) {
+            let lbl = format!("{title}  {}", list.len());
+            ui.text(&lbl, hdr.inset(8.0, 0.0), 11.6, 700, c.dim);
+        }
         for g in list {
             let row = a.cut_top(GROUP_ROW_H);
-            let sel = st.tasks_mgr.selected_group.as_deref() == Some(g.key.as_str());
             let exp = g.children.len() > 1 && st.tasks_mgr.expanded.contains(&g.key);
-            if sel {
-                ui.p.fill(row, 8.0, c.raised);
-            }
-            let mut r = rect(row.x, row.y, row.w - 4.0, row.h);
-            ui.right(&format!("{:.0}%", g.gpu_pct), r.cut_right(60.0).inset(0.0, 0.0), 11.8, 500, c.faint);
-            ui.right(&format_bps(g.disk_bps), r.cut_right(78.0), 11.6, 500, if g.disk_bps > 100_000 { c.text } else { c.faint });
-            ui.right(&format_mb(g.mem_bytes), r.cut_right(88.0), 11.8, 600, c.text);
-            ui.right(&format!("{:.1}%", g.cpu_pct), r.cut_right(68.0), 11.8, 600, if g.cpu_pct >= 15.0 { c.warn } else { c.dim });
+            if ui.p.sees(row) {
+                let sel = st.tasks_mgr.selected_group.as_deref() == Some(g.key.as_str());
+                if sel {
+                    ui.p.fill(row, 8.0, c.raised);
+                } else if g.cpu_pct >= 18.0 {
+                    ui.p.fill(row, 8.0, c.warn.alpha(0.08));
+                }
+                let mut r = rect(row.x, row.y, row.w - 4.0, row.h);
+                ui.right(&format!("{:.0}%", g.gpu_pct), r.cut_right(60.0), 11.8, 500, c.faint);
+                ui.right(&format_bps(g.disk_bps), r.cut_right(78.0), 11.6, 500, if g.disk_bps > 100_000 { c.text } else { c.faint });
+                ui.right(&format_mb(g.mem_bytes), r.cut_right(88.0), 11.8, 600, c.text);
+                ui.right(&format!("{:.1}%", g.cpu_pct), r.cut_right(68.0), 11.8, 600, if g.cpu_pct >= 15.0 { c.warn } else { c.dim });
 
-            let chev = r.cut_left(20.0);
-            if g.children.len() > 1 {
-                ui.p.icon(if exp { g::DOWN } else { g::RIGHT }, chev, 11.5, c.faint);
-                ui.spot(chev, &g.name, 6.0, Act::TasksToggleGroup(g.key.clone()));
-            }
-            let icon_r = r.cut_left(26.0).center(20.0, 20.0);
-            if let Some(bmp) = (!g.icon_key.is_empty()).then(|| st.icon(&g.icon_key)).flatten() {
-                ui.p.image_fit(&bmp, icon_r, 1.0);
-            } else {
-                ui.p.icon(g::APPS, icon_r, 15.0, c.faint);
-            }
-            r.cut_left(6.0);
-            let title_s = if g.children.len() > 1 { format!("{}  {}", g.name, g.children.len()) } else { g.name.clone() };
-            ui.text(&fit_line(ui, &title_s, r.w - 6.0, 12.6, 600), r, 12.6, 600, c.text);
+                let chev = r.cut_left(20.0);
+                if g.children.len() > 1 {
+                    ui.p.icon(if exp { g::DOWN } else { g::RIGHT }, chev, 11.5, c.faint);
+                    ui.spot(chev, &g.name, 6.0, Act::TasksToggleGroup(g.key.clone()));
+                }
+                let icon_r = r.cut_left(26.0).center(20.0, 20.0);
+                let fetch_icon = g.is_app || !is_system_daemon(&g.exe);
+                if fetch_icon {
+                    if let Some(bmp) = (!g.icon_key.is_empty()).then(|| st.icon(&g.icon_key)).flatten() {
+                        ui.p.image_fit(&bmp, icon_r, 1.0);
+                    } else {
+                        ui.p.icon(g::APPS, icon_r, 15.0, c.faint);
+                    }
+                } else {
+                    ui.p.icon(g::SETTINGS, icon_r, 13.5, c.faint);
+                }
+                r.cut_left(6.0);
+                let title_s = if g.children.len() > 1 { format!("{}  {}", g.name, g.children.len()) } else { g.name.clone() };
+                ui.text(&fit_line(ui, &title_s, r.w - 6.0, 12.6, 600), r, 12.6, 600, c.text);
 
-            let primary_pid = g.children.first().map_or(0, |ch| ch.pid);
-            let eff = g.children.first().is_some_and(|ch| ch.efficiency);
-            let ctx = TaskCtxMenu {
-                x: row.cx(),
-                y: row.bottom(),
-                target: TaskCtxTarget::Group {
-                    key: g.key.clone(),
-                    name: g.name.clone(),
-                    exe: g.exe.clone(),
-                    pids: g.pids.clone(),
-                    primary_pid,
-                    efficiency: eff,
-                },
-            };
-            let sp = ui.spot(rect(row.x + 20.0, row.y, (row.w - 20.0).max(20.0), row.h), &g.name, 8.0, Act::TasksSelectGroup(g.key.clone()));
-            sp.alt = Act::TasksCtxMenu(Some(ctx));
+                let primary_pid = g.children.first().map_or(0, |ch| ch.pid);
+                let eff = g.children.first().is_some_and(|ch| ch.efficiency);
+                let ctx = TaskCtxMenu {
+                    x: row.cx(),
+                    y: row.bottom(),
+                    target: TaskCtxTarget::Group {
+                        key: g.key.clone(),
+                        name: g.name.clone(),
+                        exe: g.exe.clone(),
+                        pids: g.pids.clone(),
+                        primary_pid,
+                        efficiency: eff,
+                    },
+                };
+                let sp = ui.spot(rect(row.x + 20.0, row.y, (row.w - 20.0).max(20.0), row.h), &g.name, 8.0, Act::TasksSelectGroup(g.key.clone()));
+                sp.alt = Act::TasksCtxMenu(Some(ctx));
+            }
 
             if exp {
                 for ch in &g.children {
                     let crow = a.cut_top(CHILD_ROW_H);
+                    if !ui.p.sees(crow) {
+                        continue;
+                    }
                     let csel = st.tasks_mgr.selected_pid == Some(ch.pid);
                     if csel {
                         ui.p.fill(crow, 7.0, c.raised);
@@ -450,8 +474,10 @@ fn body_processes(ui: &mut Ui) {
                     ui.right(&format!("{:.1}%", ch.cpu_pct), cr.cut_right(68.0), 11.2, 500, c.dim);
                     cr.cut_left(38.0);
                     let ir = cr.cut_left(20.0).center(15.0, 15.0);
-                    if let Some(bmp) = (!ch.icon_key.is_empty()).then(|| st.icon(&ch.icon_key)).flatten() {
-                        ui.p.image_fit(&bmp, ir, 0.85);
+                    if g.is_app || !is_system_daemon(&ch.exe) {
+                        if let Some(bmp) = (!ch.icon_key.is_empty()).then(|| st.icon(&ch.icon_key)).flatten() {
+                            ui.p.image_fit(&bmp, ir, 0.85);
+                        }
                     }
                     cr.cut_left(6.0);
                     let lbl = format!("{}  {}", ch.name, ch.pid);
@@ -571,6 +597,9 @@ fn body_startup(ui: &mut Ui) {
     }
     for app in &st.startup_apps {
         let row = a.cut_top(STARTUP_ROW_H);
+        if !ui.p.sees(row) {
+            continue;
+        }
         let mut r = row.inset(8.0, 6.0);
         let tog = r.cut_right(42.0).center(40.0, 22.0);
         ui.p.toggle_switch(tog, app.enabled, &c, true);
@@ -594,6 +623,9 @@ fn body_details(ui: &mut Ui) {
     let Some(snap) = &st.tasks_mgr.snapshot else { return };
     for ch in filtered_details(st, snap) {
         let row = a.cut_top(CHILD_ROW_H);
+        if !ui.p.sees(row) {
+            continue;
+        }
         let sel = st.tasks_mgr.selected_pid == Some(ch.pid);
         if sel {
             ui.p.fill(row, 7.0, c.raised);
@@ -620,6 +652,9 @@ fn body_services(ui: &mut Ui) {
     let Some(snap) = &st.tasks_mgr.snapshot else { return };
     for s in filtered_services(st, snap) {
         let row = a.cut_top(SVC_ROW_H);
+        if !ui.p.sees(row) {
+            continue;
+        }
         let sel = st.tasks_mgr.selected_service.as_deref() == Some(s.name.as_str());
         if sel {
             ui.p.fill(row, 7.0, c.raised);
@@ -627,7 +662,10 @@ fn body_services(ui: &mut Ui) {
         let mut r = row;
         let st_cell = r.cut_right(104.0);
         let st_lbl = if s.running { tr("Running") } else { tr("Stopped") };
-        ui.right(st_lbl, st_cell.inset(6.0, 0.0), 11.2, 600, if s.running { c.good } else { c.faint });
+        let st_col = if s.running { c.good } else { c.faint };
+        let dot_x = st_cell.right() - ui.p.measure(st_lbl, 11.2, 600) - 14.0;
+        ui.p.circle(dot_x.max(st_cell.x + 8.0), st_cell.cy(), 3.2, st_col);
+        ui.right(st_lbl, st_cell.inset(6.0, 0.0), 11.2, 600, st_col);
         let pid_s = if s.pid > 0 { s.pid.to_string() } else { String::new() };
         ui.right(&pid_s, r.cut_right(68.0), 11.2, 500, c.faint);
         ui.text(&fit_line(ui, &s.name, 170.0, 12.0, 600), r.cut_left(180.0).inset(6.0, 0.0), 12.0, 600, c.text);

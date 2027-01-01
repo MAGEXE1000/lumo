@@ -1863,6 +1863,7 @@ impl App {
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => toggle(self, What::Notifications, false),
+            Key::TaskManager => toggle(self, What::Tasks, false),
             Key::Tray => {
                 self.open(What::Background, Some(self.here()), None);
                 self.focus_tray = true;
