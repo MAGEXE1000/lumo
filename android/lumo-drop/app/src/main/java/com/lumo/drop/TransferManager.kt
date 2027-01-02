@@ -3,6 +3,7 @@ package com.lumo.drop
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.content.res.AssetFileDescriptor
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
@@ -15,7 +16,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,12 +46,75 @@ data class TransferUiState(
     val id: Long = 0L
 )
 
-private data class TransferFileMeta(val name: String, val size: Long)
+private sealed interface QueuedItem {
+    data class FileItem(
+        val uri: Uri,
+        val name: String,
+        val size: Long,
+        var afd: AssetFileDescriptor?
+    ) : QueuedItem {
+        fun closeQuietly() {
+            afd?.let { runCatching { it.close() } }
+            afd = null
+        }
+    }
+
+    data class TextItem(val value: String) : QueuedItem
+}
+
+/**
+ * Bounded, non-closing wrapper around a retained `AssetFileDescriptor`'s `FileDescriptor`.
+ * Keeps the underlying descriptor open so a transient IO reset can rewind & retry once cleanly;
+ * the caller closes the `AssetFileDescriptor` explicitly once the item finishes or cancels.
+ */
+private class RetainedAfdInputStream(
+    private val afd: AssetFileDescriptor
+) : InputStream() {
+    private val fis = FileInputStream(afd.fileDescriptor)
+    private val declaredLen: Long = afd.declaredLength
+    private var remaining: Long = if (declaredLen >= 0L) declaredLen else Long.MAX_VALUE
+
+    init {
+        if (afd.startOffset > 0L) {
+            runCatching { fis.channel.position(afd.startOffset) }
+        } else {
+            runCatching { fis.channel.position(0L) }
+        }
+    }
+
+    override fun read(): Int {
+        if (remaining <= 0L) return -1
+        val b = fis.read()
+        if (b >= 0 && declaredLen >= 0L) remaining -= 1L
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val toRead = if (declaredLen >= 0L) minOf(len.toLong(), remaining).toInt() else len
+        if (toRead <= 0) return -1
+        val n = fis.read(b, off, toRead)
+        if (n > 0 && declaredLen >= 0L) remaining -= n.toLong()
+        return n
+    }
+
+    override fun close() {
+        // Intentionally do NOT close fis/afd here — TransferManager closes afd once finished.
+    }
+}
 
 object TransferManager {
+    private const val IN_FLIGHT_CAP = 0.98f
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(TransferUiState())
     val state: StateFlow<TransferUiState> = _state.asStateFlow()
+
+    private val queueLock = Any()
+    private val activeQueue = ArrayDeque<QueuedItem>()
+    private var totalQueuedCount = 0
+    private var totalQueuedKnownBytes = 0L
+    private var allQueuedSizesKnown = true
 
     private val cancelFlag = AtomicBoolean(false)
     private val activeSocket = AtomicReference<Socket?>(null)
@@ -61,12 +127,19 @@ object TransferManager {
         return s.id > 0L && (s.isActive || s.isSuccess || s.isError || s.isCanceled || s.isUnpaired || s.needsPairing)
     }
 
+    /**
+     * Starts a transfer, OR appends new items directly to the active transfer queue if one is
+     * already running (never cancels an in-flight transfer!).
+     * Opens & retains `AssetFileDescriptor` handles upfront BEFORE `ShareReceiverActivity` can
+     * background/finish so multi-file batches NEVER lose transient URI read permissions.
+     */
     fun start(context: Context, payload: SharePayload) {
         val appCtx = context.applicationContext
-        lastPayload = payload
 
         if (payload is SharePayload.Empty) {
+            if (_state.value.isActive) return
             cancelActiveInternal()
+            lastPayload = payload
             _state.value = TransferUiState(
                 pcName = PrefsStore.load(appCtx)?.pcName ?: "Lumo Drop",
                 title = payload.message,
@@ -82,6 +155,7 @@ object TransferManager {
         val pc = PrefsStore.load(appCtx)
         if (pc == null) {
             cancelActiveInternal()
+            lastPayload = payload
             _state.value = TransferUiState(
                 pcName = "Lumo Drop",
                 title = "Pair your PC first",
@@ -94,12 +168,59 @@ object TransferManager {
             return
         }
 
+        // Retain file descriptors immediately using caller context (while URI grants are alive!)
+        val items = prepareItemsUpfront(context, payload)
+
+        // If a transfer is already running, append cleanly instead of canceling!
+        synchronized(queueLock) {
+            if (_state.value.isActive && activeJob?.isActive == true && !cancelFlag.get()) {
+                for (item in items) {
+                    activeQueue.addLast(item)
+                    totalQueuedCount += 1
+                    if (item is QueuedItem.FileItem) {
+                        if (item.size >= 0L && allQueuedSizesKnown) {
+                            totalQueuedKnownBytes += item.size
+                        } else {
+                            allQueuedSizesKnown = false
+                        }
+                    } else {
+                        allQueuedSizesKnown = false
+                    }
+                }
+                lastPayload = mergePayloads(lastPayload, payload)
+                return
+            }
+        }
+
+        // Fresh transfer run
         cancelActiveInternal()
         cancelFlag.set(false)
+        lastPayload = payload
         val transferId = ++sequence
 
+        var firstFileName: String? = null
+        synchronized(queueLock) {
+            drainAndCloseQueueLocked()
+            totalQueuedCount = items.size
+            totalQueuedKnownBytes = 0L
+            allQueuedSizesKnown = true
+            for (item in items) {
+                activeQueue.addLast(item)
+                if (item is QueuedItem.FileItem) {
+                    if (firstFileName == null) firstFileName = item.name
+                    if (item.size >= 0L && allQueuedSizesKnown) {
+                        totalQueuedKnownBytes += item.size
+                    } else {
+                        allQueuedSizesKnown = false
+                    }
+                } else {
+                    allQueuedSizesKnown = false
+                }
+            }
+        }
+
         val initialTitle = when (payload) {
-            is SharePayload.Files -> if (payload.uris.size == 1) "Preparing file…" else "Preparing ${payload.uris.size} files…"
+            is SharePayload.Files -> if (items.size == 1) (firstFileName ?: "Preparing file…") else "Preparing ${items.size} files…"
             is SharePayload.Text -> "Sending text…"
             is SharePayload.Empty -> ""
         }
@@ -107,7 +228,7 @@ object TransferManager {
             pcName = pc.pcName,
             title = initialTitle,
             subtitle = "Finding ${pc.pcName}…",
-            batchLabel = if (payload is SharePayload.Files && payload.uris.size > 1) "1/${payload.uris.size}" else null,
+            batchLabel = if (items.size > 1) "1/${items.size}" else null,
             indeterminate = true,
             isActive = true,
             canRetry = true,
@@ -117,7 +238,7 @@ object TransferManager {
         startForegroundServiceSafe(appCtx)
 
         activeJob = scope.launch {
-            runTransfer(appCtx, pc, payload, transferId)
+            runTransferQueue(appCtx, pc, transferId)
         }
     }
 
@@ -150,6 +271,19 @@ object TransferManager {
         }
         activeJob?.cancel()
         activeJob = null
+        synchronized(queueLock) {
+            drainAndCloseQueueLocked()
+        }
+    }
+
+    private fun drainAndCloseQueueLocked() {
+        while (activeQueue.isNotEmpty()) {
+            val item = activeQueue.removeFirst()
+            if (item is QueuedItem.FileItem) item.closeQuietly()
+        }
+        totalQueuedCount = 0
+        totalQueuedKnownBytes = 0L
+        allQueuedSizesKnown = true
     }
 
     private fun startForegroundServiceSafe(context: Context) {
@@ -157,6 +291,54 @@ object TransferManager {
             val intent = Intent(context, TransferForegroundService::class.java)
             ContextCompat.startForegroundService(context, intent)
         }
+    }
+
+    private fun mergePayloads(existing: SharePayload?, incoming: SharePayload): SharePayload {
+        if (existing is SharePayload.Files && incoming is SharePayload.Files) {
+            return SharePayload.Files(existing.uris + incoming.uris)
+        }
+        return incoming
+    }
+
+    private fun prepareItemsUpfront(context: Context, payload: SharePayload): List<QueuedItem> =
+        when (payload) {
+            is SharePayload.Text -> listOf(QueuedItem.TextItem(payload.value))
+            is SharePayload.Files -> {
+                val resolver = context.contentResolver
+                payload.uris.map { uri -> openQueuedFile(resolver, uri) }
+            }
+            is SharePayload.Empty -> emptyList()
+        }
+
+    private fun openQueuedFile(resolver: ContentResolver, uri: Uri): QueuedItem.FileItem {
+        var name: String? = null
+        var size = -1L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                            name = cursor.getString(nameIdx)
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            size = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+        }
+        val afd = runCatching { resolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
+        if (size < 0L && afd != null && afd.length >= 0L) {
+            size = afd.length
+        }
+        val fallback = uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
+        return QueuedItem.FileItem(
+            uri = uri,
+            name = Protocol.sanitizeFilename(name ?: fallback),
+            size = size,
+            afd = afd
+        )
     }
 
     private fun handleUnpaired(context: Context, pcName: String, transferId: Long) {
@@ -178,10 +360,9 @@ object TransferManager {
         )
     }
 
-    private suspend fun runTransfer(
+    private suspend fun runTransferQueue(
         context: Context,
         pc: PairedPc,
-        payload: SharePayload,
         transferId: Long
     ) {
         try {
@@ -208,139 +389,63 @@ object TransferManager {
 
             PrefsStore.updateEndpoint(context, target.host, target.port, target.pcName)
 
-            when (payload) {
-                is SharePayload.Text -> {
-                    val preview = payload.value.trim().replace('\n', ' ').take(48)
-                    _state.value = _state.value.copy(
-                        pcName = target.pcName,
-                        title = "Sending to ${target.pcName}",
-                        subtitle = preview,
-                        indeterminate = true,
-                        isActive = true
-                    )
+            val resolver = context.contentResolver
+            var completedItems = 0
+            var completedBytes = 0L
+            var lastSingleLabel = ""
 
-                    var res = LumoClient.sendText(target.host, target.port, pc.token, payload.value)
-                    if (res.isFailure && !cancelFlag.get() && isConnectFailure(res.exceptionOrNull())) {
-                        val refreshedRes = LumoClient.discoverFast(pc.copy(lastIp = ""))
-                        val refreshedErr = refreshedRes.exceptionOrNull()
-                        if (refreshedErr is UnpairedException) {
-                            handleUnpaired(context, pc.pcName, transferId)
-                            return
-                        }
-                        val refreshed = refreshedRes.getOrNull()
-                        if (refreshed != null) {
-                            target = refreshed
-                            PrefsStore.updateEndpoint(context, target.host, target.port, target.pcName)
-                            res = LumoClient.sendText(target.host, target.port, pc.token, payload.value)
-                        }
-                    }
+            while (true) {
+                if (cancelFlag.get()) throw LumoTransferCanceledException()
 
-                    res.onSuccess {
-                        _state.value = TransferUiState(
-                            pcName = target.pcName,
-                            title = "Sent to ${target.pcName}",
-                            subtitle = preview,
-                            progress = 1f,
-                            percentLabel = "100%",
-                            indeterminate = false,
-                            isActive = false,
-                            isSuccess = true,
-                            id = transferId
-                        )
-                    }.onFailure { err ->
-                        if (err is UnpairedException) {
-                            handleUnpaired(context, target.pcName, transferId)
-                            return
-                        }
-                        _state.value = _state.value.copy(
-                            title = "Send failed",
-                            subtitle = err.message ?: "Try again.",
-                            indeterminate = false,
-                            isActive = false,
-                            isError = true,
-                            canRetry = true
-                        )
-                    }
+                val nextItem: QueuedItem?
+                val snapTotalCount: Int
+                val snapKnownSum: Long
+                synchronized(queueLock) {
+                    nextItem = if (activeQueue.isNotEmpty()) activeQueue.removeFirst() else null
+                    snapTotalCount = totalQueuedCount
+                    snapKnownSum = if (allQueuedSizesKnown && totalQueuedKnownBytes > 0L) totalQueuedKnownBytes else -1L
                 }
+                if (nextItem == null) break
 
-                is SharePayload.Files -> {
-                    val resolver = context.contentResolver
-                    val totalCount = payload.uris.size
-                    val metas = payload.uris.map { queryFileMeta(resolver, it) }
-                    val knownSum = if (metas.all { it.size >= 0L }) metas.sumOf { it.size } else -1L
-                    var completedBytes = 0L
+                val indexOneBased = completedItems + 1
+                val batchLabel = Protocol.formatBatchHeader(indexOneBased, snapTotalCount)
 
-                    for (index in payload.uris.indices) {
-                        if (cancelFlag.get()) throw LumoTransferCanceledException()
-                        val uri = payload.uris[index]
-                        val meta = metas[index]
-                        val batchLabel = Protocol.formatBatchHeader(index + 1, totalCount)
-
+                when (nextItem) {
+                    is QueuedItem.TextItem -> {
+                        val preview = nextItem.value.trim().replace('\n', ' ').take(48)
+                        lastSingleLabel = preview
                         _state.value = _state.value.copy(
                             pcName = target.pcName,
-                            title = meta.name,
-                            subtitle = if (meta.size >= 0L) Protocol.formatBytes(meta.size) else "Streaming…",
+                            title = "Sending to ${target.pcName}",
+                            subtitle = preview,
                             batchLabel = batchLabel,
-                            indeterminate = meta.size < 0L && knownSum < 0L,
-                            progress = if (knownSum > 0L) (completedBytes.toFloat() / knownSum.toFloat()) else 0f,
-                            percentLabel = if (knownSum > 0L) {
-                                "${((completedBytes * 100L) / knownSum).coerceIn(0L, 100L)}%"
-                            } else null,
-                            isActive = true,
-                            totalBytes = if (knownSum >= 0L) knownSum else meta.size
+                            indeterminate = true,
+                            isActive = true
                         )
 
-                        var attemptTarget = target
-                        var uploadRes = attemptFileUpload(
-                            resolver = resolver,
-                            uri = uri,
-                            meta = meta,
-                            target = attemptTarget,
-                            token = pc.token,
-                            index = index,
-                            totalCount = totalCount,
-                            knownSum = knownSum,
-                            completedBytes = completedBytes
-                        )
-
-                        // Auto-rediscover and retry once if cached IP refused/failed to connect
-                        if (uploadRes.isFailure && !cancelFlag.get() && isConnectFailure(uploadRes.exceptionOrNull())) {
+                        var res = LumoClient.sendText(target.host, target.port, pc.token, nextItem.value)
+                        if (res.isFailure && !cancelFlag.get() && isTransientRetryable(res.exceptionOrNull())) {
                             val refreshedRes = LumoClient.discoverFast(pc.copy(lastIp = ""))
                             val refreshedErr = refreshedRes.exceptionOrNull()
                             if (refreshedErr is UnpairedException) {
                                 handleUnpaired(context, pc.pcName, transferId)
                                 return
                             }
-                            val refreshed = refreshedRes.getOrNull()
-                            if (refreshed != null) {
-                                attemptTarget = refreshed
+                            refreshedRes.getOrNull()?.let { refreshed ->
                                 target = refreshed
                                 PrefsStore.updateEndpoint(context, target.host, target.port, target.pcName)
-                                uploadRes = attemptFileUpload(
-                                    resolver = resolver,
-                                    uri = uri,
-                                    meta = meta,
-                                    target = attemptTarget,
-                                    token = pc.token,
-                                    index = index,
-                                    totalCount = totalCount,
-                                    knownSum = knownSum,
-                                    completedBytes = completedBytes
-                                )
                             }
+                            res = LumoClient.sendText(target.host, target.port, pc.token, nextItem.value)
                         }
 
-                        val uploaded = uploadRes.getOrElse { err ->
+                        res.onFailure { err ->
                             if (err is UnpairedException) {
                                 handleUnpaired(context, target.pcName, transferId)
                                 return
                             }
-                            if (err is LumoTransferCanceledException || cancelFlag.get()) {
-                                throw LumoTransferCanceledException()
-                            }
                             _state.value = _state.value.copy(
-                                title = "Upload failed",
-                                subtitle = err.message ?: "Lost connection to ${target.pcName}",
+                                title = "Send failed",
+                                subtitle = err.message ?: "Try again.",
                                 speedLabel = null,
                                 etaLabel = null,
                                 indeterminate = false,
@@ -350,33 +455,122 @@ object TransferManager {
                             )
                             return
                         }
-
-                        completedBytes += if (meta.size >= 0L) meta.size else uploaded.size
+                        completedItems += 1
                     }
 
-                    val summaryTitle = if (totalCount == 1) {
-                        "Sent to ${target.pcName}"
-                    } else {
-                        "Sent $totalCount files to ${target.pcName}"
+                    is QueuedItem.FileItem -> {
+                        lastSingleLabel = nextItem.name
+                        try {
+                            val initialFrac = if (snapKnownSum > 0L) {
+                                (completedBytes.toFloat() / snapKnownSum.toFloat()).coerceIn(0f, IN_FLIGHT_CAP)
+                            } else 0f
+
+                            _state.value = _state.value.copy(
+                                pcName = target.pcName,
+                                title = nextItem.name,
+                                subtitle = if (nextItem.size >= 0L) Protocol.formatBytes(nextItem.size) else "Streaming…",
+                                batchLabel = batchLabel,
+                                indeterminate = nextItem.size < 0L && snapKnownSum < 0L,
+                                progress = initialFrac,
+                                percentLabel = if (snapKnownSum > 0L) {
+                                    "${(initialFrac * 100f).toInt().coerceIn(0, 98)}%"
+                                } else null,
+                                isActive = true,
+                                totalBytes = if (snapKnownSum > 0L) snapKnownSum else nextItem.size
+                            )
+
+                            var uploadRes = attemptFileUpload(
+                                resolver = resolver,
+                                item = nextItem,
+                                target = target,
+                                token = pc.token,
+                                indexZeroBased = completedItems,
+                                totalCount = snapTotalCount,
+                                knownSum = snapKnownSum,
+                                completedBytes = completedBytes,
+                                forceReopenUri = false
+                            )
+
+                            // Auto-retry once on ANY transient socket/IO reset (rediscovering PC if needed)
+                            if (uploadRes.isFailure && !cancelFlag.get() && isTransientRetryable(uploadRes.exceptionOrNull())) {
+                                val refreshedRes = LumoClient.discoverFast(pc.copy(lastIp = ""))
+                                val refreshedErr = refreshedRes.exceptionOrNull()
+                                if (refreshedErr is UnpairedException) {
+                                    handleUnpaired(context, pc.pcName, transferId)
+                                    return
+                                }
+                                refreshedRes.getOrNull()?.let { refreshed ->
+                                    target = refreshed
+                                    PrefsStore.updateEndpoint(context, target.host, target.port, target.pcName)
+                                }
+                                uploadRes = attemptFileUpload(
+                                    resolver = resolver,
+                                    item = nextItem,
+                                    target = target,
+                                    token = pc.token,
+                                    indexZeroBased = completedItems,
+                                    totalCount = snapTotalCount,
+                                    knownSum = snapKnownSum,
+                                    completedBytes = completedBytes,
+                                    forceReopenUri = false
+                                )
+                            }
+
+                            val uploaded = uploadRes.getOrElse { err ->
+                                if (err is UnpairedException) {
+                                    handleUnpaired(context, target.pcName, transferId)
+                                    return
+                                }
+                                if (err is LumoTransferCanceledException || cancelFlag.get()) {
+                                    throw LumoTransferCanceledException()
+                                }
+                                _state.value = _state.value.copy(
+                                    title = "Upload failed",
+                                    subtitle = err.message ?: "Lost connection to ${target.pcName}",
+                                    speedLabel = null,
+                                    etaLabel = null,
+                                    indeterminate = false,
+                                    isActive = false,
+                                    isError = true,
+                                    canRetry = true
+                                )
+                                return
+                            }
+
+                            completedItems += 1
+                            completedBytes += if (nextItem.size >= 0L) nextItem.size else uploaded.size
+                        } finally {
+                            nextItem.closeQuietly()
+                        }
                     }
-                    _state.value = TransferUiState(
-                        pcName = target.pcName,
-                        title = summaryTitle,
-                        subtitle = if (totalCount == 1) metas.first().name else Protocol.formatBytes(completedBytes),
-                        batchLabel = if (totalCount > 1) "$totalCount/$totalCount" else null,
-                        progress = 1f,
-                        percentLabel = "100%",
-                        indeterminate = false,
-                        isActive = false,
-                        isSuccess = true,
-                        bytesSent = completedBytes,
-                        totalBytes = completedBytes,
-                        id = transferId
-                    )
                 }
-
-                is SharePayload.Empty -> Unit
             }
+
+            // All queued items completed and acknowledged with 200 OK!
+            val summaryTitle = if (completedItems <= 1) {
+                "Sent to ${target.pcName}"
+            } else {
+                "Sent $completedItems files to ${target.pcName}"
+            }
+            val summarySubtitle = if (completedItems <= 1) {
+                lastSingleLabel
+            } else {
+                Protocol.formatBytes(completedBytes)
+            }
+            _state.value = TransferUiState(
+                pcName = target.pcName,
+                title = summaryTitle,
+                subtitle = summarySubtitle,
+                batchLabel = if (completedItems > 1) "$completedItems/$completedItems" else null,
+                progress = 1f,
+                percentLabel = "100%",
+                indeterminate = false,
+                isActive = false,
+                isSuccess = true,
+                bytesSent = completedBytes,
+                totalBytes = completedBytes,
+                id = transferId
+            )
         } catch (_: UnpairedException) {
             handleUnpaired(context, pc.pcName, transferId)
         } catch (_: LumoTransferCanceledException) {
@@ -408,66 +602,101 @@ object TransferManager {
             )
         } finally {
             activeSocket.set(null)
+            synchronized(queueLock) {
+                drainAndCloseQueueLocked()
+            }
             if (_state.value.id == transferId) {
                 activeJob = null
             }
         }
     }
 
+    private fun openStreamForItem(
+        resolver: ContentResolver,
+        item: QueuedItem.FileItem,
+        forceReopenUri: Boolean
+    ): InputStream? {
+        if (!forceReopenUri) {
+            val retained = item.afd
+            if (retained != null) {
+                val wrapped = runCatching { RetainedAfdInputStream(retained) }.getOrNull()
+                if (wrapped != null) return wrapped
+            }
+        }
+        return runCatching { resolver.openInputStream(item.uri) }.getOrNull()
+    }
+
     private fun attemptFileUpload(
         resolver: ContentResolver,
-        uri: Uri,
-        meta: TransferFileMeta,
+        item: QueuedItem.FileItem,
         target: DiscoveredPc,
         token: String,
-        index: Int,
+        indexZeroBased: Int,
         totalCount: Int,
         knownSum: Long,
-        completedBytes: Long
+        completedBytes: Long,
+        forceReopenUri: Boolean
     ): Result<UploadResult> {
-        val input = resolver.openInputStream(uri)
-            ?: return Result.failure(IOException("Couldn't open ${meta.name}"))
+        val input = openStreamForItem(resolver, item, forceReopenUri)
+            ?: return Result.failure(IOException("Couldn't open ${item.name}"))
         return input.use { stream ->
             LumoClient.uploadStream(
                 host = target.host,
                 port = target.port,
                 token = token,
-                filename = meta.name,
+                filename = item.name,
                 inputStream = stream,
-                knownSizeBytes = meta.size,
-                batchIndex = index + 1,
+                knownSizeBytes = item.size,
+                batchIndex = indexZeroBased + 1,
                 batchTotal = totalCount,
+                batchBytesBefore = completedBytes,
+                batchBytesTotal = knownSum,
                 cancelFlag = cancelFlag,
                 onSocketOpen = { sock -> activeSocket.set(sock) }
             ) { sent, total, bps ->
                 if (cancelFlag.get()) return@uploadStream
-                val overallSent = completedBytes + sent
-                val frac = when {
-                    knownSum > 0L -> (overallSent.toFloat() / knownSum.toFloat())
-                    total > 0L -> (index.toFloat() + (sent.toFloat() / total.toFloat())) / totalCount.toFloat()
-                    else -> 0f
-                }.coerceIn(0f, 1f)
 
-                val pctText = if (knownSum > 0L || total > 0L) {
-                    "${(frac * 100f).toInt().coerceIn(0, 100)}%"
+                val liveTotalCount: Int
+                val liveKnownSum: Long
+                synchronized(queueLock) {
+                    liveTotalCount = totalQueuedCount.coerceAtLeast(totalCount)
+                    liveKnownSum = if (allQueuedSizesKnown && totalQueuedKnownBytes > 0L) {
+                        totalQueuedKnownBytes
+                    } else {
+                        knownSum
+                    }
+                }
+
+                val overallSent = completedBytes + sent
+                val rawFrac = when {
+                    liveKnownSum > 0L -> (overallSent.toFloat() / liveKnownSum.toFloat())
+                    total > 0L -> (indexZeroBased.toFloat() + (sent.toFloat() / total.toFloat())) / liveTotalCount.toFloat()
+                    else -> 0f
+                }
+                // Cap in-flight progress strictly at 0.98f (98%) until 200 OK returns from PC
+                val cappedFrac = rawFrac.coerceIn(0f, IN_FLIGHT_CAP)
+
+                val pctText = if (liveKnownSum > 0L || total > 0L) {
+                    "${(cappedFrac * 100f).toInt().coerceIn(0, 98)}%"
                 } else null
 
-                val etaText = if (knownSum > 0L && bps > 1024L && overallSent < knownSum) {
-                    formatEta((knownSum - overallSent) / bps)
+                val etaText = if (liveKnownSum > 0L && bps > 1024L && overallSent < liveKnownSum) {
+                    formatEta((liveKnownSum - overallSent) / bps)
                 } else if (total > 0L && bps > 1024L && sent < total) {
                     formatEta((total - sent) / bps)
                 } else null
 
                 _state.value = _state.value.copy(
-                    progress = frac,
-                    indeterminate = total <= 0L && knownSum <= 0L,
+                    batchLabel = Protocol.formatBatchHeader(indexZeroBased + 1, liveTotalCount),
+                    progress = cappedFrac,
+                    indeterminate = total <= 0L && liveKnownSum <= 0L,
                     percentLabel = pctText,
                     speedLabel = if (bps > 0L) Protocol.formatSpeed(bps) else null,
                     etaLabel = etaText,
                     bytesSent = overallSent,
-                    totalBytes = if (knownSum >= 0L) knownSum else total,
+                    totalBytes = if (liveKnownSum > 0L) liveKnownSum else total,
                     subtitle = if (total > 0L) {
-                        "${Protocol.formatBytes(sent)} / ${Protocol.formatBytes(total)}"
+                        "${Protocol.formatBytes(sent.coerceAtMost(total))} / ${Protocol.formatBytes(total)}"
                     } else {
                         "${Protocol.formatBytes(sent)} sent"
                     }
@@ -476,13 +705,12 @@ object TransferManager {
         }
     }
 
-    private fun isConnectFailure(err: Throwable?): Boolean {
+    private fun isTransientRetryable(err: Throwable?): Boolean {
         if (err == null) return false
-        if (err is LumoHttpException || err is LumoTransferCanceledException || err is UnpairedException) return false
-        return err is java.net.ConnectException ||
-            err is java.net.SocketTimeoutException ||
-            err is java.net.NoRouteToHostException ||
-            err is java.net.UnknownHostException
+        if (err is UnpairedException || err is LumoHttpException || err is LumoTransferCanceledException) {
+            return false
+        }
+        return err is IOException
     }
 
     private fun formatEta(seconds: Long): String {
@@ -492,34 +720,5 @@ object TransferManager {
             s < 3600L -> String.format(Locale.US, "%dm %02ds left", s / 60L, s % 60L)
             else -> String.format(Locale.US, "%dh %dm left", s / 3600L, (s % 3600L) / 60L)
         }
-    }
-
-    private fun queryFileMeta(resolver: ContentResolver, uri: Uri): TransferFileMeta {
-        var name: String? = null
-        var size = -1L
-        runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                            name = cursor.getString(nameIdx)
-                        }
-                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                            size = cursor.getLong(sizeIdx)
-                        }
-                    }
-                }
-        }
-        if (size < 0L) {
-            runCatching {
-                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                    if (afd.length >= 0L) size = afd.length
-                }
-            }
-        }
-        val fallback = uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
-        return TransferFileMeta(name = Protocol.sanitizeFilename(name ?: fallback), size = size)
     }
 }

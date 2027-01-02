@@ -1699,6 +1699,11 @@ impl Overlay {
             win::raise(self.input);
         }
     }
+    /// Temporarily drop out of `HWND_TOPMOST` (e.g. behind Snipping Tool overlay) and restore cleanly.
+    pub fn set_topmost(&self, topmost: bool) {
+        win::set_topmost(self.show, topmost);
+        win::set_topmost(self.input, topmost);
+    }
 }
 
 impl Drop for Overlay {

@@ -43,16 +43,18 @@ data class UploadResult(
 object Protocol {
     const val DEFAULT_TCP_PORT = 48321
     const val DEFAULT_UDP_PORT = 48322
-    const val UPLOAD_CHUNK_BYTES = 256 * 1024
+    const val UPLOAD_CHUNK_BYTES = 128 * 1024
     const val MAX_TEXT_BYTES = 256 * 1024
     const val CACHED_PING_CONNECT_TIMEOUT_MS = 100
     const val CACHED_PING_READ_TIMEOUT_MS = 220
     const val UDP_DISCOVERY_TIMEOUT_MS = 1000
     const val UDP_BURST_INTERVAL_MS = 140L
-    const val AUTO_DISMISS_MS = 2000L
+    const val AUTO_DISMISS_MS = 1900L
     const val HEADER_DEVICE_NAME = "X-Device-Name"
     const val HEADER_TOKEN = "X-Lumo-Token"
     const val HEADER_BATCH = "X-Lumo-Batch"
+    const val HEADER_SIZE = "X-Lumo-Size"
+    const val HEADER_BATCH_BYTES = "X-Lumo-Batch-Bytes"
     const val DISCOVER_PREFIX = "LUMO_DISCOVER:"
     const val HERE_PREFIX = "LUMO_HERE:"
 
@@ -356,6 +358,9 @@ object Protocol {
 
     fun formatBatchHeader(indexOneBased: Int, total: Int): String? =
         if (total > 1) "$indexOneBased/$total" else null
+
+    fun formatBatchBytesHeader(doneBeforeFile: Long, totalBatchBytes: Long): String? =
+        if (totalBatchBytes > 0L) "${doneBeforeFile.coerceAtLeast(0L)}/$totalBatchBytes" else null
 
     fun parsePairingResponse(json: String): PairingResult? {
         val obj = parseJsonObject(json) ?: return null

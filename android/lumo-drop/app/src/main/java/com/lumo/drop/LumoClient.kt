@@ -2,7 +2,6 @@ package com.lumo.drop
 
 import android.os.Build
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -46,9 +45,10 @@ class LumoTransferCanceledException : IOException("Transfer canceled")
 
 object LumoClient {
 
-    private const val SOCKET_SEND_BUFFER_BYTES = 1024 * 1024
+    private const val SOCKET_SEND_BUFFER_BYTES = 128 * 1024
     private const val SOCKET_RECV_BUFFER_BYTES = 128 * 1024
     private const val PROGRESS_THROTTLE_MS = 60L
+    private const val MIN_SPEED_WINDOW_MS = 40L
 
     fun friendlyDeviceName(): String {
         val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
@@ -437,11 +437,13 @@ object LumoClient {
     }
 
     /**
-     * Ultra-fast raw HTTP/1.1 streaming upload over `java.net.Socket`.
-     * - `tcpNoDelay = true`, 1 MB send buffer, 128 KB receive buffer, 256 KB buffered output
-     * - Supports both `Content-Length` (when size is known) and `Transfer-Encoding: chunked`
-     * - Immediate abort (< 10 ms) when `cancelFlag` flips or the caller closes the registered socket
-     * - Throttled progress updates (~60 ms) with smoothed throughput
+     * Direct TCP HTTP/1.1 chunked streaming upload over `java.net.Socket`.
+     * - `tcpNoDelay = true`, 128 KB send buffer, 128 KB direct socket writes (NO extra
+     *   `BufferedOutputStream`!) so TCP backpressure paces `totalSent` to real Wi-Fi transmission.
+     * - ALWAYS uses `Transfer-Encoding: chunked` (never mismatched `Content-Length` on transcoded
+     *   media!), accompanied by `X-Lumo-Size` and `X-Lumo-Batch-Bytes` for 1-to-1 Phone/PC progress.
+     * - Immediate abort (< 10 ms) when `cancelFlag` flips or the caller closes the registered socket.
+     * - Computes smoothed speed only after >= 40 ms elapsed (no instant buffer-fill spikes).
      */
     fun uploadStream(
         host: String,
@@ -452,6 +454,8 @@ object LumoClient {
         knownSizeBytes: Long,
         batchIndex: Int = 1,
         batchTotal: Int = 1,
+        batchBytesBefore: Long = 0L,
+        batchBytesTotal: Long = -1L,
         cancelFlag: AtomicBoolean = AtomicBoolean(false),
         onSocketOpen: (Socket?) -> Unit = {},
         onProgress: (bytesSent: Long, totalBytes: Long, speedBytesPerSec: Long) -> Unit = { _, _, _ -> }
@@ -461,7 +465,6 @@ object LumoClient {
         val safeName = Protocol.sanitizeFilename(filename)
         val encodedName = Protocol.percentEncode(safeName)
         val hostHeader = if (host.contains(':') && !host.startsWith('[')) "[$host]:$port" else "$host:$port"
-        val useChunked = knownSizeBytes < 0L
 
         val socket = Socket()
         try {
@@ -475,26 +478,29 @@ object LumoClient {
             socket.connect(InetSocketAddress(host, port), 3500)
             if (cancelFlag.get()) throw LumoTransferCanceledException()
 
-            val out = BufferedOutputStream(socket.getOutputStream(), Protocol.UPLOAD_CHUNK_BYTES)
-            val headers = buildString(256) {
+            val out = socket.getOutputStream()
+            val headers = buildString(320) {
                 append("PUT /api/upload?name=").append(encodedName).append(" HTTP/1.1\r\n")
                 append("Host: ").append(hostHeader).append("\r\n")
                 append(Protocol.HEADER_TOKEN).append(": ").append(token).append("\r\n")
                 append("Content-Type: application/octet-stream\r\n")
+                append("Transfer-Encoding: chunked\r\n")
+                if (knownSizeBytes >= 0L) {
+                    append(Protocol.HEADER_SIZE).append(": ").append(knownSizeBytes).append("\r\n")
+                }
                 Protocol.formatBatchHeader(batchIndex, batchTotal)?.let { batch ->
                     append(Protocol.HEADER_BATCH).append(": ").append(batch).append("\r\n")
                 }
-                if (useChunked) {
-                    append("Transfer-Encoding: chunked\r\n")
-                } else {
-                    append("Content-Length: ").append(knownSizeBytes).append("\r\n")
+                Protocol.formatBatchBytesHeader(batchBytesBefore, batchBytesTotal)?.let { batchBytes ->
+                    append(Protocol.HEADER_BATCH_BYTES).append(": ").append(batchBytes).append("\r\n")
                 }
                 append("Connection: close\r\n\r\n")
             }
             out.write(headers.toByteArray(StandardCharsets.US_ASCII))
 
-            val buffer = ByteArray(Protocol.UPLOAD_CHUNK_BYTES)
-            val crlf = "\r\n".toByteArray(StandardCharsets.US_ASCII)
+            // Single framed chunk buffer (16B hex header + 128KB payload + 2B CRLF) for 1 syscall/chunk
+            val maxHeaderReserve = 16
+            val frameBuf = ByteArray(maxHeaderReserve + Protocol.UPLOAD_CHUNK_BYTES + 2)
             var totalSent = 0L
             val startNs = System.nanoTime()
             var lastEmitMs = 0L
@@ -502,41 +508,40 @@ object LumoClient {
 
             while (true) {
                 if (cancelFlag.get()) throw LumoTransferCanceledException()
-                val read = inputStream.read(buffer)
+                val read = inputStream.read(frameBuf, maxHeaderReserve, Protocol.UPLOAD_CHUNK_BYTES)
                 if (read == -1) break
                 if (read == 0) continue
 
-                if (useChunked) {
-                    val chunkHeader = (read.toString(16) + "\r\n").toByteArray(StandardCharsets.US_ASCII)
-                    out.write(chunkHeader)
-                    out.write(buffer, 0, read)
-                    out.write(crlf)
-                } else {
-                    out.write(buffer, 0, read)
-                }
+                val hexHdr = (read.toString(16) + "\r\n").toByteArray(StandardCharsets.US_ASCII)
+                val frameStart = maxHeaderReserve - hexHdr.size
+                System.arraycopy(hexHdr, 0, frameBuf, frameStart, hexHdr.size)
+                val crlfPos = maxHeaderReserve + read
+                frameBuf[crlfPos] = '\r'.code.toByte()
+                frameBuf[crlfPos + 1] = '\n'.code.toByte()
+
+                out.write(frameBuf, frameStart, hexHdr.size + read + 2)
                 totalSent += read
 
-                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                 if (elapsedMs - lastEmitMs >= PROGRESS_THROTTLE_MS ||
-                    (!useChunked && knownSizeBytes > 0L && totalSent >= knownSizeBytes)
+                    (knownSizeBytes > 0L && totalSent >= knownSizeBytes)
                 ) {
-                    val instantBps = (totalSent * 1000L) / elapsedMs
-                    smoothedBps = if (smoothedBps == 0L) instantBps else ((smoothedBps * 3L) + instantBps) / 4L
-                    onProgress(totalSent, knownSizeBytes, smoothedBps)
+                    val reportedBps = if (elapsedMs >= MIN_SPEED_WINDOW_MS) {
+                        val instantBps = (totalSent * 1000L) / elapsedMs
+                        smoothedBps = if (smoothedBps == 0L) instantBps else ((smoothedBps * 3L) + instantBps) / 4L
+                        smoothedBps
+                    } else {
+                        0L
+                    }
+                    onProgress(totalSent, knownSizeBytes, reportedBps)
                     lastEmitMs = elapsedMs
                 }
             }
 
             if (cancelFlag.get()) throw LumoTransferCanceledException()
 
-            if (useChunked) {
-                out.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
-            }
+            out.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
             out.flush()
-
-            val finalElapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-            val finalBps = (totalSent * 1000L) / finalElapsedMs
-            onProgress(totalSent, if (useChunked) totalSent else knownSizeBytes, finalBps)
 
             val (code, body) = readRawHttpResponse(socket.getInputStream())
             if (cancelFlag.get()) throw LumoTransferCanceledException()
@@ -550,6 +555,15 @@ object LumoClient {
                 }
                 throw LumoHttpException(code, hint)
             }
+
+            val finalElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val finalBps = if (finalElapsedMs >= MIN_SPEED_WINDOW_MS) {
+                (totalSent * 1000L) / finalElapsedMs
+            } else {
+                smoothedBps
+            }
+            onProgress(totalSent, if (knownSizeBytes >= 0L) knownSizeBytes else totalSent, finalBps)
+
             Protocol.parseUploadResponse(body) ?: UploadResult(ok = true, name = safeName, size = totalSent)
         } catch (e: IOException) {
             if (cancelFlag.get()) throw LumoTransferCanceledException()

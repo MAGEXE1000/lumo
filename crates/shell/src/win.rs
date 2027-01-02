@@ -452,8 +452,13 @@ pub fn visible(h: isize, on: bool) {
     }
 }
 pub fn raise(h: isize) {
+    set_topmost(h, true);
+}
+/// Toggle whether a window sits in the `HWND_TOPMOST` band (e.g. drop below Snipping Tool overlay).
+pub fn set_topmost(h: isize, topmost: bool) {
     unsafe {
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        let z = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(hwnd(h), Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 pub fn destroy(h: isize) {

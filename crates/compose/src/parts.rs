@@ -2026,7 +2026,8 @@ impl DropShockwave {
         } else {
             crate::waves::WaveConfig::vertical(dark)
         };
-        let pal = crate::waves::OklabPalette::new(crate::waves::WavePaletteKind::Colorful, dark);
+        // Pure monochrome luminous silver-white ripple (zero rainbow/green bleed).
+        let pal = crate::waves::OklabPalette::mono(dark);
 
         self.active = Some(DropWaveAnim {
             started: Instant::now(),

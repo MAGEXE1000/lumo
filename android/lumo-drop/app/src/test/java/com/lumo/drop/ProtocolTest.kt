@@ -208,6 +208,9 @@ class ProtocolTest {
     fun batchHeader_onlyForMultiFile() {
         assertNull(Protocol.formatBatchHeader(1, 1))
         assertEquals("2/5", Protocol.formatBatchHeader(2, 5))
+        assertNull(Protocol.formatBatchBytesHeader(0L, -1L))
+        assertNull(Protocol.formatBatchBytesHeader(0L, 0L))
+        assertEquals("1048576/4194304", Protocol.formatBatchBytesHeader(1048576L, 4194304L))
     }
 
     @Test

@@ -43,6 +43,7 @@ pub enum WaveMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WavePaletteKind {
+    Mono,
     Colorful,
     Green,
 }
@@ -194,11 +195,44 @@ pub struct OklabPalette {
     pub ahead: [f32; 3],
     pub behind: [f32; 3],
     pub dark: bool,
+    pub mono: bool,
 }
 
 impl OklabPalette {
+    /// Pure monochrome luminous silver-white wave palette (zero rainbow/green tint).
+    pub fn mono(dark: bool) -> Self {
+        Self::new(WavePaletteKind::Mono, dark)
+    }
+
     pub fn new(kind: WavePaletteKind, dark: bool) -> Self {
+        let mono = kind == WavePaletteKind::Mono;
         let (raw_colors, raw_ahead, raw_behind) = match (kind, dark) {
+            (WavePaletteKind::Mono, true) => (
+                [
+                    [240, 240, 245],
+                    [248, 248, 252],
+                    [255, 255, 255],
+                    [243, 243, 248],
+                    [252, 252, 255],
+                    [241, 241, 246],
+                    [250, 250, 255],
+                ],
+                [255, 255, 255],
+                [165, 170, 180],
+            ),
+            (WavePaletteKind::Mono, false) => (
+                [
+                    [58, 60, 66],
+                    [82, 85, 92],
+                    [36, 38, 44],
+                    [96, 100, 108],
+                    [68, 71, 78],
+                    [48, 50, 56],
+                    [88, 92, 100],
+                ],
+                [30, 32, 38],
+                [128, 132, 140],
+            ),
             (WavePaletteKind::Colorful, true) => (
                 [
                     [255, 201, 21],
@@ -248,6 +282,7 @@ impl OklabPalette {
             ahead: srgb_u8_to_oklab(raw_ahead),
             behind: srgb_u8_to_oklab(raw_behind),
             dark,
+            mono,
         }
     }
 
@@ -407,22 +442,25 @@ pub fn wave_step(cfg: &WaveConfig, elapsed_sec: f32) -> WaveStep {
     let wave_out = 1.0 - smoothstep(0.68, 1.0, raw_travel);
     let wave_alpha = (wave_in * wave_out).clamp(0.0, 1.0);
 
+    // Smooth gradual global tail envelope on the final 35% so nothing ever ends abruptly.
+    let exit_fade = 1.0 - smoothstep(0.65, 1.0, progress);
+
     // Perimeter 7-lump rim glow (ramps in as wave enters, clears smoothly via Be).
     let rim_in = smoothstep(0.0, 0.32, (t - cfg.anticipation * 0.25).max(0.0) / (cfg.travel * 0.45).max(1e-4));
     let rim_clear_u = ((t_after - cfg.linger) / cfg.rim_fade.max(1e-4)).clamp(0.0, 1.0);
-    let rim_alpha = (rim_in * (1.0 - ease_clear(rim_clear_u))).clamp(0.0, 1.0);
+    let rim_alpha = (rim_in * (1.0 - ease_clear(rim_clear_u)) * exit_fade).clamp(0.0, 1.0);
 
     // Inner shimmering hairline (lingers briefly after rim peak, clears via Be).
     let hl_in = smoothstep(0.0, 0.26, (t - cfg.anticipation * 0.35).max(0.0) / (cfg.travel * 0.35).max(1e-4));
     let hl_clear_u = ((t_after - (cfg.linger + cfg.hairline_linger)) / cfg.hairline_fade.max(1e-4)).clamp(0.0, 1.0);
-    let hairline_alpha = (hl_in * (1.0 - ease_clear(hl_clear_u))).clamp(0.0, 1.0);
+    let hairline_alpha = (hl_in * (1.0 - ease_clear(hl_clear_u)) * exit_fade).clamp(0.0, 1.0);
 
     // Particle field lifetime.
     let p_u = (t_after / cfg.particle_life.max(1e-4)).clamp(0.0, 1.0);
     let particle_alpha = if t_after <= 0.0 {
         gather * cfg.gather_dots
     } else {
-        (1.0 - smoothstep(0.75, 1.0, p_u)).clamp(0.0, 1.0)
+        ((1.0 - smoothstep(0.75, 1.0, p_u)) * exit_fade).clamp(0.0, 1.0)
     };
 
     WaveStep {
@@ -652,9 +690,10 @@ fn band_oklab_color(
     let wb = (-db * db).exp() * 0.52;
     lab = lerp_lab(lab, pal.behind, wb);
 
-    // Boost chroma 1.22x for luminous jewel vibrancy.
-    lab[1] *= 1.22;
-    lab[2] *= 1.22;
+    // Boost chroma 1.22x for colorful palettes; keep mono strictly neutral silver-white.
+    let chroma_mul = if pal.mono { 1.0 } else { 1.22 };
+    lab[1] *= chroma_mul;
+    lab[2] *= chroma_mul;
 
     // Bright white core centered at d = -8 (sigma = 26, factor = 0.7 on dark).
     let dc = (d + 8.0) * (1.0 / 26.0);
@@ -841,8 +880,10 @@ pub fn render_wave_bgra(
                         let flow = 0.62 + s_norm + step.time * 0.13;
                         let idx = ((flow.rem_euclid(1.0)) * 255.0) as usize & 255;
                         let mut lab = pal_lut[idx];
-                        lab[1] *= 1.22;
-                        lab[2] *= 1.22;
+                        if !pal.mono {
+                            lab[1] *= 1.22;
+                            lab[2] *= 1.22;
+                        }
                         let core_boost = (-(sdf / (thickness * 0.35)).powi(2)).exp() * if pal.dark { 0.45 } else { 0.2 };
                         lab = lerp_lab(lab, hl_target, core_boost);
                         let rgb = oklab_to_srgb(lab);
@@ -974,9 +1015,11 @@ pub fn particles_at(
         let radius = (cfg.particle_size * (0.65 + 0.75 * r10) * k.sqrt()).clamp(0.9, 4.2);
         let flow = 0.62 + r11 + step.time * 0.13;
         let mut lab = pal.sample_stop(flow);
-        lab[1] *= 1.15;
-        lab[2] *= 1.15;
-        lab = lerp_lab(lab, if pal.dark { [0.99, 0.0, 0.0] } else { [0.20, 0.0, 0.0] }, if pal.dark { 0.58 } else { 0.18 });
+        if !pal.mono {
+            lab[1] *= 1.15;
+            lab[2] *= 1.15;
+        }
+        lab = lerp_lab(lab, if pal.dark { [0.99, 0.0, 0.0] } else { [0.20, 0.0, 0.0] }, if pal.dark { 0.75 } else { 0.25 });
         let rgb = oklab_to_srgb(lab);
         let color = Color { r: rgb[0], g: rgb[1], b: rgb[2], a: alpha };
 
@@ -1062,20 +1105,34 @@ mod tests {
         };
         for dark in [true, false] {
             let cfg = WaveConfig::vertical(dark);
-            let pal = OklabPalette::new(WavePaletteKind::Colorful, dark);
+            let pal = OklabPalette::mono(dark);
             let total = cfg.total_duration();
             let mut buf = Vec::new();
 
             for frac in [0.35f32, 0.65f32] {
                 let st = wave_step(&cfg, total * frac);
                 render_wave_bgra(rect, &cfg, &pal, &st, 160, 96, &mut buf);
-                let non_zero = buf.as_chunks::<4>().0.iter().filter(|px| px[3] > 10).count();
+                let mut non_zero = 0usize;
+                for px in buf.as_chunks::<4>().0 {
+                    if px[3] > 10 {
+                        non_zero += 1;
+                        // Pure monochrome: B, G, R channels stay tightly neutral (zero rainbow/green).
+                        let spread = px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]);
+                        assert!(spread <= 18, "expected monochrome pixel, got BGRA={px:?}");
+                    }
+                }
                 assert!(non_zero > 100, "dark={dark} frac={frac} had too few lit pixels ({non_zero})");
                 if frac < 0.5 {
                     let pts = particles_at(rect, &cfg, &pal, &st);
                     assert!(!pts.is_empty(), "dark={dark} expected active particles at frac={frac}");
                 }
             }
+
+            // Smooth gradual fade-out near end: p=0.95 is strictly dimmer than p=0.65, and p=1.0 is 0.
+            let st65 = wave_step(&cfg, total * 0.65);
+            let st95 = wave_step(&cfg, total * 0.95);
+            assert!(st95.rim_alpha < st65.rim_alpha);
+            assert!(st95.hairline_alpha < st65.hairline_alpha);
 
             let st_end = wave_step(&cfg, total);
             render_wave_bgra(rect, &cfg, &pal, &st_end, 160, 96, &mut buf);

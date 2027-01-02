@@ -9,7 +9,7 @@
 //!   Woken cleanly on `stop()` via a loopback UDP datagram.
 //! - Dual-use QR code URL (`http://<lan_ip>:<tcp_port>/?t=<session_pin>`) works for both
 //!   one-time Native Android pairing (`POST /api/pair`) and the mobile PWA fallback (`GET /`).
-//! - Streams uploads & downloads in **256 KB chunks** directly to/from disk
+//! - Streams uploads & downloads in **128 KB chunks** directly to/from disk
 //!   (`%USERPROFILE%\Downloads\Lumo Drop\`) with zero full-file RAM buffering.
 
 pub use lumo_core::config::PairedPhone;
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PORT: u16 = 48321;
 pub const UDP_DISCOVERY_PORT: u16 = 48322;
-const CHUNK_SIZE: usize = 256 * 1024;
+const CHUNK_SIZE: usize = 128 * 1024;
 const FILE_BUF_SIZE: usize = 512 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_PAIR_BODY_BYTES: usize = 1024;
@@ -603,6 +603,14 @@ fn parse_batch_header(raw: &str) -> Option<(u32, u32)> {
     (idx > 0 && count > 0 && idx <= count).then_some((idx, count))
 }
 
+/// Parse optional `X-Lumo-Batch-Bytes: <done_before>/<total_batch>` header.
+fn parse_batch_bytes_header(raw: &str) -> Option<(u64, u64)> {
+    let (a, b) = raw.trim().split_once('/')?;
+    let before = a.trim().parse::<u64>().ok()?;
+    let total = b.trim().parse::<u64>().ok()?;
+    (total > 0 && before <= total).then_some((before, total))
+}
+
 /// Sanitize a filename received from a remote device (strips directory traversal & Win32 illegal chars).
 pub fn sanitize_filename(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
@@ -670,6 +678,8 @@ struct ReqHeaders {
     x_lumo_token: Option<String>,
     x_device_name: Option<String>,
     x_lumo_batch: Option<(u32, u32)>,
+    x_lumo_size: Option<u64>,
+    x_lumo_batch_bytes: Option<(u64, u64)>,
 }
 
 fn handle_conn(
@@ -717,6 +727,10 @@ fn handle_conn(
                 }
             } else if k.eq_ignore_ascii_case("x-lumo-batch") {
                 hdrs.x_lumo_batch = parse_batch_header(v);
+            } else if k.eq_ignore_ascii_case("x-lumo-size") {
+                hdrs.x_lumo_size = v.parse::<u64>().ok().filter(|&n| n > 0);
+            } else if k.eq_ignore_ascii_case("x-lumo-batch-bytes") {
+                hdrs.x_lumo_batch_bytes = parse_batch_bytes_header(v);
             }
         }
     }
@@ -836,14 +850,29 @@ fn handle_conn(
             let mut file = BufWriter::with_capacity(FILE_BUF_SIZE, raw_file);
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut done: u64 = 0;
-            let total = if hdrs.chunked { 0 } else { hdrs.content_length };
-            let mut last_pct: u64 = 0;
+            let file_total = if hdrs.chunked {
+                hdrs.x_lumo_size.unwrap_or(0)
+            } else {
+                hdrs.content_length
+            };
+            let (base_done, progress_total) = match hdrs.x_lumo_batch_bytes {
+                Some((before, batch_total)) if batch_total > 0 => (before, batch_total),
+                _ => (0, file_total),
+            };
+            let progress_cap = |raw: u64| -> u64 {
+                if progress_total > 0 {
+                    raw.min(progress_total.saturating_sub(progress_total / 100))
+                } else {
+                    raw
+                }
+            };
+            let mut last_pct: u64 = (base_done * 100).checked_div(progress_total).unwrap_or(0);
             let mut last_emit = Instant::now() - Duration::from_secs(1);
 
             on_event(DropEvent::Incoming {
                 name: final_name.clone(),
-                done: 0,
-                total,
+                done: progress_cap(base_done),
+                total: progress_total,
                 batch: hdrs.x_lumo_batch,
             });
 
@@ -866,11 +895,16 @@ fn handle_conn(
                     if chunk_len == 0 {
                         // Consume trailing headers up to empty CRLF line.
                         let mut trailer = String::new();
+                        let mut saw_end = false;
                         while reader.read_line(&mut trailer).is_ok_and(|n| n > 0) {
                             if trailer.trim().is_empty() {
+                                saw_end = true;
                                 break;
                             }
                             trailer.clear();
+                        }
+                        if !saw_end {
+                            aborted = true;
                         }
                         break;
                     }
@@ -886,12 +920,17 @@ fn handle_conn(
                                 file.write_all(&buf[..n])?;
                                 done += n as u64;
                                 left -= n;
-                                if last_emit.elapsed() >= Duration::from_millis(80) {
+                                let cur = base_done.saturating_add(done);
+                                let pct = (cur * 100).checked_div(progress_total).unwrap_or(0);
+                                if (progress_total > 0 && pct >= last_pct + 2)
+                                    || last_emit.elapsed() >= Duration::from_millis(60)
+                                {
+                                    last_pct = pct;
                                     last_emit = Instant::now();
                                     on_event(DropEvent::Incoming {
                                         name: final_name.clone(),
-                                        done,
-                                        total: 0,
+                                        done: progress_cap(cur),
+                                        total: progress_total,
                                         batch: hdrs.x_lumo_batch,
                                     });
                                 }
@@ -903,9 +942,12 @@ fn handle_conn(
                     }
                     // Consume trailing CRLF after chunk payload.
                     let mut crlf = String::new();
-                    if reader.read_line(&mut crlf).is_err() {
-                        aborted = true;
-                        break;
+                    match reader.read_line(&mut crlf) {
+                        Ok(0) | Err(_) => {
+                            aborted = true;
+                            break;
+                        }
+                        Ok(_) => {}
                     }
                 }
             } else {
@@ -921,14 +963,17 @@ fn handle_conn(
                             file.write_all(&buf[..n])?;
                             done += n as u64;
                             remaining -= n as u64;
-                            let pct = (done * 100).checked_div(total).unwrap_or(0);
-                            if pct >= last_pct + 4 || last_emit.elapsed() >= Duration::from_millis(80) {
+                            let cur = base_done.saturating_add(done);
+                            let pct = (cur * 100).checked_div(progress_total).unwrap_or(0);
+                            if (progress_total > 0 && pct >= last_pct + 2)
+                                || last_emit.elapsed() >= Duration::from_millis(60)
+                            {
                                 last_pct = pct;
                                 last_emit = Instant::now();
                                 on_event(DropEvent::Incoming {
                                     name: final_name.clone(),
-                                    done,
-                                    total,
+                                    done: progress_cap(cur),
+                                    total: progress_total,
                                     batch: hdrs.x_lumo_batch,
                                 });
                             }
@@ -1704,6 +1749,79 @@ mod tests {
         // Without X-Lumo-Token header, still returns 403 Forbidden.
         assert_eq!(http_req(srv.port, "GET", "/api/ping", &[], b"").0, 403);
         assert_eq!(http_req(srv.port, "GET", "/api/ping?t=stale", &[], b"").0, 403);
+        srv.stop();
+    }
+
+    #[test]
+    fn chunked_upload_with_size_and_batch_bytes_emits_matched_progress() {
+        let events: Arc<Mutex<Vec<DropEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = events.clone();
+        let tok = "99998888777766665555444433332222".to_string();
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "5566778899aabbcc".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: vec![tok.clone()],
+                qr_open: false,
+                require_lan_ip: false,
+                apk_override: Some(None),
+            },
+            Arc::new(move |ev| ev_sink.lock().unwrap().push(ev)),
+        )
+        .expect("start server");
+
+        let chunk1 = vec![0x41u8; 2000];
+        let chunk2 = vec![0x42u8; 2000];
+        let fname = format!("lumo_batch_sync_{}.bin", std::process::id());
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // Batch of 10,000 bytes total: 6,000 bytes already done before this 4,000-byte file #2/2.
+        write!(
+            s,
+            "PUT /api/upload?name={fname} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lumo-Token: {tok}\r\nTransfer-Encoding: chunked\r\nX-Lumo-Size: 4000\r\nX-Lumo-Batch: 2/2\r\nX-Lumo-Batch-Bytes: 6000/10000\r\nConnection: close\r\n\r\n{:x}\r\n",
+            chunk1.len()
+        )
+        .unwrap();
+        s.write_all(&chunk1).unwrap();
+        write!(s, "\r\n{:x}\r\n", chunk2.len()).unwrap();
+        s.write_all(&chunk2).unwrap();
+        s.write_all(b"\r\n0\r\n\r\n").unwrap();
+        s.flush().unwrap();
+
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+
+        let evs = events.lock().unwrap();
+        let incoming: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                DropEvent::Incoming { done, total, batch, .. } => Some((*done, *total, *batch)),
+                _ => None,
+            })
+            .collect();
+        assert!(incoming.len() >= 2, "expected multiple matched progress events: {incoming:?}");
+        // Initial event starts at 6000/10000 (60%), and every in-flight event is capped <= 9900/10000 until flush.
+        assert_eq!(incoming[0], (6000, 10000, Some((2, 2))));
+        for &(d, t, b) in &incoming {
+            assert_eq!(t, 10000);
+            assert_eq!(b, Some((2, 2)));
+            assert!((6000..=9900).contains(&d), "unexpected in-flight done={d}/{t}");
+        }
+        assert!(incoming.iter().any(|&(d, _, _)| d >= 8000), "expected mid-batch progress >= 8000: {incoming:?}");
+
+        let received_path = evs
+            .iter()
+            .find_map(|e| match e {
+                DropEvent::Received { path, size, .. } => {
+                    assert_eq!(*size, 4000);
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .expect("DropEvent::Received emitted");
+        let _ = fs::remove_file(&received_path);
         srv.stop();
     }
 }

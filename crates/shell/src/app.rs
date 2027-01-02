@@ -121,6 +121,8 @@ pub enum Tick {
     WeatherAnim,
     /// 60 FPS `libraries.dev/waves` Distortion Wave tick ONLY while a Phone Drop wave is playing.
     DropWave,
+    /// Short 280 ms handoff so the phone's full-screen monochrome ripple launches FIRST before the laptop bar morphs.
+    DropArrive,
 }
 
 struct TrayMenu {
@@ -340,7 +342,16 @@ pub struct App {
     bt_tracker: std::sync::Arc<std::sync::Mutex<os::bt_battery::BtBatteryTracker>>,
     /// Active DirectComposition GPU Live Wallpaper host `(child_hwnd, LiveWallpaper)` (`< 2.5 MB` RAM, 0% CPU).
     live_wall: Option<(isize, lumo_compose::LiveWallpaper)>,
+    /// True while Snipping Tool / Win+Shift+S overlay is active (temporarily drops topmost so Settings stays underneath).
+    snipping: bool,
+    /// Short-lived queue staging Phone Drop arrivals behind the phone's ripple launch.
+    pending_drop_arrivals: std::collections::VecDeque<PendingDropArrival>,
     quit: bool,
+}
+
+enum PendingDropArrival {
+    File { path: PathBuf, name: String },
+    Text(String),
 }
 
 const NOTE_TOMBSTONE_TTL: Duration = Duration::from_secs(30);
@@ -558,6 +569,8 @@ impl App {
             drop_server: None,
             bt_tracker: std::sync::Arc::new(std::sync::Mutex::new(os::bt_battery::BtBatteryTracker::new())),
             live_wall: None,
+            snipping: false,
+            pending_drop_arrivals: std::collections::VecDeque::new(),
             quit: false,
         };
         if !run.trial && !run.hands_off && a.st.cfg.look.window_anim {
@@ -1512,6 +1525,37 @@ impl App {
                     self.later(Tick::DropWave, 16);
                 }
             }
+            Tick::DropArrive => {
+                if let Some(arr) = self.pending_drop_arrivals.pop_front() {
+                    let until = Instant::now() + Duration::from_millis(4500);
+                    let msg = match arr {
+                        PendingDropArrival::File { path, name } => {
+                            let msg = format!("{} {name}", tr("Received"));
+                            self.st.drop.received_count += 1;
+                            self.st.shelf_add_paths(vec![path], Instant::now());
+                            self.sync_drop_shelf();
+                            msg
+                        }
+                        PendingDropArrival::Text(text) => {
+                            let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text));
+                            tr("Text copied from phone").to_string()
+                        }
+                    };
+                    if self.pending_drop_arrivals.is_empty() {
+                        self.st.drop.incoming = None;
+                        self.st.drop.batch = None;
+                    } else {
+                        self.after(Tick::DropArrive, 280);
+                    }
+                    self.st.drop.last_received = Some((msg.clone(), until));
+                    self.st.shelf_result = Some((msg.clone(), until));
+                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
+                    self.revealed = Some(self.st.main);
+                    self.later(Tick::DropWave, 16);
+                    self.say(tr("Phone Drop"), &msg);
+                    self.dirty |= topic::VIEW | topic::PILL;
+                }
+            }
         }
     }
 
@@ -1532,8 +1576,10 @@ impl App {
                 if !on && self.tray_click.is_some() {
                     return;
                 }
-                // Win+Shift+S / Snipping Tool overlay takes focus transiently; keep the open panel & menu alive.
-                if !on && wins::screenshot_overlay(wins::foreground()) {
+                // Win+Shift+S / Snipping Tool overlay takes focus transiently; drop topmost so Settings stays underneath!
+                let fg = wins::foreground();
+                self.sync_snipping(fg);
+                if !on && wins::screenshot_overlay(fg) {
                     return;
                 }
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
@@ -1657,6 +1703,7 @@ impl App {
             return;
         }
         if ACTIVATED.contains(&code) {
+            self.sync_snipping(h);
             self.activated();
             let game_active = self.game || wins::game_running();
             let fs_mon = wins::fullscreen(h);
@@ -1664,6 +1711,7 @@ impl App {
                 // NEVER fight HWND_TOPMOST against an active/fullscreen game, covered monitor,
                 // or screenshot overlay, and let a tray app's own popup appear over Quick settings.
                 if !game_active
+                    && !self.snipping
                     && !self.covered.contains(&s.m.id)
                     && fs_mon != Some(s.m.id)
                     && !wins::screenshot_overlay(h)
@@ -2621,47 +2669,31 @@ impl App {
             Msg::BundleImported(None) => {}
             Msg::Drop(ev) => match ev {
                 os::airdrop::DropEvent::Incoming { name, done, total, batch } => {
-                    let is_new = self.st.drop.incoming.is_none();
                     self.st.drop.incoming = Some((name, done, total));
                     self.st.drop.batch = batch;
-                    if is_new {
-                        self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
-                        self.revealed = Some(self.st.main);
-                        self.later(Tick::DropWave, 16);
-                    }
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::Canceled { name: _ } => {
-                    self.st.drop.incoming = None;
-                    self.st.drop.batch = None;
+                    if self.pending_drop_arrivals.is_empty() {
+                        self.st.drop.incoming = None;
+                        self.st.drop.batch = None;
+                    }
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
-                os::airdrop::DropEvent::Received { path, name, .. } => {
-                    let msg = format!("{} {name}", tr("Received"));
-                    let until = Instant::now() + Duration::from_millis(4500);
-                    self.st.drop.incoming = None;
-                    self.st.drop.batch = None;
-                    self.st.drop.last_received = Some((msg.clone(), until));
-                    self.st.drop.received_count += 1;
-                    self.st.shelf_add_paths(vec![path], Instant::now());
-                    self.sync_drop_shelf();
-                    self.st.shelf_result = Some((msg.clone(), until));
-                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
-                    self.revealed = Some(self.st.main);
-                    self.later(Tick::DropWave, 16);
-                    self.say(tr("Phone Drop"), &msg);
+                os::airdrop::DropEvent::Received { path, name, size } => {
+                    let total = self.st.drop.incoming.as_ref().map_or(size, |(_, _, t)| (*t).max(size)).max(1);
+                    self.st.drop.incoming = Some((name.clone(), total, total));
+                    self.pending_drop_arrivals.push_back(PendingDropArrival::File { path, name });
+                    if !self.waiting(Tick::DropArrive) {
+                        self.after(Tick::DropArrive, 280);
+                    }
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::TextReceived(text) => {
-                    let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text));
-                    let msg = tr("Text copied from phone").to_string();
-                    let until = Instant::now() + Duration::from_millis(4500);
-                    self.st.drop.last_received = Some((msg.clone(), until));
-                    self.st.shelf_result = Some((msg.clone(), until));
-                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
-                    self.revealed = Some(self.st.main);
-                    self.later(Tick::DropWave, 16);
-                    self.say(tr("Phone Drop"), &msg);
+                    self.pending_drop_arrivals.push_back(PendingDropArrival::Text(text));
+                    if !self.waiting(Tick::DropArrive) {
+                        self.after(Tick::DropArrive, 280);
+                    }
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::Paired(phone) => {
@@ -3203,6 +3235,7 @@ impl App {
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
+        self.sync_snipping(foreground);
         // Start takes focus from the game. Keep checking the window it will return to.
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut fs_monitors: Vec<(isize, bool)> = vec![];
@@ -3293,6 +3326,25 @@ impl App {
         self.aside();
         self.update_live_wallpaper_pause();
     }
+    /// Temporarily drop Lumo's overlays out of `HWND_TOPMOST` while Snipping Tool / Win+Shift+S
+    /// is open so Settings stays cleanly underneath the capture overlay, then restore afterward.
+    fn sync_snipping(&mut self, fg: isize) {
+        let active = wins::screenshot_overlay(fg);
+        if active && !self.snipping {
+            self.snipping = true;
+            for s in &self.screens {
+                s.set_topmost(false);
+            }
+        } else if !active && self.snipping {
+            self.snipping = false;
+            for s in &self.screens {
+                if !self.game && !self.covered.contains(&s.m.id) {
+                    s.set_topmost(true);
+                }
+            }
+        }
+    }
+
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
         let now = Instant::now();

@@ -425,7 +425,7 @@ impl Body {
                 }
             }
         }
-        self.last_range = Some((from, to));
+        self.last_range = Some((paint_from, paint_to));
         self.out = merge_strip_outs(&self.strip_outs);
         match self.out.ring {
             Some((r, q)) => {
@@ -546,7 +546,8 @@ impl Body {
         if (next - prev).abs() < 0.05 {
             return Ok(());
         }
-        if self.last_range != Some(self.strip_range(cx.scale)) {
+        let want = self.strip_range(cx.scale);
+        if !strips_cover_range(self.last_range, want, |i| self.strips.contains_key(&i)) {
             self.paint(cx, w, false)?;
         }
         play::scroll_to(&self.scroller.cast()?, -(next * cx.scale).round(), spring)?;
@@ -560,7 +561,8 @@ impl Body {
         if (next - prev).abs() < 0.05 {
             return Ok(());
         }
-        if self.last_range != Some(self.strip_range(cx.scale)) {
+        let want = self.strip_range(cx.scale);
+        if !strips_cover_range(self.last_range, want, |i| self.strips.contains_key(&i)) {
             self.paint(cx, w, false)?;
         }
         play::scroll_to(&self.scroller.cast()?, -(next * cx.scale).round(), spring)?;
@@ -2322,6 +2324,10 @@ fn page_to_body_px(r: Rect, body_area: Rect, scroll_pos: f32, k: f32) -> Rect {
     r.offset(-body_area.x * k, (-body_area.y + scroll_pos) * k)
 }
 
+fn strips_cover_range(last_range: Option<(i32, i32)>, want: (i32, i32), has_strip: impl Fn(i32) -> bool) -> bool {
+    last_range == Some(want) && (want.0..=want.1).all(has_strip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2691,5 +2697,15 @@ mod tests {
         // 5. Clear all: neither set contains any group -> Thanos vanish!
         assert_eq!(classify_notify_card_exit("slack", None, &expanded, &collapsed), NotifyExit::Vanish);
         assert_eq!(classify_notify_card_exit("discord", Some(0), &expanded, &collapsed), NotifyExit::Vanish);
+    }
+
+    #[test]
+    fn strip_coverage_check_catches_evicted_strip_after_again_paint() {
+        let mut live = std::collections::HashSet::new();
+        live.insert(0);
+        assert!(!strips_cover_range(Some((0, 0)), (0, 1), |i| live.contains(&i)));
+        assert!(!strips_cover_range(Some((0, 1)), (0, 1), |i| live.contains(&i)));
+        live.insert(1);
+        assert!(strips_cover_range(Some((0, 1)), (0, 1), |i| live.contains(&i)));
     }
 }

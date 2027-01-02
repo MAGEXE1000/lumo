@@ -1449,19 +1449,27 @@ fn pill(f: &mut Flow, st: &State) {
             if let Some((ref name, done, total)) = st.drop.incoming {
                 let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { -1.0 };
                 let pct = if total > 0 { format!("{}%", (frac * 100.0).round() as u32) } else { "…".into() };
-                let _ = name;
-                f.gap(12.0);
-                f.icon(g::MOBILE, 16.5, c.accent);
+                let short_name = if name.chars().count() > 16 {
+                    format!("{}…", name.chars().take(15).collect::<String>().trim_end())
+                } else {
+                    name.clone()
+                };
+                let label = match st.drop.batch {
+                    Some((idx, cnt)) if cnt > 1 => format!("{idx}/{cnt} · {short_name}"),
+                    _ => short_name,
+                };
+                f.gap(11.0);
+                f.icon(g::MOBILE, 16.0, c.accent);
+                f.gap(7.0);
+                f.text(&label, 12.2, 700, c.text);
                 f.gap(8.0);
-                f.text(tr("Phone Drop"), 12.6, 700, c.text);
-                f.gap(9.0);
-                f.add(96.0, |ui, r| {
+                f.add(76.0, |ui, r| {
                     let wr = rect(r.x, r.cy() - 7.0, r.w, 14.0);
                     ui.wavy_progress("pill:drop:wave", wr, frac, c.accent, c.track, true);
                 });
-                f.gap(8.0);
-                f.sized(&pct, "100%", 12.4, 700, c.text);
-                f.gap(13.0);
+                f.gap(7.0);
+                f.sized(&pct, "100%", 12.2, 700, c.text);
+                f.gap(12.0);
             } else if st.drag_over_shelf {
                 let lbl = tr("Drop on Shelf");
                 let lw = f.sh.measure(lbl, 13.0, 700, None).0.ceil();
@@ -1478,15 +1486,45 @@ fn pill(f: &mut Flow, st: &State) {
                 });
             } else if let Some((ref msg, until)) = st.drop.last_received {
                 if until > std::time::Instant::now() {
-                    let disp = if msg.chars().count() > 28 {
+                    let recv_prefix = format!("{} ", tr("Received"));
+                    let formatted = if let Some(fname) = msg.strip_prefix(&recv_prefix) {
+                        let short = if fname.chars().count() > 20 {
+                            format!("{}…", fname.chars().take(19).collect::<String>().trim_end())
+                        } else {
+                            fname.to_string()
+                        };
+                        format!("{} · {short}", tr("Received"))
+                    } else if msg.chars().count() > 28 {
                         format!("{}…", msg.chars().take(27).collect::<String>().trim_end())
                     } else {
                         msg.clone()
                     };
-                    f.gap(12.0);
-                    f.icon(g::CHECK, 16.0, c.good);
-                    f.gap(7.0);
-                    f.text(&disp, 12.6, 700, c.good);
+                    let thumb = st
+                        .shelf
+                        .first()
+                        .filter(|it| msg.contains(&it.name))
+                        .and_then(|it| it.path.as_ref())
+                        .and_then(|p| st.shelf_icon(&p.to_string_lossy()));
+                    f.gap(10.0);
+                    if let Some(bmp) = thumb {
+                        let sz = (f.h - 12.0).clamp(20.0, 26.0);
+                        f.add(sz + 2.0, |ui, r| {
+                            let ir = r.center(sz, sz);
+                            ui.p.image(&bmp, ir, 6.0, 1.0);
+                            ui.p.stroke(ir, 6.0, 1.0, c.line);
+                            let badge = rect(ir.right() - 9.0, ir.bottom() - 9.0, 11.0, 11.0);
+                            ui.p.circle(badge.cx(), badge.cy(), 5.5, c.good);
+                            ui.p.icon(g::CHECK, badge, 7.5, ink_on(c.good));
+                        });
+                    } else {
+                        f.add(20.0, |ui, r| {
+                            let cr = r.center(20.0, 20.0);
+                            ui.p.circle(cr.cx(), cr.cy(), 10.0, c.good.alpha(if c.dark { 0.22 } else { 0.16 }));
+                            ui.p.icon(g::CHECK, cr, 13.0, c.good);
+                        });
+                    }
+                    f.gap(8.0);
+                    f.text(&formatted, 12.4, 700, c.text);
                     f.gap(13.0);
                 } else {
                     let count = st.shelf.len();
