@@ -3100,8 +3100,11 @@ impl App {
         } else {
             self.st.cfg.capture.shot_include_cursor
         };
+        let open_editor = self.st.cfg.capture.shot_open_editor;
+        let accent = self.st.pal.accent;
+        let accent_rgb = (accent.r, accent.g, accent.b);
         let link = self.link.clone();
-        os::capture::run_capture_overlay(mode, mon_rect, include_cursor, move |res| {
+        os::capture::run_capture_overlay(mode, mon_rect, include_cursor, open_editor, accent_rgb, move |res| {
             link.send(Msg::CaptureDone(res));
         });
     }
@@ -3141,47 +3144,60 @@ impl App {
     fn on_capture_done(&mut self, res: os::capture::CaptureResult) {
         match res {
             os::capture::CaptureResult::Canceled => {}
-            os::capture::CaptureResult::Shot { pixels, .. } => {
-                if self.st.cfg.capture.shot_copy_clipboard {
-                    self.last_clip_drop_at = Some(Instant::now());
-                    let _ = os::image::copy_pixels_to_clipboard(&pixels);
-                }
-                if self.st.cfg.capture.shot_open_editor {
-                    self.open_shot_editor(pixels, None);
-                } else {
-                    match os::capture::save_screenshot(&pixels, self.st.cfg.capture.shot_quality, None) {
-                        Ok(path) => {
-                            let now = Instant::now();
-                            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Screenshot.png".into());
-                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                            let path_str = path.to_string_lossy().to_string();
-                            self.st.shelf_add_paths(vec![path], now);
-                            let shelf_id = self.st.shelf.first().map(|it| it.id);
-                            self.sync_drop_shelf();
-                            self.st.wanted.borrow_mut().insert(format!("{}{}", crate::icons::BIG, path_str));
-                            self.st.wanted.borrow_mut().insert(format!("preview:{path_str}"));
-                            self.st.drop_preview = Some(DropPreview {
-                                name,
-                                size,
-                                kind: DropPreviewKind::Image(path_str),
-                                shelf_id,
-                                shown_at: now,
-                            });
-                            if !self.game && (self.shown.panel.is_none() || self.panel() == Some(&What::DropPreview)) {
-                                let from = self
-                                    .screens
-                                    .iter()
-                                    .find(|s| s.m.id == self.st.main)
-                                    .and_then(|s| s.island(Island::Pill))
-                                    .unwrap_or(rect(0.0, 0.0, 1.0, 1.0));
-                                self.open_soft(What::DropPreview, self.st.main, from);
-                                self.after(Tick::DropPreviewClose, 4200);
-                            } else {
-                                self.say(tr("Screenshot saved"), tr("Saved to your Screenshots folder"));
-                            }
-                            self.dirty |= topic::VIEW | topic::PILL | topic::ICONS;
+            os::capture::CaptureResult::Shot { pixels, rect: _, action } => {
+                use os::capture::ShotAction;
+                let now = Instant::now();
+                match action {
+                    ShotAction::Copy => {
+                        self.last_clip_drop_at = Some(now);
+                        match os::image::copy_pixels_to_clipboard(&pixels) {
+                            Ok(()) => self.say(tr("Screenshot"), tr("Screenshot copied")),
+                            Err(e) => self.say(tr("That did not work"), &format!("{e}")),
                         }
-                        Err(e) => self.say(tr("That did not work"), &format!("{e}")),
+                    }
+                    ShotAction::Save | ShotAction::Shelf => {
+                        if self.st.cfg.capture.shot_copy_clipboard {
+                            self.last_clip_drop_at = Some(now);
+                            let _ = os::image::copy_pixels_to_clipboard(&pixels);
+                        }
+                        match os::capture::save_screenshot(&pixels, self.st.cfg.capture.shot_quality, None) {
+                            Ok(path) => {
+                                let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Screenshot.png".into());
+                                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                let path_str = path.to_string_lossy().to_string();
+                                let shelf_id = if action == ShotAction::Shelf {
+                                    self.st.shelf_add_paths(vec![path], now);
+                                    self.sync_drop_shelf();
+                                    self.st.shelf.first().map(|it| it.id)
+                                } else {
+                                    self.keep(lumo_core::stash::StashKind::Image(path_str.clone()));
+                                    None
+                                };
+                                self.st.wanted.borrow_mut().insert(format!("{}{}", crate::icons::BIG, path_str));
+                                self.st.wanted.borrow_mut().insert(format!("preview:{path_str}"));
+                                self.st.drop_preview = Some(DropPreview {
+                                    name,
+                                    size,
+                                    kind: DropPreviewKind::Image(path_str),
+                                    shelf_id,
+                                    shown_at: now,
+                                });
+                                if !self.game && (self.shown.panel.is_none() || self.panel() == Some(&What::DropPreview)) {
+                                    let from = self
+                                        .screens
+                                        .iter()
+                                        .find(|s| s.m.id == self.st.main)
+                                        .and_then(|s| s.island(Island::Pill))
+                                        .unwrap_or(rect(0.0, 0.0, 1.0, 1.0));
+                                    self.open_soft(What::DropPreview, self.st.main, from);
+                                    self.after(Tick::DropPreviewClose, 4200);
+                                } else {
+                                    self.say(tr("Screenshot saved"), tr("Saved to your Screenshots folder"));
+                                }
+                                self.dirty |= topic::VIEW | topic::PILL | topic::ICONS;
+                            }
+                            Err(e) => self.say(tr("That did not work"), &format!("{e}")),
+                        }
                     }
                 }
             }

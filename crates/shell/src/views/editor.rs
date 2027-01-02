@@ -18,19 +18,31 @@ const BOT_H: f32 = 34.0;
 const GAP: f32 = 12.0;
 
 const SWATCHES: &[(&str, u32)] = &[
+    ("Red", 0xFFEF_4444),
+    ("Yellow", 0xFFFA_CC15),
+    ("Green", 0xFF22_C55E),
+    ("Blue", 0xFF3B_82F6),
     ("White", 0xFFFF_FFFF),
-    ("Red", 0xFFFF_453A),
-    ("Amber", 0xFFFF_9F0A),
-    ("Green", 0xFF30_D158),
-    ("Sky", 0xFF38_BDF8),
-    ("Ink", 0xFF11_1114),
+    ("Dark", 0xFF18_181B),
 ];
 
-const THICKNESSES: &[(&str, f32)] = &[
-    ("S", 2.2),
-    ("M", 4.0),
-    ("L", 7.0),
+const THICKNESSES: &[(&str, f32, f32)] = &[
+    ("Small", 2.2, 2.5),
+    ("Medium", 4.0, 4.0),
+    ("Large", 7.0, 5.5),
 ];
+
+fn tool_label(t: AnnotationTool) -> &'static str {
+    match t {
+        AnnotationTool::Pen => "Pen",
+        AnnotationTool::Highlighter => "Highlight",
+        AnnotationTool::Arrow => "Arrow",
+        AnnotationTool::Rect => "Rectangle",
+        AnnotationTool::Blur => "Blur",
+        AnnotationTool::Text => "Text",
+        AnnotationTool::Crop => "Crop",
+    }
+}
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let max_w = (ctx.w - 40.0).clamp(720.0, 1200.0);
@@ -76,11 +88,11 @@ pub fn draw(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
     ui.out.entrance = Some(Entrance::card(0));
 
-    // Row 1: Spacious floating obsidian toolbar — 7 tool pills on left, Copy / Save / Shelf / Close on right.
+    // Row 1: Clean obsidian floating toolbar — 7 icon-only tool buttons on left, Copy / Save / Shelf / Close on right.
     let top = a.cut_top(TOP_H);
     a.cut_top(10.0);
     ui.p.fill(top, 16.0, c.card);
-    ui.p.stroke(top, 16.0, 1.0, c.line.alpha(if c.dark { 0.72 } else { 0.85 }));
+    ui.p.stroke(top, 16.0, 1.0, c.line.alpha(0.35));
     let mut ti = top.inset(8.0, 6.0);
 
     // Right-side primary & secondary CTAs (`34px` tall, generous typography).
@@ -110,56 +122,43 @@ pub fn draw(ui: &mut Ui) {
 
     // Subtle hairline separator between tools and export CTAs.
     let div_x = ti.right();
-    ui.p.fill(rect(div_x, ti.y + 6.0, 1.0, ti.h - 12.0), 0.0, c.line.alpha(0.75));
+    ui.p.fill(rect(div_x, ti.y + 6.0, 1.0, ti.h - 12.0), 0.0, c.line.alpha(0.35));
     ti.cut_right(12.0);
 
-    // Left: 7 spacious `36px`-tall annotation tool pills (labels shown whenever all fit comfortably).
-    let tools: [(AnnotationTool, char, &str); 7] = [
-        (AnnotationTool::Pen, g::PENCIL, "Pen"),
-        (AnnotationTool::Highlighter, g::BRUSH, "Highlight"),
-        (AnnotationTool::Arrow, g::EXTERNAL, "Arrow"),
-        (AnnotationTool::Rect, g::SQUARE, "Rect"),
-        (AnnotationTool::Blur, g::EYE_OFF, "Blur"),
-        (AnnotationTool::Text, g::TEXT, "Text"),
-        (AnnotationTool::Crop, g::SNIP, "Crop"),
+    // Left: 7 crisp icon-only tool buttons (`34×34`, `9px` radius — zero truncated labels ever).
+    let tools: [(AnnotationTool, char); 7] = [
+        (AnnotationTool::Arrow, g::EXTERNAL),
+        (AnnotationTool::Rect, g::SQUARE),
+        (AnnotationTool::Pen, g::PENCIL),
+        (AnnotationTool::Text, g::TEXT),
+        (AnnotationTool::Highlighter, g::BRUSH),
+        (AnnotationTool::Blur, g::EYE_OFF),
+        (AnnotationTool::Crop, g::SNIP),
     ];
-    let total_labeled_w: f32 = tools
-        .iter()
-        .map(|(_, _, lbl)| (ui.p.measure(lbl, 12.2, 600).ceil() + 40.0).clamp(62.0, 96.0) + 5.0)
-        .sum();
-    let show_lbl = ti.w >= total_labeled_w;
-    for (tool, glyph, label) in tools {
-        let on = st.editor.tool == tool;
-        let btn_w = if show_lbl {
-            (ui.p.measure(label, 12.2, 600).ceil() + 40.0).clamp(62.0, 96.0)
-        } else {
-            36.0
-        };
-        if ti.w < btn_w {
+    for (tool, glyph) in tools {
+        if ti.w < 34.0 {
             break;
         }
-        let br = ti.cut_left(btn_w).center(btn_w, 36.0);
-        ui.p.fill(br, 11.0, if on { c.accent } else { c.well.alpha(0.55) });
-        let fg = if on { c.on_accent } else { c.text };
-        if show_lbl {
-            let mut bi = br.inset(11.0, 0.0);
-            ui.p.icon(glyph, bi.cut_left(15.0), 15.0, fg);
-            bi.cut_left(5.0);
-            ui.text(label, bi, 12.2, if on { 700 } else { 600 }, fg);
+        let on = st.editor.tool == tool;
+        let label = tool_label(tool);
+        let br = ti.cut_left(34.0).center(34.0, 34.0);
+        if on {
+            ui.p.fill(br, 9.0, c.accent.alpha(0.24));
         } else {
-            ui.p.icon(glyph, br, 16.0, fg);
+            ui.p.fill(br, 9.0, c.well.alpha(0.45));
         }
-        let s = ui.spot(br, label, 11.0, Act::EditorTool(tool));
+        ui.p.icon(glyph, br, 16.0, if on { c.accent } else { c.text });
+        let s = ui.spot(br, label, 9.0, Act::EditorTool(tool));
         s.role = Role::Toggle(on);
         s.tip = Some(label.into());
         ti.cut_left(5.0);
     }
 
-    // Row 2: Refined options rail — Swatches (`26px` hit, `9px` dot) + S/M/L segmented pill + Undo / Redo / Clear.
+    // Row 2: Refined options rail — Swatches + 3 visual dot sizes + Active tool name + Undo / Redo / Clear.
     let sub = a.cut_top(SUB_H);
     a.cut_top(GAP);
     ui.p.fill(sub, 14.0, c.well);
-    ui.p.stroke(sub, 14.0, 1.0, c.line.alpha(0.65));
+    ui.p.stroke(sub, 14.0, 1.0, c.line.alpha(0.35));
     let mut si = sub.inset(10.0, 5.0);
 
     // Right: Clear + Redo + Undo.
@@ -192,40 +191,47 @@ pub fn draw(ui: &mut Ui) {
     }
     si.cut_right(12.0);
 
-    // Left: 6 crisp color swatches (`26px` hit circle, `9px` radius dot, sleek white active ring).
+    // Left: 6 crisp color swatches (`26px` hit circle, `8.5px` radius dot, sleek white active ring).
     for &(name, argb) in SWATCHES {
-        let sr = si.cut_left(28.0).center(26.0, 26.0);
+        let sr = si.cut_left(26.0).center(26.0, 26.0);
         let on = st.editor.color == argb;
         let col = argb_color(argb);
         if on {
-            ui.p.stroke(rect(sr.cx() - 12.0, sr.cy() - 12.0, 24.0, 24.0), 12.0, 1.8, Color::WHITE);
+            ui.p.stroke(rect(sr.cx() - 11.5, sr.cy() - 11.5, 23.0, 23.0), 11.5, 1.8, Color::WHITE);
         }
-        ui.p.circle(sr.cx(), sr.cy(), 9.0, col);
-        ui.p.stroke(rect(sr.cx() - 9.0, sr.cy() - 9.0, 18.0, 18.0), 9.0, 1.0, c.line.alpha(0.8));
+        ui.p.circle(sr.cx(), sr.cy(), 8.5, col);
+        ui.p.stroke(rect(sr.cx() - 8.5, sr.cy() - 8.5, 17.0, 17.0), 8.5, 1.0, c.line.alpha(0.35));
         let s = ui.spot(sr, name, 13.0, Act::EditorColor(argb));
         s.role = Role::Toggle(on);
         s.tip = Some(name.into());
-        si.cut_left(6.0);
+        si.cut_left(5.0);
     }
 
     si.cut_left(8.0);
-    ui.p.fill(rect(si.x, si.y + 4.0, 1.0, si.h - 8.0), 0.0, c.line.alpha(0.75));
-    si.cut_left(12.0);
+    ui.p.fill(rect(si.x, si.y + 4.0, 1.0, si.h - 8.0), 0.0, c.line.alpha(0.35));
+    si.cut_left(10.0);
 
-    // Segmented S / M / L thickness pill.
-    let seg_w = 104.0;
-    let seg_r = si.cut_left(seg_w).center(seg_w, 28.0);
-    ui.p.fill(seg_r, 10.0, c.card);
-    ui.p.stroke(seg_r, 10.0, 1.0, c.line.alpha(0.65));
-    let seg_cols = seg_r.inset(3.0, 3.0).columns(THICKNESSES.len(), 2.0);
-    for (&(lbl, thick), cell) in THICKNESSES.iter().zip(seg_cols) {
+    // 3 clean visual size-dot pills (`28×26`, radii `2.5 / 4.0 / 5.5` — zero "S M L" text).
+    for &(name, thick, dot_r) in THICKNESSES {
         let on = (st.editor.thickness - thick).abs() < 0.75;
+        let pr = si.cut_left(28.0).center(28.0, 26.0);
         if on {
-            ui.p.fill(cell, 7.5, c.accent);
+            ui.p.fill(pr, 8.0, c.accent.alpha(0.24));
+        } else {
+            ui.p.fill(pr, 8.0, c.card.alpha(0.75));
         }
-        ui.center(lbl, cell, 11.6, 700, if on { c.on_accent } else { c.dim });
-        let s = ui.spot(cell, lbl, 7.5, Act::EditorThickness(thick));
+        ui.p.circle(pr.cx(), pr.cy(), dot_r, if on { c.accent } else { c.dim });
+        let s = ui.spot(pr, name, 8.0, Act::EditorThickness(thick));
         s.role = Role::Toggle(on);
+        s.tip = Some(name.into());
+        si.cut_left(4.0);
+    }
+
+    // Active tool full name rendered cleanly right next to the size dots.
+    si.cut_left(10.0);
+    let active_lbl = tool_label(st.editor.tool);
+    if si.w >= 48.0 {
+        ui.text(active_lbl, si, 12.0, 600, c.dim);
     }
 
     // Bottom status bar (reserved before computing centered canvas stage).
@@ -234,7 +240,7 @@ pub fn draw(ui: &mut Ui) {
 
     // Center interactive canvas stage (`16px` rounded obsidian frame).
     ui.p.fill(a, 16.0, if c.dark { rgb(0x09090B) } else { c.well });
-    ui.p.stroke(a, 16.0, 1.0, c.line.alpha(0.75));
+    ui.p.stroke(a, 16.0, 1.0, c.line.alpha(0.35));
 
     let (img_w, img_h) = st
         .editor
@@ -312,7 +318,7 @@ pub fn draw(ui: &mut Ui) {
     let res_w = (ui.p.measure(&res_s, 11.8, 700).ceil() + 20.0).clamp(72.0, 130.0);
     let res_p = bot.cut_left(res_w).center(res_w, 24.0);
     ui.p.fill(res_p, 12.0, c.card);
-    ui.p.stroke(res_p, 12.0, 1.0, c.line.alpha(0.6));
+    ui.p.stroke(res_p, 12.0, 1.0, c.line.alpha(0.35));
     ui.center(&res_s, res_p, 11.8, 700, c.text);
     bot.cut_left(8.0);
 
@@ -340,7 +346,7 @@ fn draw_toolbar_cta(ui: &mut Ui, r: Rect, glyph: char, label: &str, primary: boo
     let c = ui.c;
     ui.p.fill(r, 11.0, if primary { c.accent } else { c.well });
     if !primary {
-        ui.p.stroke(r, 11.0, 1.0, c.line.alpha(0.75));
+        ui.p.stroke(r, 11.0, 1.0, c.line.alpha(0.35));
     }
     let fg = if primary { c.on_accent } else { c.text };
     let mut inner = r.inset(11.0, 0.0);

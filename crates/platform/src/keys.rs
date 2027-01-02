@@ -458,6 +458,11 @@ impl Machine {
             }
         }
 
+        // Bare PrintScreen (`VK_SNAPSHOT`, 0x2C) launches Lumo's native capture overlay when enabled.
+        if v == VK_SNAPSHOT && mod_mask == 0 && on.capture_shot && !on.switching {
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Capture) };
+        }
+
         if on.volume && !self.win {
             let k = match v {
                 VK_VOLUME_UP => Some(Key::VolumeUp),
@@ -1185,5 +1190,20 @@ mod tests {
         let off = On { capture_shot: false, capture_record: false, ..ALL };
         assert!(run(&mut Machine::default(), &off, &[(LWIN, true), (SHIFT, true), (S, true), (S, false), (SHIFT, false), (LWIN, false)]).iter().all(|v| *v == Verdict::default()));
         assert!(run(&mut Machine::default(), &off, &[(LWIN, true), (SHIFT, true), (R, true), (R, false), (SHIFT, false), (LWIN, false)]).iter().all(|v| *v == Verdict::default()));
+
+        // Bare PrintScreen (`VK_SNAPSHOT`) triggers Key::Capture when capture_shot is enabled,
+        // and leaves Alt+PrintScreen / Win+PrintScreen / disabled PrintScreen to Windows.
+        const PRTSC: u16 = VK_SNAPSHOT.0;
+        let on_shot = On { capture_shot: true, ..ALL };
+        let vp = run(&mut Machine::default(), &on_shot, &[(PRTSC, true), (PRTSC, true), (PRTSC, false)]);
+        assert_eq!(vp[0], Verdict { swallow: true, mask: false, key: Some(Key::Capture) });
+        assert_eq!(vp[1], Verdict { swallow: true, mask: false, key: None }, "repeat must not re-fire");
+        assert!(vp[2].swallow);
+
+        // Modified PrintScreen (Alt+PrtSc) and disabled PrintScreen pass through cleanly.
+        let alt_p = run(&mut Machine::default(), &on_shot, &[(ALT, true), (PRTSC, true), (PRTSC, false), (ALT, false)]);
+        assert!(alt_p.iter().all(|v| *v == Verdict::default()));
+        let off_p = run(&mut Machine::default(), &off, &[(PRTSC, true), (PRTSC, false)]);
+        assert!(off_p.iter().all(|v| *v == Verdict::default()));
     }
 }
