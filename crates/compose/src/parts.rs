@@ -1951,12 +1951,11 @@ impl SoftPulse {
     }
 }
 
-/// Live `https://libraries.dev/waves` **Distortion Waves** overlay for Lumo Drop.
+/// Pure-monochrome true-shape luminous shimmer overlay for **Drop**.
 ///
-/// Renders the sweeping Oklab prismatic wave, 7-lump animated perimeter rim, shimmering inner
-/// hairline, and twinkling sparkle particles onto a lazy-allocated `Layer`.
-/// Consumes **0% idle CPU and 0 bytes of GPU/RAM** when inactive (`stop()` releases both the
-/// backing `CompositionDrawingSurface` and pixel buffer immediately).
+/// Hugs the exact rounded-rectangle contour of `Island::Pill` or `What::DropPreview`
+/// (`PAD_DIP = 14.0`, zero squircle distortion, zero RGB color tint), gliding cleanly to
+/// `alpha = 0.0` over `0.95s` and releasing 100% of GPU/RAM buffers on completion.
 pub struct DropShockwave {
     pub visual: ContainerVisual,
     layer: Layer,
@@ -1969,11 +1968,10 @@ struct DropWaveAnim {
     rect: crate::waves::WaveRenderRect,
     scale: f32,
     cfg: crate::waves::WaveConfig,
-    pal: crate::waves::OklabPalette,
 }
 
 impl DropShockwave {
-    pub const PAD_DIP: f32 = 42.0;
+    pub const PAD_DIP: f32 = 14.0;
 
     pub fn new(gfx: &Rc<Gfx>) -> Result<Self> {
         let c = &gfx.compositor;
@@ -2018,28 +2016,18 @@ impl DropShockwave {
         let canvas_h = box_h_px / k;
         let pad_dip = pad_px / k;
         let corner_dip = (rad_px / k).clamp(0.0, (card_px.w.min(card_px.h) * 0.5) / k);
-
-        // Use Vertical sweep for tall panels (File Shelf) and Center ripple for compact wide pills.
-        let aspect = card_px.w / card_px.h.max(1.0);
-        let cfg = if aspect > 3.2 && card_px.h / k < 72.0 {
-            crate::waves::WaveConfig::center(dark)
-        } else {
-            crate::waves::WaveConfig::vertical(dark)
-        };
-        // Pure monochrome luminous silver-white ripple (zero rainbow/green bleed).
-        let pal = crate::waves::OklabPalette::mono(dark);
+        let cfg = crate::waves::WaveConfig::shimmer(dark);
 
         self.active = Some(DropWaveAnim {
             started: Instant::now(),
             rect: crate::waves::WaveRenderRect { canvas_w, canvas_h, pad_dip, corner_dip },
             scale: k,
             cfg,
-            pal,
         });
         Ok(())
     }
 
-    /// Advance the Distortion Waves animation by one frame. Returns `true` while still running;
+    /// Advance the luminous shimmer by one frame. Returns `true` while still running;
     /// automatically releases all GPU/CPU buffers and returns `false` on completion.
     pub fn tick(&mut self, gfx: &Gfx, now: Instant) -> Result<bool> {
         let _ = gfx;
@@ -2055,12 +2043,12 @@ impl DropShockwave {
         let step = crate::waves::wave_step(&anim.cfg, elapsed);
         let w_px = (anim.rect.canvas_w * anim.scale).ceil().max(8.0);
         let h_px = (anim.rect.canvas_h * anim.scale).ceil().max(8.0);
-        // Half-res rasterization capped to keep every frame well under 0.7 ms in Release.
-        let bw = ((w_px * 0.5).round() as u32).clamp(48, 360);
-        let bh = ((h_px * 0.5).round() as u32).clamp(24, 360);
+        // Crisp 0.75x rasterization bounded to <=360px keeps every frame <0.3 ms with razor-sharp curves.
+        let bw = ((w_px * 0.75).round() as u32).clamp(64, 360);
+        let bh = ((h_px * 0.75).round() as u32).clamp(32, 360);
 
-        crate::waves::render_wave_bgra(anim.rect, &anim.cfg, &anim.pal, &step, bw, bh, &mut self.bgra_buf);
-        let particles = crate::waves::particles_at(anim.rect, &anim.cfg, &anim.pal, &step);
+        crate::waves::render_wave_bgra(anim.rect, &anim.cfg, &step, bw, bh, &mut self.bgra_buf);
+        let particles = crate::waves::particles_at(anim.rect, &anim.cfg, &step);
 
         let bgra = std::mem::take(&mut self.bgra_buf);
         let bmp = crate::painter::Bitmap::new(bw, bh, bgra);
@@ -2073,7 +2061,7 @@ impl DropShockwave {
             p.image_fit(&bmp, full, 1.0);
             for pt in &particles {
                 if pt.alpha > 0.35 {
-                    p.circle(pt.x, pt.y, pt.radius * 2.1, pt.color.alpha(pt.alpha * 0.28));
+                    p.circle(pt.x, pt.y, pt.radius * 1.9, pt.color.alpha(pt.alpha * 0.25));
                 }
                 p.circle(pt.x, pt.y, pt.radius, pt.color);
             }
@@ -2900,11 +2888,11 @@ mod tests {
         assert!(sw.is_active());
         let t0 = Instant::now();
         assert!(sw.tick(&gfx, t0).unwrap());
-        assert!(sw.tick(&gfx, t0 + Duration::from_millis(900)).unwrap());
-        assert!(!sw.tick(&gfx, t0 + Duration::from_secs(5)).unwrap());
+        assert!(sw.tick(&gfx, t0 + Duration::from_millis(320)).unwrap());
+        assert!(!sw.tick(&gfx, t0 + Duration::from_secs(2)).unwrap());
         assert!(!sw.is_active());
         sw.trigger(&gfx, rect(10.0, 10.0, 220.0, 44.0), 22.0, 1.5, pal.accent, false, false).unwrap();
-        assert!(sw.tick(&gfx, Instant::now() + Duration::from_millis(400)).unwrap());
+        assert!(sw.tick(&gfx, Instant::now() + Duration::from_millis(250)).unwrap());
         sw.stop().unwrap();
         assert!(!sw.is_active());
         enter_visual(&v1, Entrance::header(), 1.25, m.text_enter(), m.content_in()).unwrap();

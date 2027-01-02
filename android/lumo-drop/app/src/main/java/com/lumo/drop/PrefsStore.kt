@@ -16,7 +16,10 @@ data class PairedPc(
     val token: String,
     val lastIp: String,
     val port: Int,
-    val udpPort: Int
+    val udpPort: Int,
+    val apkVersionCode: Int? = null,
+    val apkVersionName: String? = null,
+    val apkPath: String? = null
 )
 
 object PrefsStore {
@@ -116,7 +119,7 @@ object PrefsStore {
             val iconBitmap = renderShortcutAvatarBitmap()
             val shortcut = ShortcutInfoCompat.Builder(appCtx, SHORTCUT_ID_PC)
                 .setShortLabel(label.take(24))
-                .setLongLabel("Send to $label")
+                .setLongLabel("Drop to $label")
                 .setIcon(IconCompat.createWithAdaptiveBitmap(iconBitmap))
                 .setCategories(setOf(SHARE_TARGET_CATEGORY))
                 .setLongLived(true)

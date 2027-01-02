@@ -64,6 +64,12 @@ pub enum Grab {
         orig: (f32, f32),
         moved: bool,
     },
+    /// Active freehand/shape/blur/crop stroke inside `What::ShotEditor`'s `canvas_rect`.
+    Annotate {
+        win: isize,
+        slot: Slot,
+        canvas: Rect,
+    },
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -266,6 +272,33 @@ impl App {
                         }
                     } else if let Some(p) = &mut self.shown.panel {
                         p.offset = next;
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Grab::Annotate { win, slot, canvas } => {
+                if *win != h || canvas.w <= 1.0 || canvas.h <= 1.0 {
+                    return;
+                }
+                let (slot, canvas) = (*slot, *canvas);
+                let local = self.screens[n].surface(slot).map(|s| (x - s.rect.x, y - s.rect.y)).unwrap_or((x, y));
+                let nx = ((local.0 - canvas.x) / canvas.w).clamp(0.0, 1.0);
+                let ny = ((local.1 - canvas.y) / canvas.h).clamp(0.0, 1.0);
+                if self.st.editor.tool == lumo_core::annotate::AnnotationTool::Crop {
+                    if let Some((start, _)) = self.st.editor.crop_drag {
+                        self.st.editor.crop_drag = Some((start, (nx, ny)));
+                        self.dirty |= topic::VIEW;
+                    }
+                } else if let Some(ref mut ann) = self.st.editor.active {
+                    match &mut ann.kind {
+                        lumo_core::annotate::AnnotationKind::Pen(pts) | lumo_core::annotate::AnnotationKind::Highlighter(pts) => {
+                            if pts.last().is_none_or(|p| (p.0 - nx).hypot(p.1 - ny) > 0.002) {
+                                pts.push((nx, ny));
+                            }
+                        }
+                        lumo_core::annotate::AnnotationKind::Arrow { to, .. } => *to = (nx, ny),
+                        lumo_core::annotate::AnnotationKind::Rect { b, .. } | lumo_core::annotate::AnnotationKind::Blur { b, .. } => *b = (nx, ny),
+                        lumo_core::annotate::AnnotationKind::Text { .. } => {}
                     }
                     self.dirty |= topic::VIEW;
                 }
@@ -566,6 +599,54 @@ impl App {
             return;
         };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
+            // Inside `What::ShotEditor`'s canvas viewport: begin annotation stroke / crop / text placement.
+            if button == Button::Left && self.panel() == Some(&What::ShotEditor) && slot == Slot::Sheet {
+                let canvas = self.st.editor.canvas_rect.get();
+                let local = self.screens[n].surface(slot).map(|s| (x - s.rect.x, y - s.rect.y)).unwrap_or((x, y));
+                if canvas.w > 1.0 && canvas.h > 1.0 && canvas.contains(local.0, local.1) {
+                    if wins::foreground() != h {
+                        self.keep_open(h);
+                    }
+                    let nx = ((local.0 - canvas.x) / canvas.w).clamp(0.0, 1.0);
+                    let ny = ((local.1 - canvas.y) / canvas.h).clamp(0.0, 1.0);
+                    let tool = self.st.editor.tool;
+                    if tool == lumo_core::annotate::AnnotationTool::Text {
+                        if self.st.editor.text_at.is_some() {
+                            self.commit_editor_text();
+                        }
+                        self.st.editor.text_at = Some((nx, ny));
+                        self.st.drafts.insert(Field::EditorText, TextBox::default());
+                        self.set_field(Some(Field::EditorText));
+                        self.dirty |= topic::VIEW | topic::EDIT;
+                        return;
+                    }
+                    if self.st.editor.text_at.is_some() {
+                        self.commit_editor_text();
+                    }
+                    if tool == lumo_core::annotate::AnnotationTool::Crop {
+                        self.st.editor.crop_drag = Some(((nx, ny), (nx, ny)));
+                        self.st.editor.active = None;
+                    } else {
+                        let kind = match tool {
+                            lumo_core::annotate::AnnotationTool::Pen => lumo_core::annotate::AnnotationKind::Pen(vec![(nx, ny)]),
+                            lumo_core::annotate::AnnotationTool::Highlighter => lumo_core::annotate::AnnotationKind::Highlighter(vec![(nx, ny)]),
+                            lumo_core::annotate::AnnotationTool::Arrow => lumo_core::annotate::AnnotationKind::Arrow { from: (nx, ny), to: (nx, ny) },
+                            lumo_core::annotate::AnnotationTool::Rect => lumo_core::annotate::AnnotationKind::Rect { a: (nx, ny), b: (nx, ny) },
+                            lumo_core::annotate::AnnotationTool::Blur => lumo_core::annotate::AnnotationKind::Blur { a: (nx, ny), b: (nx, ny) },
+                            lumo_core::annotate::AnnotationTool::Text | lumo_core::annotate::AnnotationTool::Crop => unreachable!(),
+                        };
+                        self.st.editor.active = Some(lumo_core::annotate::Annotation {
+                            kind,
+                            color: self.st.editor.color,
+                            thickness: self.st.editor.thickness,
+                        });
+                    }
+                    win::capture(Some(h));
+                    self.grab = Grab::Annotate { win: h, slot, canvas };
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+            }
             // On an empty part of a bar island, left-click or right-click morphs the bar menu cleanly.
             if self.is_island(n, slot) && matches!(button, Button::Right | Button::Left) {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
@@ -743,6 +824,28 @@ impl App {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Grab::Annotate { .. } => {
+                if let Some((a, b)) = self.st.editor.crop_drag.take() {
+                    let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+                    let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+                    if x1 - x0 > 0.02 && y1 - y0 > 0.02 {
+                        self.st.editor.doc.crop = Some((x0, y0, x1, y1));
+                    }
+                } else if let Some(ann) = self.st.editor.active.take() {
+                    let keep = match &ann.kind {
+                        lumo_core::annotate::AnnotationKind::Pen(pts) | lumo_core::annotate::AnnotationKind::Highlighter(pts) => !pts.is_empty(),
+                        lumo_core::annotate::AnnotationKind::Arrow { from, to } => (from.0 - to.0).hypot(from.1 - to.1) > 0.004,
+                        lumo_core::annotate::AnnotationKind::Rect { a, b } | lumo_core::annotate::AnnotationKind::Blur { a, b } => {
+                            (b.0 - a.0).abs() > 0.004 && (b.1 - a.1).abs() > 0.004
+                        }
+                        lumo_core::annotate::AnnotationKind::Text { text, .. } => !text.is_empty(),
+                    };
+                    if keep {
+                        self.st.editor.doc.push(ann);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
             Grab::Window => self.drop_window(),
             _ => {}
         }
@@ -783,6 +886,11 @@ impl App {
             Grab::LiveFloat => {
                 self.shown.live_drag = None;
                 self.st.live_snap_preview = None;
+                self.dirty |= topic::VIEW;
+            }
+            Grab::Annotate { .. } => {
+                self.st.editor.active = None;
+                self.st.editor.crop_drag = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Panel { .. } => {
@@ -1589,6 +1697,45 @@ impl App {
                 _ => {}
             }
         }
+        if !menu && self.panel() == Some(&What::ShotEditor) {
+            if self.st.field == Some(Field::EditorText) {
+                if k == VK_ESCAPE {
+                    self.st.editor.text_at = None;
+                    self.st.drafts.remove(&Field::EditorText);
+                    self.set_field(None);
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                    return;
+                }
+            } else {
+                match k {
+                    VK_Z if ctrl && shift => {
+                        self.act(Act::EditorRedo, self.keyboard());
+                        return;
+                    }
+                    VK_Z if ctrl => {
+                        self.act(Act::EditorUndo, self.keyboard());
+                        return;
+                    }
+                    VK_Y if ctrl => {
+                        self.act(Act::EditorRedo, self.keyboard());
+                        return;
+                    }
+                    VK_C if ctrl => {
+                        self.act(Act::EditorCopy, self.keyboard());
+                        return;
+                    }
+                    VK_S if ctrl => {
+                        self.act(Act::EditorSave, self.keyboard());
+                        return;
+                    }
+                    VK_ESCAPE => {
+                        self.close(true);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match k {
             VK_Z if ctrl && !menu && self.st.active_undo().is_some() && self.can_undo_shortcut() => {
                 self.act(Act::UndoDelete, self.keyboard());
@@ -1870,6 +2017,8 @@ impl App {
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => toggle(self, What::Notifications, false),
             Key::TaskManager => toggle(self, What::Tasks, false),
+            Key::Capture => self.start_capture(lumo_core::config::CaptureMode::Region),
+            Key::CaptureRecord => self.start_capture(lumo_core::config::CaptureMode::Record),
             Key::Tray => {
                 self.open(What::Background, Some(self.here()), None);
                 self.focus_tray = true;
@@ -1979,7 +2128,12 @@ impl App {
         let program = match k {
             VK_L => return util::session::lock(),
             VK_UP | VK_DOWN => return wins::resize(wins::foreground(), k == VK_UP),
-            VK_S if shift => "ms-screenclip:",
+            VK_S if shift => {
+                if self.st.cfg.capture.replace_win_shift_s {
+                    return self.start_capture(lumo_core::config::CaptureMode::Region);
+                }
+                "ms-screenclip:"
+            }
             VK_G => "ms-gamebar:",
             VK_I => "ms-settings:",
             VK_P => "DisplaySwitch.exe",

@@ -101,14 +101,14 @@ pub fn draw(ui: &mut Ui) {
         head.cut_right(6.0);
     }
 
-    // Crisp Phone Drop toggle pill (`g::MOBILE`) in the File Shelf header.
+    // Crisp Drop toggle pill (`g::MOBILE`) in the File Shelf header.
     // Shows a subtle green live dot when paired & ready in the background.
     let drop_on = st.drop.active;
     let drop_ready = st.cfg.drop.always_ready && !st.cfg.drop.paired.is_empty();
-    let drop_lbl = tr("Phone Drop");
+    let drop_lbl = "Drop";
     let drop_tw = ui.p.measure(drop_lbl, 11.6, 700).ceil();
     let dot_extra = if drop_ready && !drop_on { 11.0 } else { 0.0 };
-    let drop_w = (drop_tw + 46.0 + dot_extra).clamp(96.0, 168.0);
+    let drop_w = (drop_tw + 44.0 + dot_extra).clamp(74.0, 140.0);
     let drop_r = head.cut_right(drop_w).center(drop_w, 28.0);
     ui.p.fill(drop_r, 14.0, if drop_on { c.accent } else { c.card });
     if !drop_on {
@@ -698,6 +698,198 @@ fn fit_single_line(ui: &Ui, text: &str, max_w: f32, size: f32, weight: u16) -> S
     }
 }
 
+const PREVIEW_W: f32 = 300.0;
+const PREVIEW_PAD: f32 = 10.0;
+const PREVIEW_FOOT: f32 = 42.0;
+
+/// Compact rounded-square preview dimensions for `What::DropPreview` morphing from `Island::Pill`.
+pub fn drop_preview_size(st: &State) -> (f32, f32) {
+    let Some(ref p) = st.drop_preview else {
+        return (PREVIEW_W, 146.0);
+    };
+    match &p.kind {
+        DropPreviewKind::Image(_) => (PREVIEW_W, 256.0),
+        DropPreviewKind::File { .. } => (PREVIEW_W, 170.0),
+        DropPreviewKind::Text(_) => (PREVIEW_W, 146.0),
+    }
+}
+
+fn draw_drop_badge(ui: &Ui, well: Rect, dark_backdrop: bool) {
+    let c = ui.c;
+    let lbl = "Drop";
+    let bw = (ui.p.measure(lbl, 10.4, 700).ceil() + 30.0).clamp(54.0, 80.0);
+    let badge = rect(well.x + 9.0, well.y + 9.0, bw, 22.0);
+    let (bg, fg, rim) = if dark_backdrop {
+        (Color::BLACK.alpha(0.62), Color::WHITE, Color::WHITE.alpha(0.18))
+    } else {
+        (c.card.alpha(if c.dark { 0.92 } else { 0.96 }), c.text, c.line)
+    };
+    ui.p.fill(badge, 11.0, bg);
+    ui.p.stroke(badge, 11.0, 1.0, rim);
+    let mut bi = badge.inset(7.0, 0.0);
+    ui.p.icon(g::MOBILE, bi.cut_left(12.0), 11.0, fg);
+    bi.cut_left(4.0);
+    ui.text(lbl, bi, 10.4, 700, fg);
+}
+
+/// Draw the received-content preview square (`What::DropPreview`) morphing out of the main bar pill.
+pub fn draw_drop_preview(ui: &mut Ui) {
+    let (st, c) = (ui.st, ui.c);
+    let Some(preview) = st.drop_preview.clone() else { return };
+    ui.out.entrance = Some(Entrance::card(0));
+
+    let mut a = ui.p.area().inset(PREVIEW_PAD, PREVIEW_PAD);
+    match &preview.kind {
+        DropPreviewKind::Image(path) => {
+            let mut foot = a.cut_bottom(PREVIEW_FOOT);
+            a.cut_bottom(8.0);
+            ui.p.fill(a, 18.0, c.well);
+
+            let bmp = st
+                .icon(&format!("{}{path}", crate::icons::BIG))
+                .or_else(|| st.icon(&format!("preview:{path}")));
+            let has_img = if let Some(b) = bmp {
+                let (bw, bh) = (b.w as f32, b.h as f32);
+                let k = (a.w / bw.max(1.0)).min(a.h / bh.max(1.0)).min(2.0);
+                let r = a.center(bw * k, bh * k);
+                let r_rad = if r.w > a.w - 2.0 && r.h > a.h - 2.0 { 18.0 } else { 10.0 };
+                ui.p.image(&b, r, r_rad, 1.0);
+                true
+            } else {
+                let icon_box = a.center(48.0, 48.0);
+                ui.p.fill(icon_box, 14.0, c.card);
+                ui.p.icon(g::PICTURE, icon_box, 24.0, c.dim);
+                false
+            };
+            ui.p.stroke(a, 18.0, 1.0, c.line.alpha(if c.dark { 0.55 } else { 0.70 }));
+            draw_drop_badge(ui, a, has_img);
+
+            let click_act = preview
+                .shelf_id
+                .map(Act::ShelfOpen)
+                .unwrap_or_else(|| Act::Url(path.clone()));
+            let img_spot = ui.spot(a, &preview.name, 18.0, click_act);
+            img_spot.glow = None;
+            img_spot.tip = Some(tr("Open").into());
+
+            for (glyph, label, act) in [
+                (g::SHELF, tr("File Shelf"), Act::OpenShelf),
+                (g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())),
+                (g::EXTERNAL, tr("Open"), Act::Url(path.clone())),
+            ] {
+                let br = foot.cut_right(34.0).center(32.0, 32.0);
+                ui.p.circle(br.cx(), br.cy(), 16.0, c.well);
+                ui.icon_button(br, glyph, label, act).tip = Some(label.into());
+            }
+            foot.cut_left(6.0);
+            foot.cut_right(6.0);
+            let title = fit_single_line(ui, &preview.name, foot.w, 12.6, 700);
+            let meta = if preview.size > 0 { bytes(preview.size) } else { "Drop".into() };
+            ui.text(&title, rect(foot.x, foot.y + 3.0, foot.w, 18.0), 12.6, 700, c.text);
+            ui.text(&fit_single_line(ui, &meta, foot.w, 11.2, 500), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.2, 500, c.dim);
+        }
+        DropPreviewKind::File { path, count } => {
+            let mut foot = a.cut_bottom(PREVIEW_FOOT);
+            a.cut_bottom(8.0);
+            ui.p.fill(a, 16.0, c.well);
+            ui.p.stroke(a, 16.0, 1.0, c.line.alpha(if c.dark { 0.55 } else { 0.70 }));
+            draw_drop_badge(ui, a, false);
+
+            let mut row = a.inset(14.0, 10.0);
+            row.cut_top(28.0);
+            let tile = row.cut_left(52.0).center(52.0, 52.0);
+            if let Some(bmp) = st.shelf_icon(path) {
+                ui.p.fill(tile, 13.0, c.card);
+                ui.p.image_fit(&bmp, tile.center(32.0, 32.0), 1.0);
+            } else {
+                ui.p.fill(tile, 13.0, c.card);
+                ui.p.icon(g::FILE, tile, 24.0, c.text);
+            }
+            row.cut_left(12.0);
+
+            let heading = if *count > 1 {
+                plural(*count as u64, "file received", "files received")
+            } else {
+                preview.name.clone()
+            };
+            let sub = if preview.size > 0 {
+                if *count > 1 {
+                    format!("{} · {}", preview.name, bytes(preview.size))
+                } else {
+                    bytes(preview.size)
+                }
+            } else {
+                tr("Received").to_string()
+            };
+            let mid_y = tile.cy();
+            ui.text(&fit_single_line(ui, &heading, row.w, 13.4, 700), rect(row.x, mid_y - 18.0, row.w, 19.0), 13.4, 700, c.text);
+            ui.text(&fit_single_line(ui, &sub, row.w, 11.4, 500), rect(row.x, mid_y + 2.0, row.w, 16.0), 11.4, 500, c.dim);
+
+            let card_act = preview
+                .shelf_id
+                .map(Act::ShelfOpen)
+                .unwrap_or_else(|| Act::Url(path.clone()));
+            let card_spot = ui.spot(a, &heading, 16.0, card_act);
+            card_spot.glow = None;
+            card_spot.tip = Some(tr("Open").into());
+
+            for (glyph, label, act) in [
+                (g::SHELF, tr("File Shelf"), Act::OpenShelf),
+                (g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())),
+                (g::EXTERNAL, tr("Open"), Act::Url(path.clone())),
+            ] {
+                let br = foot.cut_right(34.0).center(32.0, 32.0);
+                ui.p.circle(br.cx(), br.cy(), 16.0, c.well);
+                ui.icon_button(br, glyph, label, act).tip = Some(label.into());
+            }
+            foot.cut_left(6.0);
+            foot.cut_right(6.0);
+            let f_lbl = tr("Received");
+            ui.p.icon(g::CHECK, foot.cut_left(16.0), 14.0, c.good);
+            foot.cut_left(6.0);
+            ui.text(&fit_single_line(ui, f_lbl, foot.w, 12.2, 600), foot, 12.2, 600, c.dim);
+        }
+        DropPreviewKind::Text(text) => {
+            let mut foot = a.cut_bottom(38.0);
+            a.cut_bottom(8.0);
+            ui.p.fill(a, 16.0, c.well);
+            ui.p.stroke(a, 16.0, 1.0, c.line.alpha(if c.dark { 0.55 } else { 0.70 }));
+
+            let quote_r = a.inset(12.0, 10.0);
+            let clipped: String = if text.chars().count() > 140 {
+                format!("{}…", text.chars().take(139).collect::<String>().trim_end())
+            } else {
+                text.clone()
+            };
+            ui.p.text(
+                &clipped,
+                quote_r,
+                TextStyle { size: 12.2, weight: 500, align: Align::Left, color: c.text, wrap: true },
+            );
+
+            let trimmed = text.trim();
+            let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+            if is_url {
+                let br = foot.cut_right(34.0).center(32.0, 32.0);
+                ui.p.circle(br.cx(), br.cy(), 16.0, c.well);
+                ui.icon_button(br, g::EXTERNAL, tr("Open link"), Act::Url(trimmed.to_string()))
+                    .tip = Some(tr("Open link").into());
+            }
+            let cp = foot.cut_right(34.0).center(32.0, 32.0);
+            ui.p.circle(cp.cx(), cp.cy(), 16.0, c.well);
+            ui.icon_button(cp, g::COPY, tr("Copy"), Act::Copy(text.clone()))
+                .tip = Some(tr("Copy").into());
+
+            foot.cut_left(4.0);
+            foot.cut_right(6.0);
+            ui.p.icon(g::CHECK, foot.cut_left(16.0), 14.0, c.good);
+            foot.cut_left(6.0);
+            let sub = tr("Text copied from phone");
+            ui.text(&fit_single_line(ui, sub, foot.w, 11.6, 600), foot, 11.6, 600, c.dim);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +987,30 @@ mod tests {
             })
         })
         .unwrap();
+
+        // Received-content preview square renders cleanly for Image, File(s), and Text/URL arrivals.
+        for kind in [
+            DropPreviewKind::Image(r"C:\Users\Ada\Pictures\hero.png".into()),
+            DropPreviewKind::File { path: r"C:\Users\Ada\Documents\Q3-Roadmap.pdf".into(), count: 2 },
+            DropPreviewKind::Text("https://github.com/MAGEXE1000/lumo".into()),
+        ] {
+            st.drop_preview = Some(DropPreview {
+                name: "hero.png".into(),
+                size: 1_240_000,
+                kind,
+                shelf_id: Some(12),
+                shown_at: now,
+            });
+            let (dw, dh) = drop_preview_size(&st);
+            assert!(dw <= 320.0 && dh <= 280.0);
+            gfx.offscreen(dw.ceil() as u32, dh.ceil() as u32, 1.5, |p| {
+                p.inner(rect(0.0, 0.0, dw, dh), |p| {
+                    let mut pui = Ui::new(p, &st, ctx);
+                    draw_drop_preview(&mut pui);
+                    assert!(!pui.out.spots.is_empty());
+                })
+            })
+            .unwrap();
+        }
     }
 }

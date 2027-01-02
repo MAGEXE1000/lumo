@@ -19,22 +19,20 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,7 +76,7 @@ class ShareReceiverActivity : ComponentActivity() {
 
         setContent {
             LumoTheme {
-                ShareBottomSheet(
+                DynamicIslandSendOverlay(
                     onContinueBackground = { finishNoAnim() },
                     onCancel = { TransferManager.cancelActive() },
                     onRetry = { TransferManager.retry(this) },
@@ -118,7 +117,7 @@ class ShareReceiverActivity : ComponentActivity() {
     }
 
     private fun extractPayload(intent: Intent?): SharePayload {
-        if (intent == null) return SharePayload.Empty("Nothing to send")
+        if (intent == null) return SharePayload.Empty("Nothing to drop")
         intent.getStringExtra(EXTRA_EMPTY_MESSAGE)?.let { msg ->
             return SharePayload.Empty(msg)
         }
@@ -160,7 +159,7 @@ class ShareReceiverActivity : ComponentActivity() {
             return SharePayload.Text(text)
         }
 
-        return SharePayload.Empty("Nothing to send")
+        return SharePayload.Empty("Nothing to drop")
     }
 
     private fun getStreamUri(intent: Intent): Uri? =
@@ -180,8 +179,12 @@ class ShareReceiverActivity : ComponentActivity() {
         }
 }
 
+/**
+ * Apple Dynamic Island-style minimal floating top monochrome pill + silky-smooth
+ * pure-white full-screen optical ripple on completion (ZERO bulky bottom card, ZERO dark scrim).
+ */
 @Composable
-private fun ShareBottomSheet(
+private fun DynamicIslandSendOverlay(
     onContinueBackground: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
@@ -192,377 +195,248 @@ private fun ShareBottomSheet(
     val scope = rememberCoroutineScope()
     val uiState by TransferManager.state.collectAsState()
 
-    val sheetOffset = remember { Animatable(220f) }
-    val sheetAlpha = remember { Animatable(1f) }
-    val scrimAlpha = remember { Animatable(0f) }
+    val pillOffsetY = remember { Animatable(-48f) }
+    val pillScale = remember { Animatable(0.92f) }
+    val pillAlpha = remember { Animatable(0f) }
     var isExiting by remember { mutableStateOf(false) }
 
     var waveSeq by remember { mutableLongStateOf(0L) }
-    var waveTrigger by remember { mutableStateOf(WaveTrigger()) }
+    var waveTrigger by remember { mutableStateOf(WaveTrigger(originFracY = 0.08f)) }
     var lastSucceededId by remember { mutableLongStateOf(0L) }
 
-    fun smoothDismiss(targetCallback: () -> Unit) {
+    fun dismissPillSmoothly(callback: () -> Unit) {
         if (isExiting) return
         isExiting = true
         scope.launch {
-            val animDuration = 320
-            val slideJob = launch {
-                sheetOffset.animateTo(160f, tween(animDuration, easing = FastOutSlowInEasing))
+            val sJob = launch {
+                pillScale.animateTo(0.85f, tween(180, easing = FastOutSlowInEasing))
             }
-            val fadeJob = launch {
-                sheetAlpha.animateTo(0f, tween(animDuration, easing = FastOutSlowInEasing))
+            val aJob = launch {
+                pillAlpha.animateTo(0f, tween(180, easing = FastOutSlowInEasing))
             }
-            val scrimJob = launch {
-                scrimAlpha.animateTo(0f, tween(animDuration, easing = FastOutSlowInEasing))
-            }
-            slideJob.join()
-            fadeJob.join()
-            scrimJob.join()
-            targetCallback()
+            sJob.join()
+            aJob.join()
+            callback()
         }
     }
 
+    // Crisp spring entrance for the floating top pill
     LaunchedEffect(Unit) {
-        scrimAlpha.animateTo(1f, tween(160))
-    }
-    LaunchedEffect(Unit) {
-        sheetOffset.animateTo(
-            targetValue = 0f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioLowBouncy,
-                stiffness = Spring.StiffnessMediumLow
+        launch {
+            pillOffsetY.animateTo(
+                0f,
+                spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
             )
-        )
+        }
+        launch {
+            pillScale.animateTo(
+                1f,
+                spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
+            )
+        }
+        launch {
+            pillAlpha.animateTo(1f, tween(150))
+        }
     }
 
-    // On transfer completion: launch full-screen pure monochrome ripple from bottom sheet (~1.9s),
-    // then smoothly slide + fade the bottom sheet down over the final 320ms BEFORE finishNoAnim()!
+    // On transfer completion: collapse minimal top pill (180ms scale 1.0->0.85 + alpha->0),
+    // fire CONFIRM haptic, and unleash pure-monochrome full-screen ripple from top center (~1.55s)
     LaunchedEffect(uiState.id, uiState.isSuccess) {
         if (uiState.isSuccess && uiState.id > 0L && uiState.id != lastSucceededId) {
             lastSucceededId = uiState.id
-            waveSeq += 1L
-            waveTrigger = WaveTrigger(seq = waveSeq, originFracY = 0.86f)
             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            delay((Protocol.AUTO_DISMISS_MS - 320L).coerceAtLeast(900L))
-            smoothDismiss(onDismiss)
+            waveSeq += 1L
+            waveTrigger = WaveTrigger(seq = waveSeq, originFracY = 0.08f)
+            launch {
+                pillScale.animateTo(
+                    0.85f,
+                    spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+                )
+            }
+            launch {
+                pillAlpha.animateTo(0f, tween(180, easing = FastOutSlowInEasing))
+            }
+            delay(Protocol.AUTO_DISMISS_MS)
+            onDismiss()
         }
     }
 
-    val sheetShape = RoundedCornerShape(28.dp)
-    val borderColor = when {
-        uiState.isSuccess -> LumoColors.Success.copy(alpha = 0.45f)
-        uiState.isError || uiState.isUnpaired -> LumoColors.Danger.copy(alpha = 0.45f)
-        else -> LumoColors.Border
-    }
-
-    // Tapping outside while transferring immediately continues in background (zero lag);
-    // tapping outside/on card when finished triggers smooth slide+fade dismiss.
+    // Transparent full-screen container (NO dark scrim!) — tapping outside dismisses overlay immediately
+    // while active transfers keep running in the background via TransferForegroundService.
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.62f * scrimAlpha.value))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = {
                     if (uiState.isActive) {
                         onContinueBackground()
+                    } else if (uiState.isSuccess) {
+                        onDismiss()
                     } else {
-                        smoothDismiss(onDismiss)
+                        dismissPillSmoothly(onDismiss)
                     }
                 }
             )
     ) {
-        // Full-screen pure-monochrome ripple sweeping smoothly across the entire screen
+        // Silky-smooth pure-white full-screen optical ripple originating at top center (0.08f)
         DistortionWavesScreenOverlay(
             trigger = waveTrigger,
             modifier = Modifier.fillMaxSize()
         )
 
-        // Clean crisp bottom transfer sheet (ZERO RenderEffect on child card -> zero border smearing!)
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 12.dp)
-                .graphicsLayer {
-                    translationY = sheetOffset.value
-                    alpha = sheetAlpha.value
-                }
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = { if (uiState.isSuccess) smoothDismiss(onDismiss) }
-                ),
-            shape = sheetShape,
-            color = LumoColors.Sheet,
-            border = BorderStroke(1.dp, borderColor),
-            shadowElevation = 24.dp
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+        // Compact floating Dynamic Island monochrome top pill
+        if (pillAlpha.value > 0.01f) {
+            val pillBorder = when {
+                uiState.isError || uiState.isUnpaired -> Color(0x55EF4444)
+                else -> Color(0xFF262626)
+            }
+
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp, start = 16.dp, end = 16.dp)
+                    .widthIn(min = 180.dp, max = 360.dp)
+                    .heightIn(min = 40.dp)
+                    .graphicsLayer {
+                        translationY = pillOffsetY.value
+                        scaleX = pillScale.value
+                        scaleY = pillScale.value
+                        alpha = pillAlpha.value
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    ),
+                shape = RoundedCornerShape(22.dp),
+                color = LumoColors.Sheet,
+                border = BorderStroke(1.dp, pillBorder),
+                shadowElevation = 16.dp
             ) {
-                // Subtle AMOLED drag handle pill
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(Color(0xFF2E2E2E))
-                )
-
-                // File / batch header row
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        when {
-                            uiState.isSuccess -> LumoSuccessCheck(modifier = Modifier.size(38.dp))
-                            uiState.isError || uiState.isUnpaired -> WarningIcon(
-                                color = LumoColors.Danger,
-                                modifier = Modifier.size(36.dp)
+                    if (uiState.isActive) {
+                        // Compact M3 monochrome progress ring
+                        if (uiState.indeterminate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = Color.White,
+                                trackColor = Color(0xFF2A2A2A),
+                                strokeWidth = 2.2.dp,
+                                strokeCap = StrokeCap.Round
                             )
-                            uiState.isCanceled -> WarningIcon(
-                                color = LumoColors.TextSecondary,
-                                modifier = Modifier.size(36.dp)
-                            )
-                            else -> LumoLogoMark(modifier = Modifier.size(38.dp))
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = uiState.title,
-                                color = LumoColors.TextPrimary,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = uiState.pcName,
-                                color = LumoColors.TextMuted,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        } else {
+                            CircularProgressIndicator(
+                                progress = { uiState.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.size(18.dp),
+                                color = Color.White,
+                                trackColor = Color(0xFF2A2A2A),
+                                strokeWidth = 2.2.dp,
+                                strokeCap = StrokeCap.Round
                             )
                         }
-                    }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+                        // Filename (compact, single-line)
+                        Text(
+                            text = uiState.title,
+                            color = LumoColors.TextPrimary,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+
+                        // Batch badge if multi-file (e.g. 2/4)
                         uiState.batchLabel?.let { batch ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = LumoColors.AccentTint,
-                                border = BorderStroke(1.dp, LumoColors.Border)
-                            ) {
-                                Text(
-                                    text = batch,
-                                    color = LumoColors.TextPrimary,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
+                            Text(
+                                text = batch,
+                                color = LumoColors.TextSecondary,
+                                style = MaterialTheme.typography.labelSmall
+                            )
                         }
-                        uiState.speedLabel?.takeIf { uiState.isActive }?.let { spd ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = LumoColors.CardElevated,
-                                border = BorderStroke(1.dp, LumoColors.Border)
-                            ) {
-                                Text(
-                                    text = spd,
-                                    color = LumoColors.TextPrimary,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                    }
-                }
 
-                // Native Material 3 Expressive wavy progress indicator
-                if (!uiState.needsPairing && !uiState.isCanceled && !uiState.isUnpaired) {
-                    LumoWavyProgressBar(
-                        progress = uiState.progress,
-                        indeterminate = uiState.indeterminate,
-                        isSuccess = uiState.isSuccess,
-                        isError = uiState.isError,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(14.dp)
-                    )
-                }
-
-                // Stats row: sent / total · ETA  <->  %
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    val detailText = buildString {
-                        append(uiState.subtitle)
-                        uiState.etaLabel?.takeIf { uiState.isActive }?.let {
-                            append(" · ")
-                            append(it)
-                        }
-                    }
-                    Text(
-                        text = detailText,
-                        color = LumoColors.TextSecondary,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    uiState.percentLabel
-                        ?.takeIf { !uiState.isCanceled && !uiState.needsPairing && !uiState.isUnpaired }
-                        ?.let { pct ->
-                            Spacer(Modifier.width(10.dp))
+                        // Percentage
+                        uiState.percentLabel?.let { pct ->
                             Text(
                                 text = pct,
-                                color = if (uiState.isSuccess) LumoColors.Success else LumoColors.TextPrimary,
-                                style = MaterialTheme.typography.labelLarge
+                                color = LumoColors.TextPrimary,
+                                style = MaterialTheme.typography.labelMedium
                             )
                         }
-                }
 
-                // Action pills
-                if (uiState.isActive) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        val bgSrc = remember { MutableInteractionSource() }
-                        OutlinedButton(
-                            onClick = onContinueBackground,
-                            interactionSource = bgSrc,
+                        // Tiny monochrome Cancel tap target
+                        Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp)
-                                .tactilePress(bgSrc),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, LumoColors.Border),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = LumoColors.Card,
-                                contentColor = LumoColors.TextPrimary
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp)
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF1A1A1A))
+                                .clickable(onClick = onCancel),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "Continue in background",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            CloseIcon(color = LumoColors.TextSecondary, modifier = Modifier.size(12.dp))
                         }
-                        val cancelSrc = remember { MutableInteractionSource() }
-                        OutlinedButton(
-                            onClick = onCancel,
-                            interactionSource = cancelSrc,
-                            modifier = Modifier
-                                .height(46.dp)
-                                .tactilePress(cancelSrc),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, LumoColors.Danger.copy(alpha = 0.45f)),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = LumoColors.DangerTint,
-                                contentColor = LumoColors.Danger
-                            ),
-                            contentPadding = PaddingValues(horizontal = 18.dp)
-                        ) {
-                            Text(text = "Cancel", style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-                } else if (uiState.isUnpaired || uiState.needsPairing || uiState.isError || uiState.isCanceled) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        val closeSrc = remember { MutableInteractionSource() }
-                        OutlinedButton(
-                            onClick = { smoothDismiss(onDismiss) },
-                            interactionSource = closeSrc,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp)
-                                .tactilePress(closeSrc),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, LumoColors.Border),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = LumoColors.Card,
-                                contentColor = LumoColors.TextSecondary
-                            )
-                        ) {
-                            Text("Close", style = MaterialTheme.typography.labelLarge)
-                        }
-                        if (uiState.isUnpaired) {
-                            val scanSrc = remember { MutableInteractionSource() }
-                            Button(
-                                onClick = { onOpenApp(true) },
-                                interactionSource = scanSrc,
-                                modifier = Modifier
-                                    .weight(1.3f)
-                                    .height(46.dp)
-                                    .tactilePress(scanSrc),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = LumoColors.Accent,
-                                    contentColor = LumoColors.OnAccent
-                                )
+                    } else {
+                        // Compact monochrome status / error / unpaired pill
+                        WarningIcon(
+                            color = if (uiState.isError || uiState.isUnpaired) LumoColors.Danger else LumoColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+
+                        Text(
+                            text = uiState.title,
+                            color = LumoColors.TextPrimary,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+
+                        if (uiState.isUnpaired || uiState.needsPairing) {
+                            Surface(
+                                onClick = { onOpenApp(uiState.isUnpaired) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = LumoColors.Accent
                             ) {
-                                QrCodeIcon(color = LumoColors.OnAccent, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Scan QR", style = MaterialTheme.typography.labelLarge)
-                            }
-                        } else if (uiState.needsPairing) {
-                            val openSrc = remember { MutableInteractionSource() }
-                            Button(
-                                onClick = { onOpenApp(false) },
-                                interactionSource = openSrc,
-                                modifier = Modifier
-                                    .weight(1.3f)
-                                    .height(46.dp)
-                                    .tactilePress(openSrc),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = LumoColors.Accent,
-                                    contentColor = LumoColors.OnAccent
+                                Text(
+                                    text = "Pair",
+                                    color = LumoColors.OnAccent,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
-                            ) {
-                                Text("Open Lumo Drop", style = MaterialTheme.typography.labelLarge)
                             }
                         } else if (uiState.canRetry) {
-                            val retrySrc = remember { MutableInteractionSource() }
-                            Button(
+                            Surface(
                                 onClick = onRetry,
-                                interactionSource = retrySrc,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(46.dp)
-                                    .tactilePress(retrySrc),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = LumoColors.Accent,
-                                    contentColor = LumoColors.OnAccent
-                                )
+                                shape = RoundedCornerShape(12.dp),
+                                color = LumoColors.Accent
                             ) {
-                                Text("Retry", style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    text = "Retry",
+                                    color = LumoColors.OnAccent,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
                             }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF1A1A1A))
+                                .clickable(onClick = { dismissPillSmoothly(onDismiss) }),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CloseIcon(color = LumoColors.TextSecondary, modifier = Modifier.size(12.dp))
                         }
                     }
                 }
-                Spacer(Modifier.height(2.dp))
             }
         }
     }

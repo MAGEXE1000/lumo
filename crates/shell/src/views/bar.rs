@@ -469,31 +469,40 @@ fn activity_island(f: &mut Flow, st: &State) {
         }
         ActivityPill::Recording => {
             let Some(rec) = st.active_recording() else { return };
-            let elapsed = countdown(rec.elapsed_secs(std::time::Instant::now()));
+            let now = std::time::Instant::now();
+            let native = st.native_recording.as_ref();
+            let paused = native.is_some_and(|n| n.paused);
+            let elapsed_s = native
+                .map(|n| n.elapsed(now).as_secs() as i64)
+                .unwrap_or_else(|| rec.elapsed_secs(now));
+            let elapsed = countdown(elapsed_s);
             let body_start = f.x;
             f.gap(8.0);
             f.add(icon_s, |ui, r| {
                 let ir = r.center(icon_s, icon_s);
-                let bmp = (!rec.activity.icon_key.starts_with("demo:"))
+                let bmp = (!rec.activity.icon_key.starts_with("demo:") && native.is_none())
                     .then(|| st.icon(&rec.activity.icon_key).or_else(|| st.icon(&rec.info.key)))
                     .flatten();
                 if let Some(b) = bmp {
                     ui.p.image_fit(&b, ir, 1.0);
                 } else {
-                    ui.p.circle(ir.cx(), ir.cy(), icon_s / 2.0, REC_RED.alpha(0.22));
-                    ui.p.icon(g::RECORD, ir, icon_s * 0.54, REC_RED);
+                    let tint = if paused { c.warn } else { REC_RED };
+                    ui.p.circle(ir.cx(), ir.cy(), icon_s / 2.0, tint.alpha(0.22));
+                    ui.p.icon(if paused { g::PAUSE } else { g::RECORD }, ir, icon_s * 0.54, tint);
                 }
-                let dot = rect(ir.right() - 8.0, ir.bottom() - 8.0, 9.0, 9.0);
-                ui.out.sprites.push(Sprite {
-                    key: "act:rec:dot".into(),
-                    r: dot,
-                    draw: Drawn::PulseDot { col: REC_RED },
-                    magnify: false,
-                    delay_ms: 0,
-                });
+                if !paused {
+                    let dot = rect(ir.right() - 8.0, ir.bottom() - 8.0, 9.0, 9.0);
+                    ui.out.sprites.push(Sprite {
+                        key: "act:rec:dot".into(),
+                        r: dot,
+                        draw: Drawn::PulseDot { col: REC_RED },
+                        magnify: false,
+                        delay_ms: 0,
+                    });
+                }
             });
             f.gap(8.0);
-            f.sized(&elapsed, "8:88", 13.0, 700, REC_RED);
+            f.sized(&elapsed, "8:88", 13.0, 700, if paused { c.warn } else { REC_RED });
             f.gap(9.0);
             let body_end = f.x;
             if let Some(ui) = &mut f.ui {
@@ -502,6 +511,19 @@ fn activity_island(f: &mut Flow, st: &State) {
                 s.glow = None;
                 s.alt = Act::Open(What::Menu(Menu::Bar));
                 s.tip = Some(rec.info.app.clone());
+            }
+            if native.is_some() {
+                f.add(btn, |ui, r| {
+                    let b = r.center(btn, btn);
+                    let (bg, fg) = if paused { (c.accent, c.on_accent) } else { (c.track, c.text) };
+                    ui.p.circle(b.cx(), b.cy(), btn / 2.0, bg);
+                    ui.p.icon(if paused { g::PLAY } else { g::PAUSE }, b, 13.5, fg);
+                    let lbl = if paused { tr("Resume") } else { tr("Pause") };
+                    let s = ui.spot(b, lbl, btn / 2.0, Act::ToggleRecordPause);
+                    s.role = Role::Toggle(paused);
+                    s.tip = Some(lbl.into());
+                });
+                f.gap(6.0);
             }
             // Direct inline 1-click Stop Recording button (NEVER mic/headset!).
             f.add(btn, |ui, r| {

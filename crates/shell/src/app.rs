@@ -123,6 +123,8 @@ pub enum Tick {
     DropWave,
     /// Short 280 ms handoff so the phone's full-screen monochrome ripple launches FIRST before the laptop bar morphs.
     DropArrive,
+    /// Auto-dismisses the morphed `What::DropPreview` square back into `Island::Pill` when not hovered.
+    DropPreviewClose,
 }
 
 struct TrayMenu {
@@ -343,9 +345,17 @@ pub struct App {
     /// Active DirectComposition GPU Live Wallpaper host `(child_hwnd, LiveWallpaper)` (`< 2.5 MB` RAM, 0% CPU).
     live_wall: Option<(isize, lumo_compose::LiveWallpaper)>,
     /// True while Snipping Tool / Win+Shift+S overlay is active (temporarily drops topmost so Settings stays underneath).
-    snipping: bool,
+    pub(crate) snipping: bool,
+    /// Timestamp when Snipping Tool / Win+Shift+S closed so delayed clipboard copies stay silent (no flying bubbles).
+    pub(crate) snipping_ended_at: Option<Instant>,
+    /// Timestamp of the last launched `ClipDrop` droplet for 500 ms multi-format burst debouncing.
+    pub(crate) last_clip_drop_at: Option<Instant>,
+    /// Guards automatic self-update so each version is attempted at most once per session.
+    auto_update_tried: Option<Version>,
     /// Short-lived queue staging Phone Drop arrivals behind the phone's ripple launch.
     pending_drop_arrivals: std::collections::VecDeque<PendingDropArrival>,
+    /// Active native Lumo hardware screen recorder (`None` when not recording; 0% idle CPU).
+    pub(crate) native_recorder: Option<os::recorder::NativeRecorder>,
     quit: bool,
 }
 
@@ -570,7 +580,11 @@ impl App {
             bt_tracker: std::sync::Arc::new(std::sync::Mutex::new(os::bt_battery::BtBatteryTracker::new())),
             live_wall: None,
             snipping: false,
+            snipping_ended_at: None,
+            last_clip_drop_at: None,
+            auto_update_tried: None,
             pending_drop_arrivals: std::collections::VecDeque::new(),
+            native_recorder: None,
             quit: false,
         };
         if !run.trial && !run.hands_off && a.st.cfg.look.window_anim {
@@ -1527,18 +1541,42 @@ impl App {
             }
             Tick::DropArrive => {
                 if let Some(arr) = self.pending_drop_arrivals.pop_front() {
-                    let until = Instant::now() + Duration::from_millis(4500);
-                    let msg = match arr {
+                    let now = Instant::now();
+                    let until = now + Duration::from_millis(4500);
+                    let (msg, preview) = match arr {
                         PendingDropArrival::File { path, name } => {
+                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let path_str = path.to_string_lossy().to_string();
+                            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                            let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "avif" | "heic");
                             let msg = format!("{} {name}", tr("Received"));
                             self.st.drop.received_count += 1;
-                            self.st.shelf_add_paths(vec![path], Instant::now());
+                            self.st.shelf_add_paths(vec![path], now);
+                            let shelf_id = self.st.shelf.first().map(|it| it.id);
                             self.sync_drop_shelf();
-                            msg
+                            if is_img {
+                                self.st.wanted.borrow_mut().insert(format!("{}{}", crate::icons::BIG, path_str));
+                                self.st.wanted.borrow_mut().insert(format!("preview:{path_str}"));
+                            }
+                            let kind = if is_img {
+                                DropPreviewKind::Image(path_str)
+                            } else {
+                                DropPreviewKind::File { path: path_str, count: 1 }
+                            };
+                            (msg, DropPreview { name, size, kind, shelf_id, shown_at: now })
                         }
                         PendingDropArrival::Text(text) => {
-                            let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text));
-                            tr("Text copied from phone").to_string()
+                            let size = text.len() as u64;
+                            let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text.clone()));
+                            let msg = tr("Text copied from phone").to_string();
+                            let preview = DropPreview {
+                                name: msg.clone(),
+                                size,
+                                kind: DropPreviewKind::Text(text),
+                                shelf_id: None,
+                                shown_at: now,
+                            };
+                            (msg, preview)
                         }
                     };
                     if self.pending_drop_arrivals.is_empty() {
@@ -1547,13 +1585,35 @@ impl App {
                     } else {
                         self.after(Tick::DropArrive, 280);
                     }
+                    self.st.drop_preview = Some(preview);
                     self.st.drop.last_received = Some((msg.clone(), until));
                     self.st.shelf_result = Some((msg.clone(), until));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
                     self.later(Tick::DropWave, 16);
-                    self.say(tr("Phone Drop"), &msg);
-                    self.dirty |= topic::VIEW | topic::PILL;
+                    if !self.game && (self.shown.panel.is_none() || self.panel() == Some(&What::DropPreview)) {
+                        let from = self
+                            .screens
+                            .iter()
+                            .find(|s| s.m.id == self.st.main)
+                            .and_then(|s| s.island(Island::Pill))
+                            .unwrap_or(rect(0.0, 0.0, 1.0, 1.0));
+                        self.open_soft(What::DropPreview, self.st.main, from);
+                        self.after(Tick::DropPreviewClose, 4200);
+                    } else {
+                        self.say("Drop", &msg);
+                    }
+                    self.dirty |= topic::VIEW | topic::PILL | topic::ICONS;
+                }
+            }
+            Tick::DropPreviewClose => {
+                if self.panel() == Some(&What::DropPreview) {
+                    if matches!(self.hover, Some((_, Slot::Pop, _))) {
+                        self.after(Tick::DropPreviewClose, 900);
+                    } else {
+                        self.close(false);
+                        self.st.drop_preview = None;
+                    }
                 }
             }
         }
@@ -2729,6 +2789,8 @@ impl App {
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
+            Msg::CaptureDone(res) => self.on_capture_done(res),
+            Msg::RecordDone(res) => self.on_record_done(res),
             Msg::Picked(p) => self.picked(p),
         }
     }
@@ -2868,7 +2930,7 @@ impl App {
         }
 
         // 2. Real-time Screen Recordings (OBS, Snipping Tool, Xbox Game Bar capture, NVIDIA Overlay, ShareX).
-        if !self.st.live_recording.as_ref().is_some_and(|c| c.demo_until.is_some()) {
+        if self.st.native_recording.is_none() && !self.st.live_recording.as_ref().is_some_and(|c| c.demo_until.is_some()) {
             let detected_rec = self.st.in_use.activities.iter().find(|a| a.is_recording()).cloned();
             match (self.st.live_recording.as_mut(), detected_rec) {
                 (Some(cur), Some(act)) if cur.activity.key.eq_ignore_ascii_case(&act.key) => {
@@ -3028,12 +3090,222 @@ impl App {
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
+        let cap_shot = on && self.st.cfg.capture.replace_win_shift_s;
+        let cap_rec = on && self.st.cfg.capture.shortcut_record;
+        keys::CAPTURE_SHOT.store(cap_shot, Relaxed);
+        keys::CAPTURE_RECORD.store(cap_rec, Relaxed);
         let custom = !self.run.trial && (keys::has_custom_bindings() || keys::CAPTURING.load(Relaxed));
-        if win_only || alt_tab || custom || on && (g.win_key || g.media_keys || clips) {
+        if win_only || alt_tab || custom || cap_shot || cap_rec || on && (g.win_key || g.media_keys || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
         }
+    }
+
+    /// Launch Lumo's native freeze-frame screenshot / recording overlay on the active monitor.
+    pub fn start_capture(&mut self, mode: lumo_core::config::CaptureMode) {
+        self.close_menu();
+        if matches!(self.panel(), Some(What::ShotEditor | What::DropPreview)) {
+            self.close(false);
+        }
+        let here = self.here();
+        let Some(m) = self.screens.iter().find(|s| s.m.id == here).or_else(|| self.screens.first()).map(|s| s.m.clone()) else {
+            return;
+        };
+        let mon_rect = (m.x, m.y, m.w, m.h);
+        let include_cursor = if mode == lumo_core::config::CaptureMode::Record {
+            self.st.cfg.capture.rec_include_cursor
+        } else {
+            self.st.cfg.capture.shot_include_cursor
+        };
+        let link = self.link.clone();
+        os::capture::run_capture_overlay(mode, mon_rect, include_cursor, move |res| {
+            link.send(Msg::CaptureDone(res));
+        });
+    }
+
+    /// Open `What::ShotEditor` with `pixels` loaded as the editable screenshot canvas.
+    pub fn open_shot_editor(&mut self, pixels: os::image::Pixels, source_path: Option<PathBuf>) {
+        let bmp = Bitmap::new(pixels.w, pixels.h, pixels.bgra.clone());
+        self.st.editor = EditorState {
+            pixels: Some(std::sync::Arc::new(pixels)),
+            bitmap: Some(bmp),
+            source_path,
+            ..EditorState::default()
+        };
+        self.st.drafts.remove(&Field::EditorText);
+        self.open(What::ShotEditor, Some(self.here()), None);
+    }
+
+    /// Commit any active inline `Field::EditorText` placement into `st.editor.doc`.
+    pub fn commit_editor_text(&mut self) {
+        let text = self.st.draft(Field::EditorText).trim().to_string();
+        if let Some(at) = self.st.editor.text_at.take() {
+            if !text.is_empty() {
+                self.st.editor.doc.push(lumo_core::annotate::Annotation {
+                    kind: lumo_core::annotate::AnnotationKind::Text { at, text },
+                    color: self.st.editor.color,
+                    thickness: self.st.editor.thickness,
+                });
+            }
+        }
+        self.st.drafts.remove(&Field::EditorText);
+        if self.st.field == Some(Field::EditorText) {
+            self.set_field(None);
+        }
+        self.dirty |= topic::VIEW | topic::EDIT;
+    }
+
+    fn on_capture_done(&mut self, res: os::capture::CaptureResult) {
+        match res {
+            os::capture::CaptureResult::Canceled => {}
+            os::capture::CaptureResult::Shot { pixels, .. } => {
+                if self.st.cfg.capture.shot_copy_clipboard {
+                    self.last_clip_drop_at = Some(Instant::now());
+                    let _ = os::image::copy_pixels_to_clipboard(&pixels);
+                }
+                if self.st.cfg.capture.shot_open_editor {
+                    self.open_shot_editor(pixels, None);
+                } else {
+                    match os::capture::save_screenshot(&pixels, self.st.cfg.capture.shot_quality, None) {
+                        Ok(path) => {
+                            let now = Instant::now();
+                            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Screenshot.png".into());
+                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let path_str = path.to_string_lossy().to_string();
+                            self.st.shelf_add_paths(vec![path], now);
+                            let shelf_id = self.st.shelf.first().map(|it| it.id);
+                            self.sync_drop_shelf();
+                            self.st.wanted.borrow_mut().insert(format!("{}{}", crate::icons::BIG, path_str));
+                            self.st.wanted.borrow_mut().insert(format!("preview:{path_str}"));
+                            self.st.drop_preview = Some(DropPreview {
+                                name,
+                                size,
+                                kind: DropPreviewKind::Image(path_str),
+                                shelf_id,
+                                shown_at: now,
+                            });
+                            if !self.game && (self.shown.panel.is_none() || self.panel() == Some(&What::DropPreview)) {
+                                let from = self
+                                    .screens
+                                    .iter()
+                                    .find(|s| s.m.id == self.st.main)
+                                    .and_then(|s| s.island(Island::Pill))
+                                    .unwrap_or(rect(0.0, 0.0, 1.0, 1.0));
+                                self.open_soft(What::DropPreview, self.st.main, from);
+                                self.after(Tick::DropPreviewClose, 4200);
+                            } else {
+                                self.say(tr("Screenshot saved"), tr("Saved to your Screenshots folder"));
+                            }
+                            self.dirty |= topic::VIEW | topic::PILL | topic::ICONS;
+                        }
+                        Err(e) => self.say(tr("That did not work"), &format!("{e}")),
+                    }
+                }
+            }
+            os::capture::CaptureResult::StartRecord { mon_rect, region } => {
+                if self.native_recorder.is_some() {
+                    return;
+                }
+                let cfg = self.st.cfg.capture.clone();
+                let fps_target = cfg.rec_fps.fps();
+                let (rw, rh) = region.map_or((mon_rect.2.max(2) as u32, mon_rect.3.max(2) as u32), |r| (r.2.max(2) as u32, r.3.max(2) as u32));
+                let (fw, fh) = cfg.rec_resolution.fit(rw, rh);
+                let res_label = format!("{fw}×{fh}");
+                let quality_label = format!("{:?}", cfg.rec_quality);
+                let link = self.link.clone();
+                match os::recorder::NativeRecorder::start(mon_rect, region, cfg, move |res| {
+                    link.send(Msg::RecordDone(res));
+                }) {
+                    Ok(rec) => {
+                        let now = Instant::now();
+                        self.native_recorder = Some(rec);
+                        self.st.native_recording = Some(NativeRecordingState {
+                            started: now,
+                            paused: false,
+                            paused_total: Duration::ZERO,
+                            paused_at: None,
+                            fps_target,
+                            res_label,
+                            quality_label,
+                        });
+                        let info = lumo_core::live::CallInfo {
+                            key: "lumo:native-recording".into(),
+                            app: "Lumo".into(),
+                            detail: tr("Recording screen").into(),
+                            kind: lumo_core::live::CallKind::Recording,
+                            color: lumo_core::color::rgb(0xef4444),
+                            camera: false,
+                        };
+                        let activity = os::privacy::Activity {
+                            key: "lumo:native-recording".into(),
+                            icon_key: String::new(),
+                            pid: std::process::id(),
+                            exe: String::new(),
+                            aumid: String::new(),
+                            name: "Lumo".into(),
+                            kind: os::privacy::ActivityKind::Recording,
+                            camera: false,
+                            screen: true,
+                        };
+                        self.st.live_recording = Some(LiveCall {
+                            info,
+                            activity,
+                            started: now,
+                            dismissed: false,
+                            demo_until: None,
+                        });
+                        self.st.activity_focus = ActivityFocus::Recording;
+                        self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+                    }
+                    Err(e) => self.say(tr("That did not work"), &e),
+                }
+            }
+        }
+    }
+
+    fn on_record_done(&mut self, res: std::result::Result<PathBuf, String>) {
+        self.native_recorder = None;
+        self.st.native_recording = None;
+        if self.st.live_recording.as_ref().is_some_and(|r| r.activity.key == "lumo:native-recording") {
+            self.st.live_recording = None;
+        }
+        if self.panel() == Some(&What::Call) && self.st.active_live().is_none() {
+            self.close(false);
+        }
+        match res {
+            Ok(path) => {
+                let now = Instant::now();
+                let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Recording.mp4".into());
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let path_str = path.to_string_lossy().to_string();
+                self.st.shelf_add_paths(vec![path], now);
+                let shelf_id = self.st.shelf.first().map(|it| it.id);
+                self.sync_drop_shelf();
+                self.st.wanted.borrow_mut().insert(format!("preview:{path_str}"));
+                self.st.drop_preview = Some(DropPreview {
+                    name: name.clone(),
+                    size,
+                    kind: DropPreviewKind::File { path: path_str, count: 1 },
+                    shelf_id,
+                    shown_at: now,
+                });
+                if !self.game && (self.shown.panel.is_none() || self.panel() == Some(&What::DropPreview)) {
+                    let from = self
+                        .screens
+                        .iter()
+                        .find(|s| s.m.id == self.st.main)
+                        .and_then(|s| s.island(Island::Pill))
+                        .unwrap_or(rect(0.0, 0.0, 1.0, 1.0));
+                    self.open_soft(What::DropPreview, self.st.main, from);
+                    self.after(Tick::DropPreviewClose, 4800);
+                } else {
+                    self.say(tr("Saved"), &name);
+                }
+            }
+            Err(e) => self.say(tr("That did not work"), &e),
+        }
+        self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW | topic::ICONS;
     }
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
@@ -3337,6 +3609,7 @@ impl App {
             }
         } else if !active && self.snipping {
             self.snipping = false;
+            self.snipping_ended_at = Some(Instant::now());
             for s in &self.screens {
                 if !self.game && !self.covered.contains(&s.m.id) {
                     s.set_topmost(true);
@@ -3366,7 +3639,7 @@ impl App {
             let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
             // A screenshot preview can float above the pill while the other islands stay hidden.
-            let shot = panel.is_some() && self.panel() == Some(&What::Shot);
+            let shot = panel.is_some() && matches!(self.panel(), Some(What::Shot | What::DropPreview));
             // Nor does the pill, while it is pointed at.
             let pointed = matches!(s.side, Side::Pill | Side::Live)
                 && matches!(self.hover, Some((w, Slot::Bar(i), _)) if w == s.input && (i == Island::Pill || (keep_live && i == Island::Activity)));
@@ -4578,6 +4851,18 @@ impl App {
         }
         self.st.update_dismissed = self.st.update.newer().is_some_and(|r| self.memory.is_update_dismissed(r.version));
         self.dirty |= topic::UPDATE | topic::PILL | topic::VIEW;
+        // Auto-fetch and stage newer releases once per version per session when updates are enabled.
+        if self.st.cfg.general.updates && !self.run.hands_off && !self.run.trial && !self.game && !self.st.update_dismissed && !self.st.update.busy() {
+            if let Some(r) = self.st.update.newer().cloned() {
+                if self.auto_update_tried != Some(r.version) {
+                    self.auto_update_tried = Some(r.version);
+                    self.st.update.stage = Stage::Fetching(0.0);
+                    self.dirty |= topic::UPDATE | topic::PILL;
+                    crate::update::fetch(&self.link, r, self.run.trial);
+                    return;
+                }
+            }
+        }
         // Told once for each version, and not while somebody wants quiet. A later look tells it then.
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
         let looking = asked || matches!(self.panel(), Some(What::Update | What::Changelog));
@@ -5057,6 +5342,9 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        if let Some(rec) = self.native_recorder.take() {
+            rec.stop();
+        }
         self.screen_time();
         self.save_sync();
         self.destroy_live_wallpaper();

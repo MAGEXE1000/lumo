@@ -336,6 +336,9 @@ impl Body {
             let (y, _) = strip_at(&self.cuts, *i, self.total, k);
             let top = (y * k).round();
             let _ = play::stop_band_cascade(&l.visual.cast()?, top);
+            if self.limit() > 0.0 {
+                let _ = soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k);
+            }
         }
         self.mark(k, None)
     }
@@ -357,7 +360,7 @@ impl Body {
             let lo = cur.min(tgt);
             let hi = cur.max(tgt) + self.area.h;
             let last = self.last_strip(k);
-            if !self.cuts.is_empty() {
+            let (vf, vt) = if !self.cuts.is_empty() {
                 let mut vf = None;
                 let mut vt = 0;
                 for i in 0..=last {
@@ -370,13 +373,16 @@ impl Body {
                     }
                 }
                 let vf = vf.unwrap_or(last);
-                let vt = vt.max(vf);
-                (vf, vt, vf, vt)
+                (vf, vt.max(vf))
             } else {
                 let vf = ((lo / tile).floor() as i32).clamp(0, last);
                 let vt = ((hi / tile).floor() as i32).clamp(0, last);
-                (vf, vt, vf, vt)
-            }
+                (vf, vt)
+            };
+            // Always keep 1-strip lookahead (and every strip when `last <= 4`) so periodic ticks
+            // never evict adjacent strips mid-scroll.
+            let (klo, khi) = if last <= 4 { (0, last) } else { ((vf - 1).max(0), (vt + 1).min(last)) };
+            (vf, vt, klo, khi)
         } else {
             (from, to, from - 1, to + 1)
         };
@@ -2707,5 +2713,58 @@ mod tests {
         assert!(!strips_cover_range(Some((0, 1)), (0, 1), |i| live.contains(&i)));
         live.insert(1);
         assert!(strips_cover_range(Some((0, 1)), (0, 1), |i| live.contains(&i)));
+    }
+
+    #[test]
+    fn settings_general_scroll_renders_all_bottom_strips() {
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = std::rc::Rc::new(Gfx::new().expect("gfx"));
+        let st = State::new(
+            lumo_core::config::Config::default(),
+            lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None },
+        );
+        let ctx = Ctx { apps: 6, monitor: 1, w: 1920.0, h: 1080.0 };
+        let w = What::Settings(crate::state::Page::General);
+        let (pw, ph) = views::size(&st, &gfx.shared, ctx, &w);
+        let mut body_area = rect(0.0, 0.0, pw, ph);
+        let mut body_total = 0.0f32;
+        let _ = gfx
+            .offscreen(pw.ceil() as u32, ph.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                views::draw(&mut ui, &w);
+                if let Some((a, t)) = ui.out.body {
+                    body_area = a;
+                    body_total = t;
+                }
+            })
+            .expect("draw settings general");
+        assert!(body_total > body_area.h, "Settings General should scroll: total={body_total} view={}", body_area.h);
+        let root = gfx.compositor.CreateContainerVisual().unwrap();
+        let lens = Lens::new(&gfx).expect("lens");
+        let motion = Motion { reduced: true, ..Motion::default() };
+        let cx = Cx { gfx: &gfx, st: &st, ctx, scale: 1.5, motion, lens: &lens };
+        let mut body = Body::new(&cx, &root, body_area, body_total).expect("body");
+        body.paint(&cx, &w, false).expect("initial paint");
+        // Periodic tick (`again = true`) while scrolled at top must still keep lookahead strips.
+        body.paint(&cx, &w, true).expect("again paint at top");
+        let last = body.last_strip(cx.scale);
+        if last <= 4 {
+            assert_eq!(body.strips.len() as i32, last + 1, "all strips should stay resident when last <= 4");
+        }
+        // Jump all the way to the bottom and verify bottom rows ("App open and close animation", "Export") exist!
+        body.go(&cx, &w, body.limit(), None).expect("scroll to bottom");
+        let want = body.strip_range(cx.scale);
+        assert!((want.0..=want.1).all(|i| body.strips.contains_key(&i)), "bottom strips missing: want={want:?}");
+        let labels: Vec<String> = body.out.spots.iter().map(|s| s.label.clone()).collect();
+        assert!(
+            labels.iter().any(|l| l.contains("animation") || l.contains("Export") || l.contains("Backup")),
+            "expected bottom Settings General controls to be live in merged strip_outs, got: {labels:?}"
+        );
     }
 }

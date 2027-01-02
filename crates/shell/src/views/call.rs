@@ -130,14 +130,30 @@ fn draw_call_header_and_card(ui: &mut Ui, a: &mut Rect, live: &LiveCall, rec: bo
         ui.p.icon(glyph, icon_r, 22.0, ink_on(badge_col));
     }
     id_row.cut_left(13.0);
-    let elapsed = countdown(live.elapsed_secs(std::time::Instant::now()));
-    let timer_col = if rec {
+    let now = std::time::Instant::now();
+    let native = rec.then_some(st.native_recording.as_ref()).flatten();
+    let paused = native.is_some_and(|n| n.paused);
+    let elapsed_s = native
+        .map(|n| n.elapsed(now).as_secs() as i64)
+        .unwrap_or_else(|| live.elapsed_secs(now));
+    let elapsed = countdown(elapsed_s);
+    let timer_col = if paused {
+        c.warn
+    } else if rec {
         HANGUP_RED
     } else if st.sound.mic_muted {
         c.bad
     } else {
         c.good
     };
+    if let Some(n) = native {
+        let meta = format!("{} · {} fps", n.res_label, n.fps_target);
+        let mw = (ui.p.measure(&meta, 10.6, 700).ceil() + 14.0).min(id_row.w * 0.52);
+        let mp = id_row.cut_right(mw).center(mw, 22.0);
+        ui.p.fill(mp, 11.0, c.well);
+        ui.center(&meta, mp, 10.6, 700, c.dim);
+        id_row.cut_right(6.0);
+    }
     ui.text(&live.info.app, rect(id_row.x, id_row.y + 3.0, id_row.w, 22.0), 15.5, 700, c.text);
     ui.text(&elapsed, rect(id_row.x, id_row.y + 26.0, id_row.w, 18.0), 13.5, 600, timer_col);
 
@@ -164,7 +180,13 @@ fn draw_call_header_and_card(ui: &mut Ui, a: &mut Rect, live: &LiveCall, rec: bo
     if rec {
         let cols = btn_row.columns(3, 8.0);
         draw_action_tile(ui, cols[0], if mic_muted { g::MIC_OFF } else { g::MIC }, tr("Mic"), (mic_bg, mic_fg), Act::ToggleMicMute, Some(mic_muted));
-        draw_action_tile(ui, cols[1], g::EXTERNAL, tr("Open"), (tile_bg, c.text), Act::CallOpenApp, None);
+        if native.is_some() {
+            let (p_bg, p_fg) = if paused { (c.accent, c.on_accent) } else { (tile_bg, c.text) };
+            let p_lbl = if paused { tr("Resume") } else { tr("Pause") };
+            draw_action_tile(ui, cols[1], if paused { g::PLAY } else { g::PAUSE }, p_lbl, (p_bg, p_fg), Act::ToggleRecordPause, Some(paused));
+        } else {
+            draw_action_tile(ui, cols[1], g::EXTERNAL, tr("Open"), (tile_bg, c.text), Act::CallOpenApp, None);
+        }
         draw_action_tile(ui, cols[2], g::STOP, tr("Stop"), (HANGUP_RED, Color::WHITE), Act::StopRecording, None);
     } else {
         let cols = btn_row.columns(4, 8.0);

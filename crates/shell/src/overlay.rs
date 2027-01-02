@@ -74,7 +74,7 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
     let candidate = match w {
         // Start morphs cleanly up out of the main center pill (Video 1), falling back to Apps only if Pill is hidden.
         What::Start => Some(if has(Island::Pill) { Island::Pill } else { Island::Apps }),
-        What::Home | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Code | What::Clips | What::Shelf | What::Vault | What::Shot | What::Update | What::Changelog => Some(Island::Pill),
+        What::Home | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Code | What::Clips | What::Shelf | What::Vault | What::Shot | What::DropPreview | What::Update | What::Changelog => Some(Island::Pill),
         What::Voice => Some(if st.active_live().is_some() && st.has_activity_pill() { Island::Activity } else { Island::Pill }),
         What::Ai => Some(if has(Island::Ai) { Island::Ai } else { Island::Pill }),
         What::Call => Some(if st.has_activity_pill() { Island::Activity } else { Island::Pill }),
@@ -92,7 +92,7 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
 pub fn in_the_middle(st: &State, w: &What) -> bool {
     match w {
         What::Accounts => st.panel_anchor.is_none(),
-        What::Settings(_) | What::Welcome(_) | What::Switcher | What::Uninstall | What::Tasks => true,
+        What::Settings(_) | What::Welcome(_) | What::Switcher | What::Uninstall | What::Tasks | What::ShotEditor => true,
         _ => false,
     }
 }
@@ -1795,7 +1795,7 @@ mod tests {
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
             assert_eq!(grows_from(&st, &What::Start), (!floating).then_some(Island::Pill));
-            for what in [What::Home, What::Tools, What::Clips, What::Code, What::Shot, What::Update, What::Changelog, What::Widget(Island::Memory)] {
+            for what in [What::Home, What::Tools, What::Clips, What::Code, What::Shot, What::DropPreview, What::Update, What::Changelog, What::Widget(Island::Memory)] {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
             }
             assert_eq!(grows_from(&st, &What::Notifications), (!floating).then_some(Island::Clock));

@@ -16,14 +16,20 @@ data class PairingResult(
     val pcName: String,
     val token: String,
     val port: Int,
-    val udpPort: Int
+    val udpPort: Int,
+    val apkVersionCode: Int? = null,
+    val apkVersionName: String? = null,
+    val apkPath: String? = null
 )
 
 data class PingResult(
     val ok: Boolean,
     val pcId: String,
     val pcName: String,
-    val port: Int
+    val port: Int,
+    val apkVersionCode: Int? = null,
+    val apkVersionName: String? = null,
+    val apkPath: String? = null
 )
 
 data class UdpDiscoveryReply(
@@ -49,7 +55,7 @@ object Protocol {
     const val CACHED_PING_READ_TIMEOUT_MS = 220
     const val UDP_DISCOVERY_TIMEOUT_MS = 1000
     const val UDP_BURST_INTERVAL_MS = 140L
-    const val AUTO_DISMISS_MS = 1900L
+    const val AUTO_DISMISS_MS = 1550L
     const val HEADER_DEVICE_NAME = "X-Device-Name"
     const val HEADER_TOKEN = "X-Lumo-Token"
     const val HEADER_BATCH = "X-Lumo-Batch"
@@ -368,18 +374,24 @@ object Protocol {
         if (!ok) return null
         val pcId = (obj["pc_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val token = (obj["token"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val pcName = (obj["pc_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "Lumo PC"
+        val pcName = (obj["pc_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "PC"
         val port = ((obj["port"] as? Number)?.toInt() ?: DEFAULT_TCP_PORT)
             .takeIf { it in 1..65535 } ?: DEFAULT_TCP_PORT
         val udpPort = ((obj["udp_port"] as? Number)?.toInt() ?: DEFAULT_UDP_PORT)
             .takeIf { it in 1..65535 } ?: DEFAULT_UDP_PORT
+        val apkVersionCode = (obj["apk_version_code"] as? Number)?.toInt()?.takeIf { it > 0 }
+        val apkVersionName = (obj["apk_version_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val apkPath = (obj["apk_path"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         return PairingResult(
             ok = true,
             pcId = pcId,
             pcName = pcName,
             token = token,
             port = port,
-            udpPort = udpPort
+            udpPort = udpPort,
+            apkVersionCode = apkVersionCode,
+            apkVersionName = apkVersionName,
+            apkPath = apkPath
         )
     }
 
@@ -388,10 +400,21 @@ object Protocol {
         val ok = obj["ok"] as? Boolean ?: return null
         if (!ok) return null
         val pcId = (obj["pc_id"] as? String)?.trim().orEmpty()
-        val pcName = (obj["pc_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "Lumo PC"
+        val pcName = (obj["pc_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "PC"
         val port = ((obj["port"] as? Number)?.toInt() ?: DEFAULT_TCP_PORT)
             .takeIf { it in 1..65535 } ?: DEFAULT_TCP_PORT
-        return PingResult(ok = true, pcId = pcId, pcName = pcName, port = port)
+        val apkVersionCode = (obj["apk_version_code"] as? Number)?.toInt()?.takeIf { it > 0 }
+        val apkVersionName = (obj["apk_version_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val apkPath = (obj["apk_path"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        return PingResult(
+            ok = true,
+            pcId = pcId,
+            pcName = pcName,
+            port = port,
+            apkVersionCode = apkVersionCode,
+            apkVersionName = apkVersionName,
+            apkPath = apkPath
+        )
     }
 
     fun parseUploadResponse(json: String): UploadResult? {

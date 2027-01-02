@@ -619,7 +619,7 @@ fn main_pebbles(ui: &mut Ui, a: &mut Rect) {
         let pebbles: [(Rect, char, &str, Option<bool>, Act); 4] = [
             (r1[0], g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
             (r1[1], g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
-            (r2[0], g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
+            (r2[0], g::PICTURE, tr("Screenshot"), None, Act::StartCapture(lumo_core::config::CaptureMode::Region)),
             (r2[1], g::LOCK, tr("Lock"), None, Act::Session(Session::Lock)),
         ];
         for (cell, gl, label, on, act) in pebbles {
@@ -1228,8 +1228,8 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
                 (g::SHIELD, "VPN", None, Act::Url("ms-settings:network-vpn".into())),
                 (g::DISPLAYS, tr("Displays"), None, Act::Url("ms-settings:display".into())),
                 (g::CAST, tr("Cast"), None, Act::Url("ms-settings:connecteddevices".into())),
-                (g::SNIP, tr("Snip"), None, Act::Url("ms-screenclip:".into())),
-                (g::RECORD, tr("Record"), None, Act::Url("ms-settings:gaming-gamedvr".into())),
+                (g::SNIP, tr("Snip"), None, Act::StartCapture(lumo_core::config::CaptureMode::Region)),
+                (g::RECORD, tr("Record"), None, Act::StartCapture(lumo_core::config::CaptureMode::Record)),
                 (g::BELL_OFF, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
                 (g::ACCESS, tr("Access"), None, Act::Url("ms-settings:easeofaccess".into())),
             ]
@@ -1276,7 +1276,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
             Act::Set(Rc::new(move |c| c.look.theme = if dark { lumo_core::config::Theme::Light } else { lumo_core::config::Theme::Dark }))
         }),
         (g::NIGHT, tr("Night light"), Some(st.night_light), Act::ToggleNightLight),
-        (g::SNIP, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
+        (g::SNIP, tr("Screenshot"), None, Act::StartCapture(lumo_core::config::CaptureMode::Region)),
         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
         (g::PIN, tr("Pin icons"), None, Act::Open(What::Quick(Quick::Tray))),
         eighth,

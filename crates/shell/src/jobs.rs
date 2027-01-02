@@ -151,6 +151,10 @@ pub enum Msg {
     BundleImported(Option<Result<Box<lumo_core::config::Config>, String>>),
     /// Real-time local Wi-Fi Phone Drop event (`Incoming`, `Received`, `TextReceived`).
     Drop(os::airdrop::DropEvent),
+    /// Native Lumo capture overlay result (`Shot`, `StartRecord`, or `Canceled`).
+    CaptureDone(os::capture::CaptureResult),
+    /// Native hardware screen recorder finished writing MP4 (or returned an error).
+    RecordDone(Result<PathBuf, String>),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),

@@ -1,9 +1,10 @@
 //! Everything the interface can show, and everything it can ask for.
 use lumo_compose::Bitmap;
 use lumo_core::agents::{Agent, Phase};
+use lumo_core::annotate::{Annotation, AnnotationDoc, AnnotationTool};
 use lumo_core::color::{Color, ColorTheme, Palette};
 use lumo_core::config::{
-    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, Config, CursorStyle, FloatEdge, Island, MusicStyle, NotifyAnchor, PanelStyle, ShortcutCmd, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
+    Agents, AiAuthKind, AiProvider, AppGroup, AppsOn, CaptureMode, Config, CursorStyle, FloatEdge, Island, MusicStyle, NotifyAnchor, PanelStyle, ShortcutCmd, Space, SpaceIcon, SpaceLayout, ThemePart, VaultAuthKind, VaultProvider,
 };
 use lumo_core::date::{minutes, Date};
 use lumo_core::edit::TextBox;
@@ -76,6 +77,10 @@ pub enum What {
     Voice,
     /// The screenshot that was just taken.
     Shot,
+    /// Received Phone Drop preview square morphed smoothly out of the main island.
+    DropPreview,
+    /// Native post-screenshot annotation editor (`Pen`, `Highlighter`, `Arrow`, `Rect`, `Blur`, `Text`, `Crop`).
+    ShotEditor,
     /// A new version, and what is new in it.
     Update,
     /// Post-update "What's New" changelog shown once on the center pill until dismissed.
@@ -151,6 +156,7 @@ pub enum Page {
     Home,
     Search,
     Alerts,
+    Capture,
     Windows,
     Everyday,
     Keys,
@@ -165,7 +171,7 @@ pub enum Page {
 pub type SettingsTab = Page;
 
 impl Page {
-    pub const ALL: [Page; 18] = [
+    pub const ALL: [Page; 19] = [
         Page::General,
         Page::Look,
         Page::Panels,
@@ -176,6 +182,7 @@ impl Page {
         Page::Home,
         Page::Search,
         Page::Alerts,
+        Page::Capture,
         Page::Windows,
         Page::Everyday,
         Page::Keys,
@@ -189,7 +196,7 @@ impl Page {
     pub const PERSONALIZE_GROUPS: &'static [(&'static str, &'static [Page])] = &[
         ("", &[Page::General]),
         ("STYLE", &[Page::Look, Page::Panels, Page::Bar, Page::Wallpaper, Page::Cursors]),
-        ("FEATURES", &[Page::Music, Page::Alerts, Page::Windows, Page::Everyday, Page::Keys]),
+        ("FEATURES", &[Page::Music, Page::Alerts, Page::Capture, Page::Windows, Page::Everyday, Page::Keys]),
         ("THIS PC", &[Page::Gaming, Page::Privacy, Page::About]),
     ];
 }
@@ -274,6 +281,8 @@ pub enum Field {
     BarGroupName,
     /// Live search input inside built-in Task Manager (`Name, :port, file`).
     TasksSearch,
+    /// Inline annotation text input inside `What::ShotEditor`.
+    EditorText,
 }
 
 /// Top-level screen inside the compact Coda Voice Mixer (`What::Voice`).
@@ -1083,6 +1092,25 @@ pub enum Act {
     ShelfCompressImage(u64),
     /// Strip all EXIF/GPS/camera metadata from a Shelf image item (`id`).
     ShelfStripExif(u64),
+    /// Dismiss the morphed `What::DropPreview` square cleanly back into the main island pill.
+    DropPreviewDismiss,
+    /// Launch native Lumo capture overlay (`Region`, `Window`, `Full`, `Record`).
+    StartCapture(CaptureMode),
+    /// Pause or resume Lumo's active native screen recording.
+    ToggleRecordPause,
+    /// Select active annotation tool inside `What::ShotEditor`.
+    EditorTool(AnnotationTool),
+    /// Select active ARGB annotation color inside `What::ShotEditor`.
+    EditorColor(u32),
+    /// Select stroke thickness inside `What::ShotEditor`.
+    EditorThickness(f32),
+    EditorUndo,
+    EditorRedo,
+    EditorClear,
+    EditorCopy,
+    EditorSave,
+    EditorToShelf,
+    EditorCommitText,
     /// Compress all file items currently on the File Shelf into one `.zip` archive added right back to the Shelf.
     ShelfZipAll,
     /// Open a completed/active transfer file (or Downloads folder if still in progress).
@@ -1855,6 +1883,83 @@ pub enum UndoKind {
     VoicePreset(lumo_core::config::VoicePreset),
 }
 
+/// Live state for Lumo's native post-screenshot annotation editor (`What::ShotEditor`).
+#[derive(Clone)]
+pub struct EditorState {
+    pub pixels: Option<Arc<Pixels>>,
+    pub bitmap: Option<Rc<Bitmap>>,
+    pub source_path: Option<PathBuf>,
+    pub tool: AnnotationTool,
+    pub color: u32,
+    pub thickness: f32,
+    pub doc: AnnotationDoc,
+    pub active: Option<Annotation>,
+    pub crop_drag: Option<((f32, f32), (f32, f32))>,
+    pub text_at: Option<(f32, f32)>,
+    pub canvas_rect: std::cell::Cell<Rect>,
+    pub saved_notice: Option<(String, Instant)>,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            pixels: None,
+            bitmap: None,
+            source_path: None,
+            tool: AnnotationTool::Pen,
+            color: 0xFFFF453A,
+            thickness: 3.5,
+            doc: AnnotationDoc::default(),
+            active: None,
+            crop_drag: None,
+            text_at: None,
+            canvas_rect: std::cell::Cell::new(Rect::default()),
+            saved_notice: None,
+        }
+    }
+}
+
+/// Live metadata for Lumo's built-in hardware screen recorder (exposed in `Island::Activity` & `What::Call`).
+#[derive(Clone, Debug)]
+pub struct NativeRecordingState {
+    pub started: Instant,
+    pub paused: bool,
+    pub paused_total: Duration,
+    pub paused_at: Option<Instant>,
+    pub fps_target: u32,
+    pub res_label: String,
+    #[allow(dead_code)]
+    pub quality_label: String,
+}
+
+impl NativeRecordingState {
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        let extra = if self.paused {
+            self.paused_at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+        } else {
+            Duration::ZERO
+        };
+        now.saturating_duration_since(self.started).saturating_sub(self.paused_total + extra)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropPreviewKind {
+    Image(String),
+    File { path: String, count: usize },
+    Text(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct DropPreview {
+    pub name: String,
+    pub size: u64,
+    pub kind: DropPreviewKind,
+    pub shelf_id: Option<u64>,
+    #[allow(dead_code)]
+    pub shown_at: Instant,
+}
+
 /// Live state for local Wi-Fi Phone Drop (Android ↔ PC AirDrop).
 #[derive(Clone, Debug, Default)]
 pub struct DropState {
@@ -2110,6 +2215,12 @@ pub struct State {
     pub drop: DropState,
     /// Monotonic counter incremented when a file or text arrives over Phone Drop to fire the 3-ring GPU shockwave.
     pub drop_shockwave_seq: u64,
+    /// Active received-content preview morphed out of `Island::Pill` (`What::DropPreview`).
+    pub drop_preview: Option<DropPreview>,
+    /// Native post-screenshot annotation editor state (`What::ShotEditor`).
+    pub editor: EditorState,
+    /// Active native Lumo hardware screen recording state (when recording).
+    pub native_recording: Option<NativeRecordingState>,
     /// Live browser downloads and Explorer file copies (`TransferWatcher` — 0% idle CPU).
     pub transfers: Vec<os::downloads::LiveTransfer>,
     /// Recently completed transfer shown on the center pill for 6 seconds with Open/Reveal actions.
@@ -2404,6 +2515,9 @@ impl State {
             shelf_result: None,
             drop: DropState::default(),
             drop_shockwave_seq: 0,
+            drop_preview: None,
+            editor: EditorState::default(),
+            native_recording: None,
             transfers: Vec::new(),
             completed_transfer: None,
             bt_batteries: Vec::new(),
@@ -2715,7 +2829,7 @@ impl State {
             What::Island(_) | What::BarGroup(_) => ThemePart::Bar,
             What::Start => ThemePart::Start,
             What::Quick(_) | What::Background => ThemePart::Quick,
-            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Voice | What::Shot | What::Code => ThemePart::Home,
+            What::Home | What::Music | What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Call | What::Mail | What::Weather | What::Widget(_) | What::Clips | What::Shelf | What::Ai | What::Vault | What::Voice | What::Shot | What::DropPreview | What::ShotEditor | What::Code => ThemePart::Home,
             What::Toast | What::Notifications => ThemePart::Notifications,
             What::Settings(_) | What::Accounts | What::Welcome(_) | What::Update | What::Changelog | What::Uninstall | What::Tasks | What::Menu(_) | What::Windows(_) | What::Switcher | What::Carried(_) | What::Tip(_) => ThemePart::Settings,
         }
@@ -3009,7 +3123,7 @@ impl State {
         }
     }
     pub fn active_recording(&self) -> Option<&LiveCall> {
-        if !self.cfg.alerts.live_calls {
+        if self.native_recording.is_none() && !self.cfg.alerts.live_calls {
             return None;
         }
         let now = Instant::now();

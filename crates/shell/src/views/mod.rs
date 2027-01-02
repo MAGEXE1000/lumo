@@ -5,6 +5,7 @@ pub mod background;
 pub mod bar;
 pub mod call;
 pub mod clips;
+pub mod editor;
 pub mod home;
 pub mod mail;
 pub mod menu;
@@ -88,6 +89,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::Accounts => tr("Accounts").into(),
         What::Voice => tr("Voice Mixer").into(),
         What::Shot => tr("Screenshot").into(),
+        What::DropPreview => "Drop".into(),
+        What::ShotEditor => tr("Screenshot").into(),
         What::Uninstall => tr("Uninstall").into(),
         What::Tasks => tr("Task Manager").into(),
         What::Update => tr("New version").into(),
@@ -153,6 +156,8 @@ pub fn topics(w: &What) -> u32 {
         What::Accounts => LIMITS | MAIL | ICONS | EDIT | VIEW,
         What::Voice => SOUND | EDIT | VIEW,
         What::Shot => PILL | LISTS | ICONS | VIEW,
+        What::DropPreview => PILL | ICONS | VIEW,
+        What::ShotEditor => VIEW | EDIT | ICONS,
         What::Uninstall => VIEW | APPS | ICONS,
         What::Tasks => VIEW | APPS | ICONS | STATS,
         What::Update | What::Changelog => UPDATE | VIEW,
@@ -269,6 +274,8 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Background => ("background".into(), String::new()),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         What::Shelf => ("shelf".into(), format!("{}:{}:{}", st.shelf.len(), st.drag_over_shelf as u8, st.drop.active as u8)),
+        What::DropPreview => ("drop-preview".into(), st.drop_preview.as_ref().map_or_else(String::new, |d| format!("{}:{}", d.name, d.size))),
+        What::ShotEditor => ("shot-editor".into(), String::new()),
         What::Ai => ("ai".into(), format!("{}:{}", st.ai_connect.is_some() as u8, st.ai_device_flow.is_some() as u8)),
         What::Vault => (
             format!("vault:{}", st.vault.unlocked as u8),
@@ -342,6 +349,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Accounts => accounts::size(st, ctx),
         What::Voice => voice::size(st, ctx),
         What::Shot => clips::shot_size(st),
+        What::DropPreview => shelf::drop_preview_size(st),
+        What::ShotEditor => editor::size(st, ctx),
         What::Uninstall => uninstall::size(st, ctx),
         What::Tasks => tasks::size(st, ctx),
         What::Update => update::size(st, sh, ctx),
@@ -428,6 +437,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Accounts => accounts::draw(ui),
         What::Voice => voice::draw(ui),
         What::Shot => clips::shot(ui),
+        What::DropPreview => shelf::draw_drop_preview(ui),
+        What::ShotEditor => editor::draw(ui),
         What::Uninstall => uninstall::draw(ui),
         What::Tasks => tasks::draw(ui),
         What::Update => update::draw(ui),

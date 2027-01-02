@@ -3,7 +3,6 @@ package com.lumo.drop
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.math.abs
 
 class DistortionWavesTest {
 
@@ -11,9 +10,10 @@ class DistortionWavesTest {
     fun pureMonochromeParamsHaveZeroAberrationAndSmoothDuration() {
         val p = WaveParams()
         assertEquals(0f, p.aberration, 1e-6f)
-        assertTrue(p.durationSec in 1.8f..2.1f)
+        assertEquals(1.55f, p.durationSec, 1e-4f)
         assertEquals(1.5f, p.hairlineWidth, 1e-5f)
-        assertEquals(72, p.particleCount)
+        assertEquals(64, p.particleCount)
+        assertEquals(0.08f, WaveTrigger().originFracY, 1e-5f)
     }
 
     @Test
@@ -35,18 +35,12 @@ class DistortionWavesTest {
     }
 
     @Test
-    fun monochromePaletteIsStrictlyNeutralSilverWhite() {
-        val ahead = DistortionWavesMath.oklabToSrgb(DistortionWavesMath.sampleMonoBandOklab(0.3f, 30f, false))
-        val core = DistortionWavesMath.oklabToSrgb(DistortionWavesMath.sampleMonoBandOklab(0.5f, -8f, true))
-        val behind = DistortionWavesMath.oklabToSrgb(DistortionWavesMath.sampleMonoBandOklab(0.8f, -84f, false))
-
-        // Zero rainbow/green tint: R, G, B channels stay tightly neutral silver-white
-        for (c in listOf(ahead, core, behind)) {
-            val spread = maxOf(c.r, c.g, c.b) - minOf(c.r, c.g, c.b)
-            assertTrue("Expected neutral monochrome spread, got $spread", spread < 0.07f)
-            assertTrue(c.r > 0.65f && c.g > 0.65f && c.b > 0.65f)
+    fun pureMonoLuminanceIsStrictlyAchromatic() {
+        for (v in listOf(0f, 0.5f, 0.88f, 1f)) {
+            val c = DistortionWavesMath.pureMonoLuminance(v)
+            assertEquals(c.r, c.g, 0f)
+            assertEquals(c.g, c.b, 0f)
         }
-        assertTrue(core.r > 0.95f && core.g > 0.95f && core.b > 0.95f)
     }
 
     @Test
@@ -57,16 +51,16 @@ class DistortionWavesTest {
 
         val p = DistortionWavesMath.perimeterLength(200f, 100f, 44f)
         assertTrue(p > 500f)
-        val lump = DistortionWavesMath.rimLumpFactor(p * 0.25f, p, 0.8f, 1f, 0.5f)
+        val lump = DistortionWavesMath.rimLumpFactor(p * 0.25f, p, 0.8f, 0.85f, 0.4f)
         assertTrue(lump > 0.2f && lump < 4.5f)
         val sh = DistortionWavesMath.rimShimmer(p * 0.5f, p, 0.8f)
         assertTrue(sh in 0f..1f)
     }
 
     @Test
-    fun fullScreenRippleDeceleratesAndFadesSmoothlyToZero() {
+    fun topOriginRippleDeceleratesAndFadesSmoothlyToZeroWithAchromaticSparkles() {
         val p = WaveParams()
-        val early = DistortionWavesMath.evaluateTimeline(0.35f, p)
+        val early = DistortionWavesMath.evaluateTimeline(0.30f, p)
         assertTrue(early.waveProgress > 0.4f)
         assertTrue(early.wavePresence > 0.3f)
         assertEquals(1f, early.exitFade, 1e-4f)
@@ -74,13 +68,13 @@ class DistortionWavesTest {
         val late = DistortionWavesMath.evaluateTimeline(p.durationSec * 0.85f, p)
         assertTrue(late.exitFade in 0.05f..0.75f)
 
-        val midPts = DistortionWavesMath.computeParticles(1080f, 2400f, 0.65f, 0.86f, p)
+        val midPts = DistortionWavesMath.computeParticles(1080f, 2400f, 0.55f, 0.08f, p)
         assertTrue(midPts.isNotEmpty())
         assertTrue(midPts.size <= p.particleCount)
-        // Verify sparkles are strictly neutral white/silver
         for (pt in midPts) {
-            val spread = maxOf(pt.color.r, pt.color.g, pt.color.b) - minOf(pt.color.r, pt.color.g, pt.color.b)
-            assertTrue(spread < 0.05f)
+            assertEquals(pt.color.r, pt.color.g, 0f)
+            assertEquals(pt.color.g, pt.color.b, 0f)
+            assertTrue(pt.color.r >= 0.88f)
         }
 
         val end = DistortionWavesMath.evaluateTimeline(p.durationSec, p)
@@ -88,6 +82,6 @@ class DistortionWavesTest {
         assertEquals(0f, end.wavePresence, 1e-4f)
         assertEquals(0f, end.rimEnvelope, 1e-4f)
         assertEquals(0f, end.hairlineEnvelope, 1e-4f)
-        assertTrue(DistortionWavesMath.computeParticles(1080f, 2400f, p.durationSec, 0.86f, p).isEmpty())
+        assertTrue(DistortionWavesMath.computeParticles(1080f, 2400f, p.durationSec, 0.08f, p).isEmpty())
     }
 }

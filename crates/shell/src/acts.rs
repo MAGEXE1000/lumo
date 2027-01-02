@@ -12,6 +12,7 @@ use lumo_core::removal::Remove;
 use lumo_core::stash::StashKind;
 use lumo_core::store::{Habit, OwnEvent, QuickNote, Todo};
 use lumo_core::{quickadd, rect, Rect};
+use lumo_platform as os;
 use lumo_platform::{apps, audio, clipboard, desktop, media, net, notify, power, startup, taskbar, taskmgr, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
@@ -936,7 +937,15 @@ impl App {
                 self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
             }
             Act::StopRecording => {
-                if let Some(rec) = self.st.live_recording.clone() {
+                if let Some(rec) = self.native_recorder.take() {
+                    util::thread("rec-stop", move || {
+                        rec.stop();
+                    });
+                    self.st.native_recording = None;
+                    if self.st.live_recording.as_ref().is_some_and(|r| r.activity.key == "lumo:native-recording") {
+                        self.st.live_recording = None;
+                    }
+                } else if let Some(rec) = self.st.live_recording.clone() {
                     if rec.demo_until.is_some() {
                         self.st.live_recording = None;
                     } else {
@@ -951,6 +960,30 @@ impl App {
                 }
                 self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
             }
+            Act::ToggleRecordPause => {
+                if let Some(ref rec) = self.native_recorder {
+                    let paused = rec.toggle_pause();
+                    let now = Instant::now();
+                    if let Some(ref mut nr) = self.st.native_recording {
+                        if paused && !nr.paused {
+                            nr.paused = true;
+                            nr.paused_at = Some(now);
+                        } else if !paused && nr.paused {
+                            if let Some(at) = nr.paused_at.take() {
+                                nr.paused_total += now.saturating_duration_since(at);
+                            }
+                            nr.paused = false;
+                        }
+                    }
+                    if let Some(ref mut lr) = self.st.live_recording {
+                        if lr.activity.key == "lumo:native-recording" {
+                            lr.info.detail = if paused { tr("Paused").into() } else { tr("Recording screen").into() };
+                        }
+                    }
+                    self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
+                }
+            }
+            Act::StartCapture(mode) => self.start_capture(mode),
             Act::CallDismiss => {
                 if self.st.activity_pill() == Some(ActivityPill::Recording) {
                     if let Some(rec) = &mut self.st.live_recording {
@@ -2360,7 +2393,14 @@ impl App {
             Act::Paste(id) => self.paste(id),
             Act::StashCopy(id) => self.copy_item(id),
             Act::Sort(s) => self.sort_clips(s),
-            Act::Edit(p) => self.draw_on(p),
+            Act::Edit(p) => {
+                if let Ok(pixels) = os::image::load(&p, 4096) {
+                    self.drop_shot();
+                    self.open_shot_editor(pixels, Some(std::path::PathBuf::from(p)));
+                } else {
+                    self.draw_on(p);
+                }
+            }
             Act::StashPin(id) | Act::ClipTogglePin(id) => {
                 self.st.stash.toggle_pin(id);
                 self.forget_pictures(vec![]);
@@ -2537,6 +2577,108 @@ impl App {
                         jobs::shelf_strip_exif(&self.link, path);
                         self.dirty |= topic::VIEW;
                     }
+                }
+            }
+            Act::DropPreviewDismiss => {
+                self.cancel(Tick::DropPreviewClose);
+                self.st.drop_preview = None;
+                if self.panel() == Some(&What::DropPreview) {
+                    self.close(false);
+                }
+                self.dirty |= topic::VIEW | topic::PILL;
+            }
+            Act::EditorTool(tool) => {
+                if self.st.editor.text_at.is_some() && tool != lumo_core::annotate::AnnotationTool::Text {
+                    self.commit_editor_text();
+                }
+                self.st.editor.tool = tool;
+                self.st.editor.active = None;
+                self.st.editor.crop_drag = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::EditorColor(col) => {
+                self.st.editor.color = col;
+                self.dirty |= topic::VIEW;
+            }
+            Act::EditorThickness(th) => {
+                self.st.editor.thickness = th;
+                self.dirty |= topic::VIEW;
+            }
+            Act::EditorUndo => {
+                self.st.editor.doc.undo();
+                self.dirty |= topic::VIEW;
+            }
+            Act::EditorRedo => {
+                self.st.editor.doc.redo();
+                self.dirty |= topic::VIEW;
+            }
+            Act::EditorClear => {
+                self.st.editor.doc.clear();
+                self.st.editor.active = None;
+                self.st.editor.crop_drag = None;
+                self.st.editor.text_at = None;
+                if self.st.field == Some(Field::EditorText) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::EditorCommitText => {
+                self.commit_editor_text();
+            }
+            Act::EditorCopy => {
+                self.commit_editor_text();
+                if let Some(src) = self.st.editor.pixels.clone() {
+                    let rendered = os::capture::rasterize_annotations(&src, &self.st.editor.doc);
+                    self.last_clip_drop_at = Some(Instant::now());
+                    match os::image::copy_pixels_to_clipboard(&rendered) {
+                        Ok(()) => {
+                            self.st.editor.saved_notice = Some((tr("Copied").into(), Instant::now() + Duration::from_secs(2)));
+                        }
+                        Err(e) => {
+                            self.st.editor.saved_notice = Some((format!("{e}"), Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::EditorSave => {
+                self.commit_editor_text();
+                if let Some(src) = self.st.editor.pixels.clone() {
+                    let rendered = os::capture::rasterize_annotations(&src, &self.st.editor.doc);
+                    match os::capture::save_screenshot(&rendered, self.st.cfg.capture.shot_quality, None) {
+                        Ok(path) => {
+                            if self.st.cfg.capture.shot_copy_clipboard {
+                                self.last_clip_drop_at = Some(Instant::now());
+                                let _ = os::image::copy_pixels_to_clipboard(&rendered);
+                            }
+                            self.st.editor.source_path = Some(path);
+                            self.st.editor.saved_notice = Some((tr("Saved").into(), Instant::now() + Duration::from_secs(3)));
+                        }
+                        Err(e) => {
+                            self.st.editor.saved_notice = Some((format!("{e}"), Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::EditorToShelf => {
+                self.commit_editor_text();
+                if let Some(src) = self.st.editor.pixels.clone() {
+                    let rendered = os::capture::rasterize_annotations(&src, &self.st.editor.doc);
+                    match os::capture::save_screenshot(&rendered, self.st.cfg.capture.shot_quality, None) {
+                        Ok(path) => {
+                            let path_str = path.to_string_lossy().to_string();
+                            self.st.editor.source_path = Some(path.clone());
+                            self.st.shelf_add_paths(vec![path], Instant::now());
+                            self.st.wanted.borrow_mut().insert(format!("preview:{path_str}"));
+                            self.sync_drop_shelf();
+                            self.st.editor.saved_notice = Some((format!("{} · {}", tr("Saved"), tr("File Shelf")), Instant::now() + Duration::from_secs(3)));
+                        }
+                        Err(e) => {
+                            self.st.editor.saved_notice = Some((format!("{e}"), Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                    self.dirty |= topic::VIEW | topic::PILL | topic::ICONS;
                 }
             }
             Act::ShelfZipAll => {
@@ -3969,6 +4111,9 @@ impl App {
                     }
                 }
                 self.set_field(None);
+            }
+            Field::EditorText => {
+                self.commit_editor_text();
             }
             Field::Name | Field::Font | Field::Accent | Field::Github | Field::SettingsSearch | Field::TasksSearch => self.set_field(None),
         }

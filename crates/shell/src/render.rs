@@ -258,6 +258,69 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             };
             What::Shelf
         }
+        "drop-preview" => {
+            let now = Instant::now();
+            st.drop_preview = Some(DropPreview {
+                name: "IMG_20270101_2148.jpg".into(),
+                size: 2_480_128,
+                kind: DropPreviewKind::File {
+                    path: r"C:\Users\Ada\Downloads\IMG_20270101_2148.jpg".into(),
+                    count: 1,
+                },
+                shelf_id: Some(1),
+                shown_at: now,
+            });
+            What::DropPreview
+        }
+        "shot-editor" => {
+            let (w, h) = (640u32, 380u32);
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let fx = x as f32 / w as f32;
+                    let fy = y as f32 / h as f32;
+                    bgra[i] = (34.0 + fx * 52.0 + (1.0 - fy) * 24.0) as u8;
+                    bgra[i + 1] = (24.0 + fy * 38.0 + fx * 18.0) as u8;
+                    bgra[i + 2] = (20.0 + (1.0 - fx) * 32.0 + fy * 16.0) as u8;
+                    bgra[i + 3] = 255;
+                }
+            }
+            let pixels = std::sync::Arc::new(os::image::Pixels { w, h, bgra: bgra.clone() });
+            let bmp = Bitmap::new(w, h, bgra);
+            let mut doc = lumo_core::annotate::AnnotationDoc::default();
+            doc.push(lumo_core::annotate::Annotation {
+                kind: lumo_core::annotate::AnnotationKind::Rect { a: (0.14, 0.18), b: (0.46, 0.56) },
+                color: 0xFFFF453A,
+                thickness: 3.5,
+            });
+            doc.push(lumo_core::annotate::Annotation {
+                kind: lumo_core::annotate::AnnotationKind::Arrow { from: (0.68, 0.72), to: (0.47, 0.52) },
+                color: 0xFFFFD60A,
+                thickness: 4.0,
+            });
+            doc.push(lumo_core::annotate::Annotation {
+                kind: lumo_core::annotate::AnnotationKind::Blur { a: (0.56, 0.18), b: (0.86, 0.34) },
+                color: 0xFFFFFFFF,
+                thickness: 3.5,
+            });
+            st.editor = EditorState {
+                pixels: Some(pixels),
+                bitmap: Some(bmp),
+                source_path: None,
+                tool: lumo_core::annotate::AnnotationTool::Arrow,
+                color: 0xFFFF453A,
+                thickness: 3.5,
+                doc,
+                active: None,
+                crop_drag: None,
+                text_at: None,
+                canvas_rect: std::cell::Cell::new(Rect::default()),
+                saved_notice: None,
+            };
+            What::ShotEditor
+        }
+        "settings-capture" => What::Settings(Page::Capture),
         "bar-ai" => {
             st.code = None;
             st.track = None;

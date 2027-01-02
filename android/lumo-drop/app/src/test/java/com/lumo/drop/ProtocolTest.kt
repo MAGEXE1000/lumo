@@ -222,4 +222,55 @@ class ProtocolTest {
         assertFalse(Protocol.isUnpairedHttpResponse(200, """{"ok":true}"""))
         assertFalse(Protocol.isUnpairedHttpResponse(500, "unpaired"))
     }
+
+    @Test
+    fun parseUpdateMetadataFromPingAndPair() {
+        val pingJson = """
+            {"ok":true,"pc_id":"0123456789abcdef","pc_name":"Studio","port":48321,"apk_version_code":7,"apk_version_name":"1.2.3","apk_path":"/download/drop-v1.2.3-abcdef.apk"}
+        """.trimIndent()
+        val ping = Protocol.parsePingResponse(pingJson)
+        assertNotNull(ping)
+        assertEquals(7, ping!!.apkVersionCode)
+        assertEquals("1.2.3", ping.apkVersionName)
+        assertEquals("/download/drop-v1.2.3-abcdef.apk", ping.apkPath)
+
+        val pairJson = """
+            {"ok":true,"pc_id":"0123456789abcdef","pc_name":"Studio","token":"00112233445566778899aabbccddeeff","port":48321,"udp_port":48322,"apk_version_code":6,"apk_version_name":"1.2.2","apk_path":"/download/drop-v1.2.2-123456.apk"}
+        """.trimIndent()
+        val pair = Protocol.parsePairingResponse(pairJson)
+        assertNotNull(pair)
+        assertEquals(6, pair!!.apkVersionCode)
+        assertEquals("1.2.2", pair.apkVersionName)
+        assertEquals("/download/drop-v1.2.2-123456.apk", pair.apkPath)
+
+        assertTrue(AppUpdater.isUpdateAvailable(7, currentVersionCode = 6))
+        assertFalse(AppUpdater.isUpdateAvailable(6, currentVersionCode = 6))
+        assertFalse(AppUpdater.isUpdateAvailable(null, currentVersionCode = 6))
+
+        val offer = AppUpdater.extractUpdate(
+            host = "192.168.1.42",
+            port = 48321,
+            token = "tok",
+            apkVersionCode = 7,
+            apkVersionName = "1.2.3",
+            apkPath = "/download/drop-v1.2.3-abcdef.apk",
+            currentVersionCode = 6
+        )
+        assertNotNull(offer)
+        assertEquals(
+            "http://192.168.1.42:48321/download/drop-v1.2.3-abcdef.apk",
+            AppUpdater.buildUpdateUrl(offer!!.host, offer.port, offer.apkPath)
+        )
+        assertNull(
+            AppUpdater.extractUpdate(
+                host = "192.168.1.42",
+                port = 48321,
+                token = "tok",
+                apkVersionCode = 6,
+                apkVersionName = "1.2.2",
+                apkPath = "/download/drop-v1.2.2-123456.apk",
+                currentVersionCode = 6
+            )
+        )
+    }
 }

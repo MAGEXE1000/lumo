@@ -90,10 +90,10 @@ class TransferForegroundService : Service() {
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "File transfers",
+            "Drop transfers",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Live transfer progress and cancel controls"
+            description = "Drop live transfer progress and cancel controls"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)

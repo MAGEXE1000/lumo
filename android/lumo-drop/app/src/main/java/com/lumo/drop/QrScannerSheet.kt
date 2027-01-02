@@ -120,7 +120,7 @@ fun QrScannerOverlay(
                         onQrScanned(parsed)
                         true
                     } else {
-                        invalidQrBanner = "That QR code isn't from Lumo Drop"
+                        invalidQrBanner = "That QR code isn't from Drop"
                         false
                     }
                 }
@@ -174,7 +174,7 @@ fun QrScannerOverlay(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Scan Lumo QR",
+                text = "Scan QR",
                 color = LumoColors.TextPrimary,
                 style = MaterialTheme.typography.titleLarge
             )
@@ -215,7 +215,7 @@ fun QrScannerOverlay(
                 }
             }
             Text(
-                text = "Open File Shelf → Phone Drop on your PC",
+                text = "Open File Shelf → Drop on your PC",
                 color = LumoColors.TextPrimary,
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center

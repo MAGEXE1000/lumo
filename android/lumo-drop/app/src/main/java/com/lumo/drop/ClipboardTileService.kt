@@ -17,7 +17,7 @@ class ClipboardTileService : TileService() {
         super.onStartListening()
         val pc = PrefsStore.load(this)
         qsTile?.apply {
-            label = pc?.let { "Send to ${it.pcName.take(14)}" } ?: getString(R.string.qs_tile_label)
+            label = pc?.let { "Drop · ${it.pcName.take(12)}" } ?: getString(R.string.qs_clipboard_label)
             state = if (pc != null) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             updateTile()
         }

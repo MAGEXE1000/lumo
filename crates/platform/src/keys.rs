@@ -30,6 +30,10 @@ pub enum Key {
     Clips,
     /// Ctrl+Win+V: the volume of each app, and where the sound goes.
     Sound,
+    /// Win+Shift+S: native Lumo screenshot & annotation capture overlay.
+    Capture,
+    /// Win+Shift+R: native Lumo hardware screen recording overlay.
+    CaptureRecord,
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -72,6 +76,10 @@ pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+/// Replace `Win+Shift+S` with Lumo's native capture overlay.
+pub static CAPTURE_SHOT: AtomicBool = AtomicBool::new(false);
+/// Bind `Win+Shift+R` to Lumo's native screen recording overlay.
+pub static CAPTURE_RECORD: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while a user is recording a new shortcut in Settings -> Shortcuts.
@@ -273,6 +281,8 @@ struct On {
     volume: bool,
     clips: bool,
     notes: bool,
+    capture_shot: bool,
+    capture_record: bool,
     switching: bool,
     capturing: bool,
     custom: [(u8, u8, u16); MAX_CUSTOM_BINDINGS],
@@ -485,13 +495,15 @@ impl Machine {
             }
             if !self.alt && !ctrl {
                 let k = match vk {
+                    0x53 if self.shift && on.capture_shot => Some(Key::Capture),
+                    0x52 if self.shift && on.capture_record => Some(Key::CaptureRecord),
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
                     _ if !on.win => None,
                     0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
                     0x41 if !self.shift => Some(Key::Quick),
                     0x42 if !self.shift => Some(Key::Tray),
                     0x4E if on.notes && !self.shift => Some(Key::Notifications),
-                    // Win+Shift+S is a screenshot and stays with Windows.
+                    // Win+Shift+S stays with Windows when capture_shot is off.
                     0x53 | 0x51 if !self.shift => Some(Key::Search),
                     _ => None,
                 };
@@ -644,6 +656,8 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
                     notes: NOTES.load(Relaxed),
+                    capture_shot: CAPTURE_SHOT.load(Relaxed),
+                    capture_record: CAPTURE_RECORD.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     capturing: CAPTURING.load(Relaxed),
                     custom: if CUSTOM_COUNT.load(Relaxed) > 0 { load_custom_bindings() } else { [(0, 0, 0); MAX_CUSTOM_BINDINGS] },
@@ -741,6 +755,8 @@ mod tests {
         volume: true,
         clips: true,
         notes: true,
+        capture_shot: false,
+        capture_record: false,
         switching: false,
         capturing: false,
         custom: EMPTY_CUSTOM,
@@ -768,7 +784,7 @@ mod tests {
     }
     #[test]
     fn game_mode_keeps_win_combinations_native() {
-        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: false };
+        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, capture_shot: false, capture_record: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: false };
         for win in [LWIN, VK_RWIN.0] {
             let press = [(win, true), (win, false)];
             assert_eq!(run(&mut Machine::default(), &on, &press)[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
@@ -817,7 +833,7 @@ mod tests {
     #[test]
     fn game_switcher_works_with_or_without_start() {
         for win_only in [false, true] {
-            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: false };
+            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, capture_shot: false, capture_record: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: false };
             let mut m = Machine::default();
             let start = run(&mut m, &on, &[(ALT, true), (TAB, true)]);
             assert_eq!(start[1], Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
@@ -1081,7 +1097,7 @@ mod tests {
         // on Win press #1 (game foreground -> deaf=true) and closes on Win press #2 (Lumo input
         // foreground -> deaf=false), never leaking a bare Win press to Windows native Start.
         let mut m = Machine::default();
-        let in_game = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: true };
+        let in_game = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, capture_shot: false, capture_record: false, switching: false, capturing: false, custom: EMPTY_CUSTOM, deaf: true };
         let in_lumo = On { deaf: false, ..in_game };
         let open = run(&mut m, &in_game, &[(LWIN, true), (LWIN, false)]);
         assert!(open[0].swallow && open[1].swallow);
@@ -1143,5 +1159,31 @@ mod tests {
         assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Captured(MOD_CTRL, F9)) });
         assert_eq!(format_shortcut(MOD_CTRL, F9), "Ctrl+F9");
         assert_eq!(format_shortcut(MOD_CTRL | MOD_SHIFT, M), "Ctrl+Shift+M");
+    }
+
+    #[test]
+    fn native_capture_and_record_shortcuts_are_gated_and_mask_win() {
+        const SHIFT: u16 = VK_LSHIFT.0;
+        const S: u16 = 0x53;
+        const R: u16 = 0x52;
+
+        // When enabled, Win+Shift+S -> Key::Capture and Win+Shift+R -> Key::CaptureRecord (even if win=false!).
+        for base in [ALL, On { win: false, ..ALL }] {
+            let on = On { capture_shot: true, capture_record: true, ..base };
+            let vs = run(&mut Machine::default(), &on, &[(LWIN, true), (SHIFT, true), (S, true), (S, true), (S, false), (SHIFT, false), (LWIN, false)]);
+            assert_eq!(vs[2], Verdict { swallow: true, mask: true, key: Some(Key::Capture) });
+            assert_eq!((vs[3].key, vs[3].swallow, vs[4].swallow), (None, true, true));
+            assert_eq!(vs[6], Verdict { swallow: false, mask: true, key: None }, "Start must not open");
+
+            let vr = run(&mut Machine::default(), &on, &[(LWIN, true), (SHIFT, true), (R, true), (R, false), (SHIFT, false), (LWIN, false)]);
+            assert_eq!(vr[2], Verdict { swallow: true, mask: true, key: Some(Key::CaptureRecord) });
+            assert!(vr[3].swallow);
+            assert_eq!(vr[5], Verdict { swallow: false, mask: true, key: None });
+        }
+
+        // When gated off, both stay untouched with Windows.
+        let off = On { capture_shot: false, capture_record: false, ..ALL };
+        assert!(run(&mut Machine::default(), &off, &[(LWIN, true), (SHIFT, true), (S, true), (S, false), (SHIFT, false), (LWIN, false)]).iter().all(|v| *v == Verdict::default()));
+        assert!(run(&mut Machine::default(), &off, &[(LWIN, true), (SHIFT, true), (R, true), (R, false), (SHIFT, false), (LWIN, false)]).iter().all(|v| *v == Verdict::default()));
     }
 }

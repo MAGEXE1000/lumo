@@ -29,7 +29,10 @@ data class DiscoveredPc(
     val pcName: String,
     val latencyMs: Long,
     val viaUdp: Boolean,
-    val pin: String? = null
+    val pin: String? = null,
+    val apkVersionCode: Int? = null,
+    val apkVersionName: String? = null,
+    val apkPath: String? = null
 )
 
 class LumoHttpException(
@@ -101,7 +104,10 @@ object LumoClient {
                     token = parsed.token,
                     lastIp = info.host,
                     port = parsed.port,
-                    udpPort = parsed.udpPort
+                    udpPort = parsed.udpPort,
+                    apkVersionCode = parsed.apkVersionCode,
+                    apkVersionName = parsed.apkVersionName,
+                    apkPath = parsed.apkPath
                 )
             } finally {
                 conn.disconnect()
@@ -153,7 +159,10 @@ object LumoClient {
                 port = parsed.port,
                 pcName = parsed.pcName,
                 latencyMs = latencyMs,
-                viaUdp = false
+                viaUdp = false,
+                apkVersionCode = parsed.apkVersionCode,
+                apkVersionName = parsed.apkVersionName,
+                apkPath = parsed.apkPath
             )
         } finally {
             conn.disconnect()

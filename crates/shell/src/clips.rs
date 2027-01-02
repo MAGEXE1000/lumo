@@ -107,6 +107,56 @@ impl ClipDeleteGuard {
     }
 }
 
+/// Return true when a file path belongs to Windows' screenshot/recording capture folders or naming conventions.
+pub(crate) fn is_capture_path(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().to_lowercase();
+    if lower.contains("\\screenshots\\") || lower.contains("\\captures\\") || lower.contains("\\screen recordings\\") {
+        return true;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name.starts_with("screenshot")
+        || name.starts_with("captura de pantalla")
+        || name.starts_with("grabación de pantalla")
+        || name.starts_with("recording ")
+}
+
+/// Pure guard deciding whether a clipboard copy should launch a flying GPU `ClipDrop` droplet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_launch_clip_drop(
+    shot: bool,
+    editing: bool,
+    game: bool,
+    reduced: bool,
+    hands_off: bool,
+    snipping: bool,
+    snipping_ended_at: Option<Instant>,
+    front_is_snipping: bool,
+    front_exe: &str,
+    kind: &StashKind,
+    last_clip_drop_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if shot || editing || game || reduced || hands_off || snipping || front_is_snipping {
+        return false;
+    }
+    if snipping_ended_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(2500)) {
+        return false;
+    }
+    if last_clip_drop_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500)) {
+        return false;
+    }
+    let exe_l = front_exe.to_lowercase();
+    if exe_l.ends_with("snippingtool.exe") || exe_l.ends_with("screenclippinghost.exe") || exe_l.ends_with("screensketch.exe") {
+        return false;
+    }
+    if let StashKind::Files(paths) = kind {
+        if paths.iter().any(|p| is_capture_path(std::path::Path::new(p))) {
+            return false;
+        }
+    }
+    true
+}
+
 impl App {
     /// Something was copied somewhere.
     pub fn copied(&mut self, c: Copied) {
@@ -133,7 +183,22 @@ impl App {
             }
         }
         // Launch curved GPU clipboard copy-droplet flight from exact copy origin into the bar island!
-        if !shot && !editing && !self.game && !self.motion.reduced && !self.run.hands_off {
+        let now_drop = Instant::now();
+        let front_exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.as_str()).unwrap_or("");
+        if should_launch_clip_drop(
+            shot,
+            editing,
+            self.game,
+            self.motion.reduced,
+            self.run.hands_off,
+            self.snipping,
+            self.snipping_ended_at,
+            wins::screenshot_overlay(front),
+            front_exe,
+            &c.kind,
+            self.last_clip_drop_at,
+            now_drop,
+        ) {
             let preview_bmp = match &c.kind {
                 StashKind::Image(path) => self.st.icon(&format!("preview:{path}")),
                 _ => None,
@@ -165,7 +230,8 @@ impl App {
             if let Some(idx) = target_idx {
                 let target_mon = self.screens[idx].m.id;
                 if let Some((island, dur)) = self.screens[idx].launch_clip_drop(c.origin, drop_kind, &self.st, self.motion) {
-                    let absorb_at = Instant::now() + dur.mul_f32(0.86);
+                    self.last_clip_drop_at = Some(now_drop);
+                    let absorb_at = now_drop + dur.mul_f32(0.86);
                     self.pending_clip_absorb.push((target_mon, island, absorb_at));
                     self.at(Tick::ClipAbsorb, absorb_at);
                 }
@@ -844,5 +910,34 @@ impl App {
             }
         }
         self.aside();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_drop_suppresses_snipping_close_grace_capture_files_and_rapid_burst() {
+        let t0 = Instant::now();
+        let text = StashKind::Text("hello".into());
+        assert!(should_launch_clip_drop(false, false, false, false, false, false, None, false, "notepad.exe", &text, None, t0));
+        // Active snipping or within 2500 ms after closing Snipping Tool.
+        assert!(!should_launch_clip_drop(false, false, false, false, false, true, None, false, "notepad.exe", &text, None, t0));
+        assert!(!should_launch_clip_drop(false, false, false, false, false, false, Some(t0), false, "notepad.exe", &text, None, t0 + Duration::from_millis(2400)));
+        assert!(should_launch_clip_drop(false, false, false, false, false, false, Some(t0), false, "notepad.exe", &text, None, t0 + Duration::from_millis(2600)));
+        // Snipping foreground exes.
+        assert!(!should_launch_clip_drop(false, false, false, false, false, false, None, false, r"C:\Windows\System32\SnippingTool.exe", &text, None, t0));
+        assert!(!should_launch_clip_drop(false, false, false, false, false, false, None, false, "ScreenClippingHost.exe", &text, None, t0));
+        // Capture file paths.
+        let cap_files = StashKind::Files(vec![r"C:\Users\Ada\Pictures\Screenshots\Screenshot 2027-01-01.png".into()]);
+        assert!(!should_launch_clip_drop(false, false, false, false, false, false, None, false, "explorer.exe", &cap_files, None, t0));
+        let cap_es = StashKind::Files(vec![r"C:\Users\Ada\Desktop\Captura de pantalla 2027.png".into()]);
+        assert!(!should_launch_clip_drop(false, false, false, false, false, false, None, false, "explorer.exe", &cap_es, None, t0));
+        let normal_files = StashKind::Files(vec![r"C:\Users\Ada\Documents\report.pdf".into()]);
+        assert!(should_launch_clip_drop(false, false, false, false, false, false, None, false, "explorer.exe", &normal_files, None, t0));
+        // 500 ms rapid multi-format burst debounce.
+        assert!(!should_launch_clip_drop(false, false, false, false, false, false, None, false, "notepad.exe", &text, Some(t0), t0 + Duration::from_millis(450)));
+        assert!(should_launch_clip_drop(false, false, false, false, false, false, None, false, "notepad.exe", &text, Some(t0), t0 + Duration::from_millis(550)));
     }
 }

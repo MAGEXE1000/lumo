@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PORT: u16 = 48321;
 pub const UDP_DISCOVERY_PORT: u16 = 48322;
+pub const DROP_APK_VERSION_CODE: u32 = 6;
+pub const DROP_APK_VERSION_NAME: &str = "1.2.2";
 const CHUNK_SIZE: usize = 128 * 1024;
 const FILE_BUF_SIZE: usize = 512 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
@@ -32,6 +34,30 @@ const MAX_PAIR_BODY_BYTES: usize = 1024;
 const WAKE_UDP_PAYLOAD: &[u8] = b"LUMO_WAKE";
 const DISCOVER_PREFIX: &str = "LUMO_DISCOVER:";
 const APK_FALLBACK_URL: &str = "https://github.com/MAGEXE1000/lumo/releases/latest/download/lumo-drop.apk";
+
+/// Compute a deterministic 6-hex-char hash prefix of the APK bytes and return
+/// `(filename, download_path)`, e.g. `("drop-v1.2.2-a1b2c3.apk", "/download/drop-v1.2.2-a1b2c3.apk")`.
+pub fn apk_download_filename_and_path(bytes: &[u8]) -> (String, String) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let hash6 = format!("{:06x}", (h ^ (h >> 24)) & 0x00FF_FFFF);
+    let fname = format!("drop-v{DROP_APK_VERSION_NAME}-{hash6}.apk");
+    let path = format!("/download/{fname}");
+    (fname, path)
+}
+
+#[derive(Clone, Debug)]
+struct CachedApkMeta {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+    filename: String,
+    download_path: String,
+    hash6: String,
+}
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +119,7 @@ struct SharedState {
     paired_tokens: Mutex<Vec<String>>,
     shelf: Mutex<Vec<SharedFile>>,
     apk_override: Option<Option<PathBuf>>,
+    apk_cache: Mutex<Option<CachedApkMeta>>,
 }
 
 impl SharedState {
@@ -253,6 +280,7 @@ impl DropServer {
             paired_tokens: Mutex::new(clean_tokens),
             shelf: Mutex::new(Vec::new()),
             apk_override: opts.apk_override,
+            apk_cache: Mutex::new(None),
         });
 
         let tcp_shared = shared.clone();
@@ -774,6 +802,7 @@ fn handle_conn(
         shared.add_paired_token(&phone.token);
         on_event(DropEvent::Paired(phone.clone()));
 
+        let (_, apk_path, _) = resolve_apk_meta(shared);
         let resp = serde_json::json!({
             "ok": true,
             "pc_id": shared.pc_id,
@@ -781,6 +810,9 @@ fn handle_conn(
             "token": phone.token,
             "port": shared.tcp_port,
             "udp_port": if shared.udp_port > 0 { shared.udp_port } else { UDP_DISCOVERY_PORT },
+            "apk_version_code": DROP_APK_VERSION_CODE,
+            "apk_version_name": DROP_APK_VERSION_NAME,
+            "apk_path": apk_path,
         })
         .to_string();
         return send_response(&mut writer, "200 OK", "application/json", resp.as_bytes());
@@ -797,7 +829,8 @@ fn handle_conn(
         let pin = shared.active_pin();
         return if route == "/" {
             let lan_ip = shared.active_lan_ip();
-            let html = mobile_html(&pin, &lan_ip, shared.tcp_port, &shared.pc_name);
+            let (apk_fname, apk_path, _) = resolve_apk_meta(shared);
+            let html = mobile_html(&pin, &lan_ip, shared.tcp_port, &shared.pc_name, &apk_fname, &apk_path);
             send_response(&mut writer, "200 OK", "text/html; charset=utf-8", html.as_bytes())
         } else {
             let m = manifest_json(&pin);
@@ -819,13 +852,19 @@ fn handle_conn(
     }
 
     match (method, route) {
-        ("GET", "/download/lumo-drop.apk") => serve_apk(&mut writer, shared),
+        ("GET", p) if p == "/download/lumo-drop.apk" || (p.starts_with("/download/drop-") && p.ends_with(".apk")) => {
+            serve_apk(&mut writer, shared)
+        }
         ("GET", "/api/ping") => {
+            let (_, apk_path, _) = resolve_apk_meta(shared);
             let json = serde_json::json!({
                 "ok": true,
                 "pc_id": shared.pc_id,
                 "pc_name": shared.pc_name,
                 "port": shared.tcp_port,
+                "apk_version_code": DROP_APK_VERSION_CODE,
+                "apk_version_name": DROP_APK_VERSION_NAME,
+                "apk_path": apk_path,
             })
             .to_string();
             send_response(&mut writer, "200 OK", "application/json", json.as_bytes())
@@ -1075,24 +1114,81 @@ fn find_apk_path(shared: &SharedState) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn hash6_of_file(path: &Path) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(format!("{:06x}", (h ^ (h >> 24)) & 0x00FF_FFFF))
+}
+
+fn resolve_apk_meta(shared: &SharedState) -> (String, String, String) {
+    if let Some(apk_path) = find_apk_path(shared) {
+        if let Ok(meta) = fs::metadata(&apk_path) {
+            let len = meta.len();
+            let mtime = meta.modified().ok();
+            if let Ok(cache) = shared.apk_cache.lock() {
+                if let Some(ref c) = *cache {
+                    if c.path == apk_path && c.len == len && c.mtime == mtime {
+                        return (c.filename.clone(), c.download_path.clone(), c.hash6.clone());
+                    }
+                }
+            }
+            if let Some(hash6) = hash6_of_file(&apk_path) {
+                let filename = format!("drop-v{DROP_APK_VERSION_NAME}-{hash6}.apk");
+                let download_path = format!("/download/{filename}");
+                if let Ok(mut cache) = shared.apk_cache.lock() {
+                    *cache = Some(CachedApkMeta {
+                        path: apk_path,
+                        len,
+                        mtime,
+                        filename: filename.clone(),
+                        download_path: download_path.clone(),
+                        hash6: hash6.clone(),
+                    });
+                }
+                return (filename, download_path, hash6);
+            }
+        }
+    }
+    let (fname, path) = apk_download_filename_and_path(DROP_APK_VERSION_NAME.as_bytes());
+    let hash6 = fname
+        .trim_end_matches(".apk")
+        .rsplit('-')
+        .next()
+        .unwrap_or("000000")
+        .to_string();
+    (fname, path, hash6)
+}
+
 fn serve_apk(writer: &mut TcpStream, shared: &SharedState) -> std::io::Result<()> {
     let Some(apk_path) = find_apk_path(shared) else {
         let hdr = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {APK_FALLBACK_URL}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 302 Found\r\nLocation: {APK_FALLBACK_URL}\r\nContent-Length: 0\r\nCache-Control: no-store, no-cache, must-revalidate\r\nConnection: close\r\n\r\n"
         );
         writer.write_all(hdr.as_bytes())?;
         return writer.flush();
     };
     let Ok(mut f) = File::open(&apk_path) else {
         let hdr = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {APK_FALLBACK_URL}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 302 Found\r\nLocation: {APK_FALLBACK_URL}\r\nContent-Length: 0\r\nCache-Control: no-store, no-cache, must-revalidate\r\nConnection: close\r\n\r\n"
         );
         writer.write_all(hdr.as_bytes())?;
         return writer.flush();
     };
+    let (fname, _, hash6) = resolve_apk_meta(shared);
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"lumo-drop.apk\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nCache-Control: no-store, no-cache, must-revalidate\r\nETag: \"{hash6}\"\r\nConnection: close\r\n\r\n"
     );
     writer.write_all(hdr.as_bytes())?;
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -1151,14 +1247,14 @@ fn send_response(writer: &mut TcpStream, status: &str, ctype: &str, body: &[u8])
 
 fn manifest_json(pin: &str) -> String {
     serde_json::json!({
-        "name": "Lumo Drop",
-        "short_name": "Lumo Drop",
+        "name": "Drop",
+        "short_name": "Drop",
         "display": "standalone",
         "start_url": format!("/?t={pin}"),
-        "background_color": "#0b0c10",
-        "theme_color": "#0b0c10",
+        "background_color": "#000000",
+        "theme_color": "#000000",
         "icons": [{
-            "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'><rect width='96' height='96' rx='24' fill='%230b0c10'/><circle cx='48' cy='48' r='28' fill='%2338bdf8' fill-opacity='.2' stroke='%2338bdf8' stroke-width='4'/><path d='M48 62V36M37 46l11-11 11 11' stroke='%23fff' stroke-width='5' stroke-linecap='round' stroke-linejoin='round' fill='none'/></svg>",
+            "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'><rect width='96' height='96' rx='24' fill='%23000000'/><path d='M48 60V34M37 45l11-11 11 11' stroke='%23fff' stroke-width='5.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/><rect x='30' y='66' width='36' height='6' rx='3' fill='%23fff'/></svg>",
             "sizes": "96x96",
             "type": "image/svg+xml"
         }]
@@ -1166,9 +1262,9 @@ fn manifest_json(pin: &str) -> String {
     .to_string()
 }
 
-fn mobile_html(pin: &str, lan_ip: &str, port: u16, pc_name: &str) -> String {
+fn mobile_html(pin: &str, lan_ip: &str, port: u16, pc_name: &str, apk_fname: &str, apk_path: &str) -> String {
     let pc_esc = html_escape(pc_name);
-    let apk_url = format!("/download/lumo-drop.apk?t={pin}");
+    let apk_url = format!("{apk_path}?t={pin}");
     let intent_url = format!(
         "intent://pair?host={lan_ip}&port={port}&t={pin}#Intent;scheme=lumodrop;package=com.lumo.drop;end"
     );
@@ -1178,30 +1274,30 @@ fn mobile_html(pin: &str, lan_ip: &str, port: u16, pc_name: &str) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0b0c10">
+<meta name="theme-color" content="#000000">
 <link rel="manifest" href="/manifest.json?t={pin}">
-<title>Lumo Drop</title>
+<title>Drop</title>
 <style>
-:root{{--bg:#0b0c10;--card:#14161e;--line:rgba(255,255,255,.09);--text:#f4f6fb;--dim:#8f96a6;--acc:#38bdf8;--ok:#34d399}}
+:root{{--bg:#000000;--card:#0d0d0d;--line:rgba(255,255,255,.12);--text:#ffffff;--dim:#a3a3a3;--acc:#ffffff;--ok:#34d399}}
 *{{box-sizing:border-box;-webkit-tap-highlight-color:transparent}}
 body{{margin:0;padding:20px 16px 36px;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:0 auto}}
 .hdr{{display:flex;align-items:center;gap:12px;margin-bottom:18px}}
-.logo{{width:42px;height:42px;border-radius:14px;background:rgba(56,189,248,.16);border:1px solid rgba(56,189,248,.35);display:grid;place-items:center;color:var(--acc);font-weight:800;font-size:18px}}
+.logo{{width:42px;height:42px;border-radius:14px;background:#141414;border:1px solid var(--line);display:grid;place-items:center;color:var(--text);font-weight:800;font-size:18px}}
 h1{{font-size:21px;margin:0;font-weight:750}}
 .sub{{font-size:12.5px;color:var(--dim);margin-top:2px}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:16px;margin-bottom:12px}}
-.hero{{border-color:rgba(56,189,248,.34);background:linear-gradient(180deg,rgba(56,189,248,.09),rgba(20,22,30,1) 55%)}}
-.cta{{display:flex;align-items:center;justify-content:center;width:100%;padding:14px 18px;border-radius:14px;background:var(--acc);color:#041019;font-size:15.5px;font-weight:800;text-decoration:none;border:0;cursor:pointer}}
+.hero{{border-color:rgba(255,255,255,.18);background:#0d0d0d}}
+.cta{{display:flex;align-items:center;justify-content:center;width:100%;padding:14px 18px;border-radius:14px;background:var(--acc);color:#000000;font-size:15.5px;font-weight:800;text-decoration:none;border:0;cursor:pointer}}
 .cta2{{display:flex;align-items:center;justify-content:center;width:100%;padding:11px 16px;border-radius:13px;background:rgba(255,255,255,.08);border:1px solid var(--line);color:var(--text);font-size:13.5px;font-weight:700;text-decoration:none;margin-top:8px}}
 .steps{{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:8px}}
 .steps li{{display:flex;align-items:center;gap:10px;font-size:13.5px;color:var(--text);background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:12px;padding:10px 12px}}
-.num{{width:22px;height:22px;border-radius:99px;background:rgba(56,189,248,.2);color:var(--acc);font-size:12px;font-weight:800;display:grid;place-items:center;flex:0 0 22px}}
+.num{{width:22px;height:22px;border-radius:99px;background:rgba(255,255,255,.14);color:var(--text);font-size:12px;font-weight:800;display:grid;place-items:center;flex:0 0 22px}}
 details.web summary{{list-style:none;cursor:pointer;font-size:13.5px;font-weight:700;color:var(--dim);padding:4px 0;display:flex;align-items:center;justify-content:space-between}}
 details.web summary::-webkit-details-marker{{display:none}}
 details.web summary::after{{content:"▾";font-size:12px}}
 details.web[open] summary::after{{content:"▴"}}
 details.web[open] summary{{color:var(--text);margin-bottom:12px}}
-.drop{{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:24px 16px;border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;background:rgba(56,189,248,.07);cursor:pointer;text-align:center;margin-bottom:12px}}
+.drop{{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:24px 16px;border:1.5px dashed rgba(255,255,255,.28);border-radius:16px;background:rgba(255,255,255,.04);cursor:pointer;text-align:center;margin-bottom:12px}}
 .drop strong{{font-size:15.5px}}
 .drop span{{font-size:12.5px;color:var(--dim)}}
 input[type=file]{{display:none}}
@@ -1211,7 +1307,7 @@ input[type=file]{{display:none}}
 .meta{{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-top:6px}}
 .row{{display:flex;gap:8px}}
 input[type=text]{{flex:1;background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:13px;padding:11px 13px;color:var(--text);font-size:14px;outline:none}}
-button,.btn{{background:var(--acc);color:#041019;border:0;border-radius:13px;padding:11px 16px;font-weight:700;font-size:14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}}
+button,.btn{{background:var(--acc);color:#000000;border:0;border-radius:13px;padding:11px 16px;font-weight:700;font-size:14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}}
 .btn2{{background:rgba(255,255,255,.09);color:var(--text);width:100%;margin-top:8px}}
 .item{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}}
 .item:last-child{{border-bottom:0}}
@@ -1223,9 +1319,9 @@ h2{{font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--d
 </style>
 </head>
 <body>
-<div class="hdr"><div class="logo">↑</div><div><h1>Lumo Drop</h1><div class="sub">Direct Wi-Fi setup for {pc_esc} · Zero cloud</div></div></div>
+<div class="hdr"><div class="logo">↑</div><div><h1>Drop</h1><div class="sub">Direct Wi-Fi setup for {pc_esc} · Zero cloud</div></div></div>
 <div class="card hero">
-  <a class="cta" id="dlApk" href="{apk_url}">Install Lumo Drop (2 MB)</a>
+  <a class="cta" id="dlApk" href="{apk_url}" download="{apk_fname}">Install Drop (2 MB)</a>
   <ul class="steps">
     <li><span class="num">1</span><span>Tap downloaded APK → Install</span></li>
     <li><span class="num">2</span><span>Open once — pairs automatically with <strong>{pc_esc}</strong></span></li>
@@ -1257,7 +1353,7 @@ h2{{font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--d
 <div class="toast" id="toast"></div>
 <script>
 const T="{pin}";
-setTimeout(()=>{{const a=document.createElement("a");a.href="{apk_url}";a.download="lumo-drop.apk";document.body.appendChild(a);a.click();a.remove()}},250);
+setTimeout(()=>{{const a=document.createElement("a");a.href="{apk_url}";a.download="{apk_fname}";document.body.appendChild(a);a.click();a.remove()}},250);
 const toast=m=>{{const e=document.getElementById("toast");e.textContent=m;e.classList.add("on");setTimeout(()=>e.classList.remove("on"),2400)}};
 const fmt=n=>n>1e6?(n/1048576).toFixed(1)+" MB":n>1e3?Math.round(n/1024)+" KB":n+" B";
 async function uploadOne(f){{
@@ -1420,6 +1516,9 @@ mod tests {
             assert_eq!(pj["ok"], true);
             assert_eq!(pj["pc_id"], "0123456789abcdef");
             assert_eq!(pj["port"], port);
+            assert_eq!(pj["apk_version_code"], DROP_APK_VERSION_CODE);
+            assert_eq!(pj["apk_version_name"], DROP_APK_VERSION_NAME);
+            assert!(pj["apk_path"].as_str().unwrap().starts_with(&format!("/download/drop-v{DROP_APK_VERSION_NAME}-")));
         }
         let (bad_code, bad_body) = http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", "deadbeef")], b"");
         assert_eq!(bad_code, 401);
@@ -1453,8 +1552,8 @@ mod tests {
         // 4b. Landing page & APK 302 fallback when no local APK exists.
         let (st, html) = http_req(port, "GET", &format!("/?t={pin}"), &[], b"");
         assert_eq!(st, 200);
-        assert!(html.contains("/download/lumo-drop.apk?t="));
-        assert!(html.contains("Install Lumo Drop (2 MB)"));
+        assert!(html.contains(&format!("/download/drop-v{DROP_APK_VERSION_NAME}-")));
+        assert!(html.contains("Install Drop (2 MB)"));
         assert!(html.contains("intent://pair?host="));
         assert!(html.contains("Or send files in browser"));
 
@@ -1558,14 +1657,29 @@ mod tests {
         )
         .expect("start server");
 
+        let (expected_fname, expected_path) = apk_download_filename_and_path(&fake_apk);
+        assert!(expected_fname.starts_with(&format!("drop-v{DROP_APK_VERSION_NAME}-")));
+        assert!(expected_fname.ends_with(".apk"));
+        assert_eq!(expected_path, format!("/download/{expected_fname}"));
+        let expected_hash6 = expected_fname.trim_end_matches(".apk").rsplit('-').next().unwrap();
+
+        // /api/ping exposes versioned apk metadata matching the local APK bytes.
+        let (pc, pb) = http_req(srv.port, "GET", "/api/ping", &[("X-Lumo-Token", paired_tok.as_str())], b"");
+        assert_eq!(pc, 200);
+        let pj: serde_json::Value = serde_json::from_str(&pb).unwrap();
+        assert_eq!(pj["apk_version_code"], DROP_APK_VERSION_CODE);
+        assert_eq!(pj["apk_version_name"], DROP_APK_VERSION_NAME);
+        assert_eq!(pj["apk_path"], expected_path);
+
         // Reject unauthenticated.
         assert_eq!(http_req(srv.port, "GET", "/download/lumo-drop.apk", &[], b"").0, 403);
+        assert_eq!(http_req(srv.port, "GET", &expected_path, &[], b"").0, 403);
 
-        // Stream via ?t=<session_pin>.
+        // Stream versioned /download/drop-v...apk via ?t=<session_pin> with unique filename + no-store + ETag.
         let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(
-            format!("GET /download/lumo-drop.apk?t={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", srv.pin)
+            format!("GET {expected_path}?t={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", srv.pin)
                 .as_bytes(),
         )
         .unwrap();
@@ -1575,10 +1689,12 @@ mod tests {
         let head = String::from_utf8_lossy(&buf[..sep]);
         assert!(head.starts_with("HTTP/1.1 200 OK"));
         assert!(head.contains("Content-Type: application/vnd.android.package-archive"));
-        assert!(head.contains("attachment; filename=\"lumo-drop.apk\""));
+        assert!(head.contains(&format!("attachment; filename=\"{expected_fname}\"")));
+        assert!(head.contains("Cache-Control: no-store, no-cache, must-revalidate"));
+        assert!(head.contains(&format!("ETag: \"{expected_hash6}\"")));
         assert_eq!(&buf[sep + 4..], fake_apk.as_slice());
 
-        // Close QR -> pin fails, paired X-Lumo-Token still streams.
+        // Close QR -> pin fails, paired X-Lumo-Token still streams via legacy /download/lumo-drop.apk too.
         srv.set_qr_open(false).unwrap();
         assert_eq!(http_req(srv.port, "GET", &format!("/download/lumo-drop.apk?t={}", srv.pin), &[], b"").0, 403);
         let mut s2 = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
@@ -1591,6 +1707,8 @@ mod tests {
         let mut buf2 = Vec::new();
         s2.read_to_end(&mut buf2).unwrap();
         let sep2 = buf2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head2 = String::from_utf8_lossy(&buf2[..sep2]);
+        assert!(head2.contains(&format!("attachment; filename=\"{expected_fname}\"")));
         assert_eq!(&buf2[sep2 + 4..], fake_apk.as_slice());
 
         srv.stop();

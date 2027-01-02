@@ -3,7 +3,12 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Premultiplied BGRA.
@@ -163,6 +168,93 @@ pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
         fr.WriteSource(&c, std::ptr::null())?;
         fr.Commit()?;
         e.Commit()
+    }
+}
+
+/// Save `Pixels` as a JPEG via WIC (`quality` clamped `0.1..=1.0`, e.g. `0.96` / `0.88` / `0.76`).
+pub fn save_jpeg(path: &std::path::Path, p: &Pixels, quality: f32) -> Result<()> {
+    unsafe {
+        let f = wic()?;
+        let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
+        let c = f.CreateFormatConverter()?;
+        c.Initialize(&bmp, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let s = f.CreateStream()?;
+        s.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
+        let e = f.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+        e.Initialize(&s, WICBitmapEncoderNoCache)?;
+        let mut fr = None;
+        let mut props = None;
+        e.CreateNewFrame(&mut fr, &mut props)?;
+        let fr = fr.ok_or(Error::from(E_FAIL))?;
+        if let Some(bag) = props.as_ref() {
+            let mut name: Vec<u16> = "ImageQuality".encode_utf16().chain([0]).collect();
+            let pb = PROPBAG2 { pstrName: PWSTR(name.as_mut_ptr()), ..Default::default() };
+            let val = VARIANT::from(quality.clamp(0.1, 1.0));
+            let _ = bag.Write(1, &pb, &val);
+        }
+        fr.Initialize(props.as_ref())?;
+        fr.SetSize(p.w, p.h)?;
+        let mut fmt = GUID_WICPixelFormat24bppBGR;
+        fr.SetPixelFormat(&mut fmt)?;
+        fr.WriteSource(&c, std::ptr::null())?;
+        fr.Commit()?;
+        e.Commit()
+    }
+}
+
+/// Place `Pixels` onto the Windows clipboard as a `CF_DIB` bitmap so `Ctrl+V` pastes cleanly in any app.
+pub fn copy_pixels_to_clipboard(p: &Pixels) -> Result<()> {
+    if p.w == 0 || p.h == 0 || p.bgra.len() < (p.w as usize) * (p.h as usize) * 4 {
+        return Err(E_INVALIDARG.into());
+    }
+    let h = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: p.w as i32,
+        biHeight: p.h as i32,
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    let mut dib = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + p.bgra.len());
+    dib.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(&h as *const _ as *const u8, size_of::<BITMAPINFOHEADER>())
+    });
+    for row in p.bgra.chunks_exact(p.w as usize * 4).rev() {
+        dib.extend(row.as_chunks::<4>().0.iter().flat_map(|q| {
+            let rest = 255 - q[3];
+            [q[0].saturating_add(rest), q[1].saturating_add(rest), q[2].saturating_add(rest), 255]
+        }));
+    }
+    unsafe {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !opened {
+            return Err(Error::from_thread());
+        }
+        let res = (|| -> Result<()> {
+            let _ = EmptyClipboard();
+            let g = GlobalAlloc(GMEM_MOVEABLE, dib.len())?;
+            let ptr = GlobalLock(g) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(g));
+                return Err(E_OUTOFMEMORY.into());
+            }
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+            let _ = GlobalUnlock(g);
+            if SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(g.0))).is_err() {
+                let _ = GlobalFree(Some(g));
+                return Err(Error::from_thread());
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
     }
 }
 

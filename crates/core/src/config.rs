@@ -52,6 +52,164 @@ choice!(
 );
 choice!(Glass { Solid, Live, Wallpaper });
 
+choice!(
+    /// Image encoding format & quality for native screenshots.
+    ShotQuality { Lossless, High, Balanced, Compact }
+);
+
+impl ShotQuality {
+    pub const fn label(self) -> &'static str {
+        match self {
+            ShotQuality::Lossless => "Lossless",
+            ShotQuality::High => "High",
+            ShotQuality::Balanced => "Balanced",
+            ShotQuality::Compact => "Compact",
+        }
+    }
+    pub const fn jpeg_quality(self) -> Option<f32> {
+        match self {
+            ShotQuality::Lossless => None,
+            ShotQuality::High => Some(0.96),
+            ShotQuality::Balanced => Some(0.88),
+            ShotQuality::Compact => Some(0.76),
+        }
+    }
+    pub const fn ext(self) -> &'static str {
+        match self {
+            ShotQuality::Lossless => "png",
+            _ => "jpg",
+        }
+    }
+}
+
+choice!(
+    /// Target frame rate for native hardware screen recording.
+    RecFps { Fps30, Fps60, Fps120 }
+);
+
+impl RecFps {
+    pub const fn fps(self) -> u32 {
+        match self {
+            RecFps::Fps30 => 30,
+            RecFps::Fps60 => 60,
+            RecFps::Fps120 => 120,
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            RecFps::Fps30 => "30 fps",
+            RecFps::Fps60 => "60 fps",
+            RecFps::Fps120 => "120 fps",
+        }
+    }
+}
+
+choice!(
+    /// Bitrate tier for native H.264 screen recording.
+    RecQuality { Compact, Balanced, High, Ultra }
+);
+
+impl RecQuality {
+    pub const fn label(self) -> &'static str {
+        match self {
+            RecQuality::Compact => "Compact",
+            RecQuality::Balanced => "Balanced",
+            RecQuality::High => "High",
+            RecQuality::Ultra => "Ultra",
+        }
+    }
+    /// Recommended H.264 average bitrate in bits/sec scaled cleanly by resolution & framerate.
+    pub fn bitrate_bps(self, w: u32, h: u32, fps: u32) -> u32 {
+        let base_1080_60: f64 = match self {
+            RecQuality::Compact => 6_000_000.0,
+            RecQuality::Balanced => 12_000_000.0,
+            RecQuality::High => 20_000_000.0,
+            RecQuality::Ultra => 36_000_000.0,
+        };
+        let px_ratio = ((w.max(2) as f64 * h.max(2) as f64) / (1920.0 * 1080.0)).clamp(0.25, 4.0);
+        // Sub-linear fps factor so 30->60->120 fps increases bitrate proportionally without bloating.
+        let fps_ratio = (fps.clamp(15, 144) as f64 / 60.0).powf(0.75);
+        let bps = (base_1080_60 * px_ratio * fps_ratio).round();
+        (bps as u64).clamp(2_000_000, 120_000_000) as u32
+    }
+}
+
+choice!(
+    /// Output resolution cap for native screen recording.
+    RecResolution { Native, P1080, P720 }
+);
+
+impl RecResolution {
+    pub const fn label(self) -> &'static str {
+        match self {
+            RecResolution::Native => "Native",
+            RecResolution::P1080 => "1080p",
+            RecResolution::P720 => "720p",
+        }
+    }
+    /// Fit `(w, h)` within the resolution cap preserving aspect ratio and returning even H.264 dimensions (`>= 2`).
+    pub fn fit(self, w: u32, h: u32) -> (u32, u32) {
+        let (w, h) = (w.max(2), h.max(2));
+        let max_h = match self {
+            RecResolution::Native => u32::MAX,
+            RecResolution::P1080 => 1080,
+            RecResolution::P720 => 720,
+        };
+        let (sw, sh) = if h > max_h {
+            let scale = max_h as f64 / h as f64;
+            (((w as f64 * scale).round() as u32).max(2), max_h)
+        } else {
+            (w, h)
+        };
+        let even = |v: u32| (v & !1).max(2);
+        (even(sw), even(sh))
+    }
+}
+
+choice!(
+    /// Initial selection mode for Lumo's native screenshot & screen-recording overlay.
+    CaptureMode { Region, Window, Full, Record }
+);
+
+/// Native screenshot, annotation editor, and hardware screen recorder settings (`Settings -> Capture`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureConfig {
+    pub shot_quality: ShotQuality,
+    pub shot_open_editor: bool,
+    pub shot_copy_clipboard: bool,
+    pub shot_include_cursor: bool,
+    pub rec_fps: RecFps,
+    pub rec_quality: RecQuality,
+    pub rec_resolution: RecResolution,
+    pub rec_hardware_encode: bool,
+    pub rec_audio_system: bool,
+    pub rec_audio_mic: bool,
+    pub rec_include_cursor: bool,
+    pub replace_win_shift_s: bool,
+    pub shortcut_record: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            shot_quality: ShotQuality::Lossless,
+            shot_open_editor: true,
+            shot_copy_clipboard: true,
+            shot_include_cursor: false,
+            rec_fps: RecFps::Fps60,
+            rec_quality: RecQuality::High,
+            rec_resolution: RecResolution::Native,
+            rec_hardware_encode: true,
+            rec_audio_system: true,
+            rec_audio_mic: false,
+            rec_include_cursor: true,
+            replace_win_shift_s: true,
+            shortcut_record: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PanelLook {
@@ -1772,6 +1930,7 @@ pub struct Config {
     pub keys: KeysConfig,
     pub cursors: CursorConfig,
     pub drop: DropCfg,
+    pub capture: CaptureConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2580,6 +2739,7 @@ impl Config {
             keys: section(&t, "keys"),
             cursors: section(&t, "cursors"),
             drop: section(&t, "drop"),
+            capture: section(&t, "capture"),
         };
         c.repair();
         c
@@ -3393,5 +3553,66 @@ added_at = 44
         assert_eq!(repaired.drop.paired[0].name, "Android Phone");
         assert_eq!(repaired.drop.paired[0].id, "abcdef0123456789");
         assert_eq!(repaired.drop.paired[0].token, "abcdef0123456789abcdef0123456789");
+    }
+
+    #[test]
+    fn capture_config_defaults_bitrate_resolution_and_round_trip() {
+        let def = Config::default();
+        assert_eq!(def.capture.shot_quality, ShotQuality::Lossless);
+        assert!(def.capture.shot_open_editor);
+        assert!(def.capture.shot_copy_clipboard);
+        assert!(!def.capture.shot_include_cursor);
+        assert_eq!(def.capture.rec_fps, RecFps::Fps60);
+        assert_eq!(def.capture.rec_fps.fps(), 60);
+        assert_eq!(def.capture.rec_quality, RecQuality::High);
+        assert_eq!(def.capture.rec_resolution, RecResolution::Native);
+        assert!(def.capture.rec_hardware_encode);
+        assert!(def.capture.rec_audio_system);
+        assert!(!def.capture.rec_audio_mic);
+        assert!(def.capture.rec_include_cursor);
+        assert!(def.capture.replace_win_shift_s);
+        assert!(def.capture.shortcut_record);
+
+        // Bitrate scaling increases cleanly across quality tiers, resolution, and fps.
+        let b_compact = RecQuality::Compact.bitrate_bps(1920, 1080, 60);
+        let b_bal = RecQuality::Balanced.bitrate_bps(1920, 1080, 60);
+        let b_high = RecQuality::High.bitrate_bps(1920, 1080, 60);
+        let b_ultra = RecQuality::Ultra.bitrate_bps(1920, 1080, 60);
+        assert!(b_compact < b_bal && b_bal < b_high && b_high < b_ultra);
+        assert!(RecQuality::High.bitrate_bps(1920, 1080, 30) < b_high);
+        assert!(RecQuality::High.bitrate_bps(1920, 1080, 120) > b_high);
+        assert!(RecQuality::High.bitrate_bps(3840, 2160, 60) > b_high);
+
+        // Even H.264 dimension clamping for Native, 1080p, and 720p (including odd inputs!).
+        for (res, input, expect) in [
+            (RecResolution::Native, (1921, 1081), (1920, 1080)),
+            (RecResolution::P1080, (2560, 1440), (1920, 1080)),
+            (RecResolution::P720, (1920, 1080), (1280, 720)),
+            (RecResolution::P720, (1365, 769), (1278, 720)),
+            (RecResolution::P1080, (801, 601), (800, 600)),
+        ] {
+            let (w, h) = res.fit(input.0, input.1);
+            assert_eq!(w % 2, 0, "width must be even");
+            assert_eq!(h % 2, 0, "height must be even");
+            assert_eq!((w, h), expect);
+        }
+
+        // TOML round-trip preserves all capture settings and old configs load defaults cleanly.
+        let old = Config::parse("[bar]\nheight = 44\n");
+        assert_eq!(old.capture, CaptureConfig::default());
+
+        let mut c = Config::default();
+        c.capture.shot_quality = ShotQuality::Balanced;
+        c.capture.shot_open_editor = false;
+        c.capture.shot_include_cursor = true;
+        c.capture.rec_fps = RecFps::Fps120;
+        c.capture.rec_quality = RecQuality::Ultra;
+        c.capture.rec_resolution = RecResolution::P1080;
+        c.capture.rec_hardware_encode = false;
+        c.capture.rec_audio_mic = true;
+        c.capture.replace_win_shift_s = false;
+        c.capture.shortcut_record = false;
+        let rt = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(rt.capture, c.capture);
     }
 }

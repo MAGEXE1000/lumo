@@ -34,6 +34,7 @@ fn page(p: Page) -> (char, &'static str, &'static str) {
         Page::Home => (g::HOME, tr("Home panel"), tr("Choose which widgets appear in Your Day.")),
         Page::Search => (g::SEARCH, tr("Start and search"), tr("Search engine, local files, and Start behavior.")),
         Page::Alerts => (g::BELL, tr("Notifications"), tr("Placement, duration, login codes, and live calls.")),
+        Page::Capture => (g::SNIP, "Capture", "Screenshots, quick editor, and smooth screen recording."),
         Page::Windows => (g::TASK_VIEW, tr("Windows"), tr("Alt+Tab switcher, Spaces, and side-by-side tiling.")),
         Page::Everyday => (g::ZAP, tr("Everyday"), tr("Weather, calendars, Home widgets, AI limits, and Search.")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts"), tr("System hotkeys and keyboard navigation.")),
@@ -650,6 +651,70 @@ fn rows(l: &mut List, p: Page) {
                 l.button(tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"), tr("Open settings"), Act::Url("ms-settings:privacy-notifications".into()));
             }
             l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), Act::Url("ms-settings:notifications".into()));
+        }
+        Page::Capture => {
+            l.section(tr("Screenshots"));
+            l.pick(
+                "Quality",
+                "Lossless PNG or crisp JPEG compression for saved screenshots",
+                picks!(
+                    cfg.capture.shot_quality,
+                    capture.shot_quality;
+                    "Lossless" => ShotQuality::Lossless,
+                    "High" => ShotQuality::High,
+                    "Balanced" => ShotQuality::Balanced,
+                    "Compact" => ShotQuality::Compact
+                ),
+            );
+            l.toggle("Open editor after capture", "Annotate, blur, or crop right inside Lumo", cfg.capture.shot_open_editor, |c| c.capture.shot_open_editor ^= true);
+            l.toggle("Copy to clipboard automatically", "Ready to paste with Ctrl+V immediately", cfg.capture.shot_copy_clipboard, |c| c.capture.shot_copy_clipboard ^= true);
+            l.toggle("Include cursor", "Draw the mouse pointer inside captured screenshots", cfg.capture.shot_include_cursor, |c| c.capture.shot_include_cursor ^= true);
+            l.toggle("Replace Win+Shift+S", "Launch Lumo's native screenshot overlay instead of Snipping Tool", cfg.capture.replace_win_shift_s, |c| c.capture.replace_win_shift_s ^= true);
+
+            l.section("Screen recording");
+            l.pick(
+                "Smoothness",
+                "Target capture frame rate for MP4 recordings",
+                picks!(
+                    cfg.capture.rec_fps,
+                    capture.rec_fps;
+                    "30 fps" => RecFps::Fps30,
+                    "60 fps" => RecFps::Fps60,
+                    "120 fps" => RecFps::Fps120
+                ),
+            );
+            l.pick(
+                "Quality",
+                "Video bitrate target scaled to resolution and frame rate",
+                picks!(
+                    cfg.capture.rec_quality,
+                    capture.rec_quality;
+                    "Compact" => RecQuality::Compact,
+                    "Balanced" => RecQuality::Balanced,
+                    "High" => RecQuality::High,
+                    "Ultra" => RecQuality::Ultra
+                ),
+            );
+            l.pick(
+                "Resolution",
+                "Output size for recorded videos",
+                picks!(
+                    cfg.capture.rec_resolution,
+                    capture.rec_resolution;
+                    "Native" => RecResolution::Native,
+                    "1080p" => RecResolution::P1080,
+                    "720p" => RecResolution::P720
+                ),
+            );
+            l.toggle("Hardware GPU encoding", "Use Media Foundation GPU encoder with automatic software fallback", cfg.capture.rec_hardware_encode, |c| c.capture.rec_hardware_encode ^= true);
+            l.toggle("Record system audio", "Capture desktop playback via WASAPI loopback", cfg.capture.rec_audio_system, |c| c.capture.rec_audio_system ^= true);
+            l.toggle("Record microphone", "Mix default microphone input into recordings", cfg.capture.rec_audio_mic, |c| c.capture.rec_audio_mic ^= true);
+            l.toggle("Show cursor", "Include the mouse cursor in recorded video", cfg.capture.rec_include_cursor, |c| c.capture.rec_include_cursor ^= true);
+            l.toggle("Shortcut Win+Shift+R", "Start a screen recording from anywhere", cfg.capture.shortcut_record, |c| c.capture.shortcut_record ^= true);
+
+            l.section("Quick test");
+            l.button("Take screenshot", "Launch Lumo's native region & window capture", tr("Screenshot"), Act::StartCapture(CaptureMode::Region));
+            l.button("Record screen", "Capture smooth MP4 video with live bar controls", tr("Record"), Act::StartCapture(CaptureMode::Record));
         }
         Page::Windows => {
             l.section("Alt+Tab");

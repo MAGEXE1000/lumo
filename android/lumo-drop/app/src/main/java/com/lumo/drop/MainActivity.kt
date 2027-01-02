@@ -77,12 +77,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 sealed interface ConnectionState {
     data object Checking : ConnectionState
     data class Ready(val host: String, val port: Int, val latencyMs: Long, val viaUdp: Boolean) : ConnectionState
     data class Offline(val reason: String) : ConnectionState
 }
+
+private data class UpdateBannerState(
+    val info: AppUpdateInfo,
+    val downloading: Boolean = false,
+    val progress: Float = 0f,
+    val downloadedApk: File? = null,
+    val needsInstallPermission: Boolean = false,
+    val error: String? = null
+)
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -151,6 +161,77 @@ private fun MainScreen(
     var isPairing by remember { mutableStateOf(false) }
     var statusNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
     var autoSearching by remember { mutableStateOf(false) }
+    var updateState by remember { mutableStateOf<UpdateBannerState?>(null) }
+
+    fun triggerUpdateInstall(info: AppUpdateInfo, autoTriggered: Boolean) {
+        if (updateState?.downloading == true) return
+        val existing = updateState?.downloadedApk?.takeIf { it.exists() && it.length() > 16 * 1024L }
+        if (existing != null) {
+            if (AppUpdater.launchInstaller(context, existing)) {
+                updateState = updateState?.copy(needsInstallPermission = false, error = null)
+            } else {
+                updateState = updateState?.copy(needsInstallPermission = true, error = null)
+                if (!autoTriggered) {
+                    AppUpdater.openUnknownSourcesSettings(context)
+                }
+            }
+            return
+        }
+
+        updateState = UpdateBannerState(info = info, downloading = true, progress = 0f)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                AppUpdater.downloadApk(context, info) { p ->
+                    updateState = updateState?.copy(progress = p)
+                }
+            }
+            res.onSuccess { apkFile ->
+                val launched = AppUpdater.launchInstaller(context, apkFile)
+                updateState = UpdateBannerState(
+                    info = info,
+                    downloading = false,
+                    progress = 1f,
+                    downloadedApk = apkFile,
+                    needsInstallPermission = !launched,
+                    error = null
+                )
+                if (!launched && !autoTriggered) {
+                    AppUpdater.openUnknownSourcesSettings(context)
+                }
+            }.onFailure { err ->
+                updateState = UpdateBannerState(
+                    info = info,
+                    downloading = false,
+                    error = err.message ?: "Download failed"
+                )
+            }
+        }
+    }
+
+    fun handleDiscoveredUpdate(
+        host: String,
+        port: Int,
+        token: String,
+        apkVersionCode: Int?,
+        apkVersionName: String?,
+        apkPath: String?
+    ) {
+        val offer = AppUpdater.extractUpdate(
+            host = host,
+            port = port,
+            token = token,
+            apkVersionCode = apkVersionCode,
+            apkVersionName = apkVersionName,
+            apkPath = apkPath
+        ) ?: return
+
+        if (updateState?.info?.versionCode != offer.versionCode) {
+            updateState = UpdateBannerState(info = offer)
+        }
+        if (AppUpdater.claimSessionAutoUpdate(offer.versionCode)) {
+            triggerUpdateInstall(offer, autoTriggered = true)
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -185,6 +266,14 @@ private fun MainScreen(
                     port = hit.port,
                     latencyMs = hit.latencyMs,
                     viaUdp = hit.viaUdp
+                )
+                handleDiscoveredUpdate(
+                    host = hit.host,
+                    port = hit.port,
+                    token = pc.token,
+                    apkVersionCode = hit.apkVersionCode,
+                    apkVersionName = hit.apkVersionName,
+                    apkPath = hit.apkPath
                 )
             }.onFailure { err ->
                 if (err is UnpairedException) {
@@ -225,6 +314,14 @@ private fun MainScreen(
                 )
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 statusNotice = "Paired with ${pc.pcName} — Tap Share anywhere!" to false
+                handleDiscoveredUpdate(
+                    host = info.host,
+                    port = pc.port,
+                    token = pc.token,
+                    apkVersionCode = pc.apkVersionCode,
+                    apkVersionName = pc.apkVersionName,
+                    apkPath = pc.apkPath
+                )
                 runConnectionCheck(pc, silent = true)
             }.onFailure { err ->
                 statusNotice = (err.message ?: "Pairing failed") to true
@@ -275,7 +372,8 @@ private fun MainScreen(
         pairedPc?.let { runConnectionCheck(it) }
     }
 
-    // Re-verify silently on ON_RESUME so unpairing on PC syncs immediately with zero Ready flicker
+    // Re-verify silently on ON_RESUME so unpairing on PC syncs immediately with zero Ready flicker,
+    // and auto-resume pending APK install if user just granted unknown-app-sources permission.
     DisposableEffect(lifecycleOwner, pairedPc?.pcId) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -287,6 +385,14 @@ private fun MainScreen(
                 } else if (latest != null) {
                     pairedPc = latest
                     runConnectionCheck(latest, silent = true)
+                }
+                val pending = updateState
+                if (pending != null && pending.needsInstallPermission && pending.downloadedApk != null &&
+                    AppUpdater.canRequestPackageInstalls(context)
+                ) {
+                    if (AppUpdater.launchInstaller(context, pending.downloadedApk)) {
+                        updateState = pending.copy(needsInstallPermission = false)
+                    }
                 }
             }
         }
@@ -353,7 +459,16 @@ private fun MainScreen(
                     pc = pc,
                     connectionState = connectionState,
                     activeTransfer = transferState.takeIf { it.isActive },
+                    updateState = updateState,
                     notice = statusNotice,
+                    onClickUpdate = {
+                        val st = updateState ?: return@PairedView
+                        if (st.needsInstallPermission && !AppUpdater.canRequestPackageInstalls(context)) {
+                            AppUpdater.openUnknownSourcesSettings(context)
+                        } else {
+                            triggerUpdateInstall(st.info, autoTriggered = false)
+                        }
+                    },
                     onOpenActiveTransfer = {
                         context.startActivity(
                             Intent(context, ShareReceiverActivity::class.java).apply {
@@ -472,7 +587,7 @@ private fun UnpairedView(
             LumoLogoMark(modifier = Modifier.size(92.dp))
             Spacer(Modifier.height(26.dp))
             Text(
-                text = "Lumo Drop",
+                text = "Drop",
                 color = LumoColors.TextPrimary,
                 style = MaterialTheme.typography.displaySmall
             )
@@ -568,7 +683,7 @@ private fun UnpairedView(
                 QrCodeIcon(color = LumoColors.OnAccent, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = "Scan Lumo QR",
+                    text = "Scan QR",
                     style = MaterialTheme.typography.titleMedium
                 )
             }
@@ -614,7 +729,9 @@ private fun PairedView(
     pc: PairedPc,
     connectionState: ConnectionState,
     activeTransfer: TransferUiState?,
+    updateState: UpdateBannerState?,
     notice: Pair<String, Boolean>?,
+    onClickUpdate: () -> Unit,
     onOpenActiveTransfer: () -> Unit,
     onCancelActiveTransfer: () -> Unit,
     onTestConnection: () -> Unit,
@@ -654,12 +771,12 @@ private fun PairedView(
             LumoLogoMark(modifier = Modifier.size(40.dp))
             Column {
                 Text(
-                    text = "Lumo Drop",
+                    text = "Drop",
                     color = LumoColors.TextPrimary,
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
-                    text = "Connected companion",
+                    text = "Paired with ${pc.pcName}",
                     color = LumoColors.TextSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -769,7 +886,80 @@ private fun PairedView(
             }
         }
 
-        // Compact live background transfer strip (tap to reopen sheet / cancel)
+        // Sleek monochrome LAN update pill ("Update available · v<ver>")
+        updateState?.let { upd ->
+            val src = remember { MutableInteractionSource() }
+            Surface(
+                onClick = onClickUpdate,
+                interactionSource = src,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tactilePress(src),
+                shape = RoundedCornerShape(18.dp),
+                color = LumoColors.CardElevated,
+                border = BorderStroke(1.dp, LumoColors.BorderAccent)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Update available · v${upd.info.versionName}",
+                                color = LumoColors.TextPrimary,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    upd.downloading -> "Downloading over local Wi-Fi…"
+                                    upd.needsInstallPermission -> "Allow \"Install unknown apps\" for Drop to update"
+                                    upd.error != null -> upd.error
+                                    upd.downloadedApk != null -> "Ready — tap to install"
+                                    else -> "Tap to download & install over Wi-Fi"
+                                },
+                                color = if (upd.error != null) LumoColors.Danger else LumoColors.TextSecondary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = LumoColors.Accent
+                        ) {
+                            Text(
+                                text = when {
+                                    upd.downloading -> "${(upd.progress * 100f).toInt()}%"
+                                    upd.needsInstallPermission -> "Allow"
+                                    else -> "Install"
+                                },
+                                color = LumoColors.OnAccent,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    if (upd.downloading) {
+                        LumoWavyProgressBar(
+                            progress = upd.progress,
+                            indeterminate = upd.progress <= 0.01f,
+                            isSuccess = false,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(12.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Compact live background transfer strip (tap to reopen pill / cancel)
         activeTransfer?.let { tx ->
             LumoBentoCard(
                 modifier = Modifier
@@ -918,7 +1108,7 @@ private fun PairedView(
                     style = MaterialTheme.typography.titleSmall
                 )
                 Text(
-                    text = "Tip: Add the \"Send to PC\" Quick Settings tile to beam your clipboard in one tap.",
+                    text = "Tip: Add the \"Drop clipboard\" Quick Settings tile to send your clipboard in one tap.",
                     color = LumoColors.TextSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )

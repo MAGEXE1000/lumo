@@ -141,7 +141,7 @@ object TransferManager {
             cancelActiveInternal()
             lastPayload = payload
             _state.value = TransferUiState(
-                pcName = PrefsStore.load(appCtx)?.pcName ?: "Lumo Drop",
+                pcName = PrefsStore.load(appCtx)?.pcName ?: "Drop",
                 title = payload.message,
                 subtitle = "Copy some text or pick a file to send.",
                 indeterminate = false,
@@ -157,9 +157,9 @@ object TransferManager {
             cancelActiveInternal()
             lastPayload = payload
             _state.value = TransferUiState(
-                pcName = "Lumo Drop",
+                pcName = "Drop",
                 title = "Pair your PC first",
-                subtitle = "Open Lumo Drop once to pair with your PC.",
+                subtitle = "Open Drop once to pair with your PC.",
                 indeterminate = false,
                 needsPairing = true,
                 canRetry = false,
@@ -350,7 +350,7 @@ object TransferManager {
         _state.value = TransferUiState(
             pcName = pcName,
             title = "Unpaired on PC",
-            subtitle = "Scan the QR code in Lumo to pair again.",
+            subtitle = "Scan QR in Drop to pair again.",
             indeterminate = false,
             isActive = false,
             isUnpaired = true,
