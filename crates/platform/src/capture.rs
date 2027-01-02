@@ -14,23 +14,26 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    ID2D1StrokeStyle, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    MonitorFromRect, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT,
+    DIB_RGB_COLORS, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN,
 };
@@ -214,7 +217,7 @@ fn default_screenshots_dir() -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Direct2D Spring-Animated Borderless Capture Overlay
+// Direct2D Flagship Spring-Animated Borderless Capture Overlay
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -244,10 +247,53 @@ impl SpringVal {
         let a = (target - self.x) * stiffness - self.v * damping;
         self.v += a * dt;
         self.x += self.v * dt;
-        if (target - self.x).abs() < 0.05 && self.v.abs() < 0.2 {
+        if (target - self.x).abs() < 0.04 && self.v.abs() < 0.15 {
             self.x = target;
             self.v = 0.0;
         }
+    }
+}
+
+fn query_monitor_scale(mon_rect: (i32, i32, i32, i32)) -> f32 {
+    let rc = RECT {
+        left: mon_rect.0,
+        top: mon_rect.1,
+        right: mon_rect.2,
+        bottom: mon_rect.3,
+    };
+    unsafe {
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (0u32, 0u32);
+        if !hmon.is_invalid() && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 96 {
+            return (dx as f32 / 96.0).clamp(1.0, 2.5);
+        }
+    }
+    let mon_h = (mon_rect.3 - mon_rect.1).max(1) as f32;
+    (mon_h / 1080.0).clamp(1.0, 2.25)
+}
+
+#[inline]
+fn d2d_ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> D2D1_ELLIPSE {
+    let mut e = D2D1_ELLIPSE { radiusX: rx, radiusY: ry, ..Default::default() };
+    e.point.X = cx;
+    e.point.Y = cy;
+    e
+}
+
+/// Draw a Direct2D line without needing a direct `windows_numerics` crate dependency in `lumo-platform`.
+#[inline]
+unsafe fn d2d_line(
+    rt: &ID2D1HwndRenderTarget,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    brush: &ID2D1SolidColorBrush,
+    width: f32,
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let e0 = d2d_ellipse(p0.0, p0.1, 0.0, 0.0);
+    let e1 = d2d_ellipse(p1.0, p1.1, 0.0, 0.0);
+    unsafe {
+        rt.DrawLine(e0.point, e1.point, brush, width, ss);
     }
 }
 
@@ -255,14 +301,25 @@ struct OverlayState {
     mon_rect: (i32, i32, i32, i32),
     mon_w: f32,
     mon_h: f32,
+    /// True monitor DPI scale factor (`1.0..=2.5`) scaling all geometry, radii, strokes, icons & fonts.
+    k: f32,
     frozen: Pixels,
     mode: CaptureMode,
     windows: Vec<(f32, f32, f32, f32)>,
     toolbar_y: SpringVal,
+    /// Spring-sliding active mode pill horizontal geometry (relative to toolbar bar left edge).
+    active_x: SpringVal,
+    active_w: SpringVal,
+    active_init: bool,
+    /// Smooth hover highlight opacity (`0..=1`) and tracked hovered index.
+    hover_alpha: SpringVal,
+    hover_last: Option<usize>,
+    /// Smooth bottom hint visibility (`0..=1`, eases out when dragging begins).
+    hint_alpha: f32,
     veil_alpha: f32,
     created_at: Instant,
     last_frame: Instant,
-    // Selection state in monitor-local DIP/px coordinates
+    // Selection state in monitor-local physical pixels
     dragging: bool,
     drag_start: (f32, f32),
     drag_cur: (f32, f32),
@@ -272,7 +329,6 @@ struct OverlayState {
     sel_r: SpringVal,
     sel_b: SpringVal,
     sel_init: bool,
-    // Record selected region waiting for Start click (or immediate on release)
     cursor: (f32, f32),
     hover_btn: Option<usize>,
     // Shutter flash / fade-out
@@ -283,7 +339,8 @@ struct OverlayState {
     d2d: ID2D1Factory,
     rt: Option<ID2D1HwndRenderTarget>,
     bmp: Option<ID2D1Bitmap>,
-    text_fmt: IDWriteTextFormat,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    label_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
 }
 
@@ -292,32 +349,52 @@ impl OverlayState {
         let mut v = vec![
             ButtonDef { label: "Region", kind: BtnKind::Mode(CaptureMode::Region) },
             ButtonDef { label: "Window", kind: BtnKind::Mode(CaptureMode::Window) },
-            ButtonDef { label: "Full", kind: BtnKind::Mode(CaptureMode::Full) },
+            ButtonDef { label: "Screen", kind: BtnKind::Mode(CaptureMode::Full) },
             ButtonDef { label: "Record", kind: BtnKind::Mode(CaptureMode::Record) },
         ];
         if self.mode == CaptureMode::Record {
             v.push(ButtonDef { label: "Start", kind: BtnKind::StartRec });
         }
-        v.push(ButtonDef { label: "×", kind: BtnKind::Close });
+        v.push(ButtonDef { label: "", kind: BtnKind::Close });
         v
     }
 
-    fn toolbar_layout(&self) -> (D2D_RECT_F, Vec<(D2D_RECT_F, ButtonDef)>) {
+    /// Returns `(dock_rect, button_rects, divider_x_positions)`.
+    fn toolbar_layout(&self) -> (D2D_RECT_F, Vec<(D2D_RECT_F, ButtonDef)>, Vec<f32>) {
+        let k = self.k;
         let btns = self.buttons();
-        let pad = 6.0f32;
-        let gap = 4.0f32;
-        let btn_h = 32.0f32;
+        let pad = 8.0 * k;
+        let gap = 6.0 * k;
+        let div_slot = 14.0 * k; // extra breathing room for subtle vertical divider hairlines
+        let btn_h = 42.0 * k;
+
         let widths: Vec<f32> = btns
             .iter()
             .map(|b| match b.kind {
-                BtnKind::Close => 32.0,
-                BtnKind::StartRec => 66.0,
-                _ => 68.0,
+                BtnKind::Mode(CaptureMode::Region) => 104.0 * k,
+                BtnKind::Mode(CaptureMode::Window) => 112.0 * k,
+                BtnKind::Mode(CaptureMode::Full) => 104.0 * k,
+                BtnKind::Mode(CaptureMode::Record) => 108.0 * k,
+                BtnKind::StartRec => 92.0 * k,
+                BtnKind::Close => 42.0 * k,
             })
             .collect();
-        let total_w: f32 =
-            widths.iter().sum::<f32>() + pad * 2.0 + gap * (btns.len().saturating_sub(1) as f32);
-        let total_h = btn_h + pad * 2.0;
+
+        // Count dividers: one before Record, one before Close.
+        let mut total_w = pad * 2.0;
+        for (i, &w) in widths.iter().enumerate() {
+            if i > 0 {
+                let kind = btns[i].kind;
+                if kind == BtnKind::Mode(CaptureMode::Record) || kind == BtnKind::Close {
+                    total_w += div_slot;
+                } else {
+                    total_w += gap;
+                }
+            }
+            total_w += w;
+        }
+
+        let total_h = btn_h + pad * 2.0; // 58.0 * k
         let left = (self.mon_w - total_w) * 0.5;
         let top = self.toolbar_y.x;
         let bar = D2D_RECT_F {
@@ -326,9 +403,19 @@ impl OverlayState {
             right: left + total_w,
             bottom: top + total_h,
         };
+
         let mut x = left + pad;
         let mut rects = Vec::with_capacity(btns.len());
-        for (b, w) in btns.into_iter().zip(widths) {
+        let mut dividers = Vec::with_capacity(2);
+        for (i, (b, w)) in btns.into_iter().zip(widths).enumerate() {
+            if i > 0 {
+                if b.kind == BtnKind::Mode(CaptureMode::Record) || b.kind == BtnKind::Close {
+                    dividers.push(x + div_slot * 0.5);
+                    x += div_slot;
+                } else {
+                    x += gap;
+                }
+            }
             let r = D2D_RECT_F {
                 left: x,
                 top: top + pad,
@@ -336,13 +423,13 @@ impl OverlayState {
                 bottom: top + pad + btn_h,
             };
             rects.push((r, b));
-            x += w + gap;
+            x += w;
         }
-        (bar, rects)
+        (bar, rects, dividers)
     }
 
     fn hit_toolbar(&self, x: f32, y: f32) -> Option<(usize, BtnKind)> {
-        let (_, btns) = self.toolbar_layout();
+        let (_, btns, _) = self.toolbar_layout();
         for (i, (r, b)) in btns.iter().enumerate() {
             if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
                 return Some((i, b.kind));
@@ -352,8 +439,9 @@ impl OverlayState {
     }
 
     fn in_toolbar_bar(&self, x: f32, y: f32) -> bool {
-        let (bar, _) = self.toolbar_layout();
-        x >= bar.left && x <= bar.right && y >= bar.top && y <= bar.bottom
+        let (bar, _, _) = self.toolbar_layout();
+        let pad = 6.0 * self.k;
+        x >= bar.left - pad && x <= bar.right + pad && y >= bar.top - pad && y <= bar.bottom + pad
     }
 
     fn window_under(&self, x: f32, y: f32) -> Option<(f32, f32, f32, f32)> {
@@ -361,6 +449,15 @@ impl OverlayState {
             .iter()
             .copied()
             .find(|&(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+    }
+
+    fn hint_text(&self) -> &'static str {
+        match self.mode {
+            CaptureMode::Region => "Drag to select · Esc to cancel",
+            CaptureMode::Window => "Click a window · Esc to cancel",
+            CaptureMode::Full => "Click anywhere to capture screen",
+            CaptureMode::Record => "Drag region or press Enter to record",
+        }
     }
 
     fn trigger_full_shot(&mut self) {
@@ -437,6 +534,16 @@ impl OverlayState {
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
         unsafe {
+            if self.round_stroke.is_none() {
+                let sprops = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    ..Default::default()
+                };
+                self.round_stroke = self.d2d.CreateStrokeStyle(&sprops, None).ok();
+            }
             if let Ok(rt) = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
                 let bprops = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -468,13 +575,47 @@ impl OverlayState {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.033);
         self.last_frame = now;
+        let k = self.k;
 
-        // Smooth dim veil 0 -> 0.46 over 140 ms.
+        // Smooth dim veil 0 -> 0.44 over 150 ms cubic-out.
         let age = now.duration_since(self.created_at).as_secs_f32();
-        self.veil_alpha = ((age / 0.14).clamp(0.0, 1.0)) * 0.46;
+        let t_veil = (age / 0.15).clamp(0.0, 1.0);
+        let ease_out = 1.0 - (1.0 - t_veil).powi(3);
+        self.veil_alpha = ease_out * 0.44;
 
-        // Spring toolbar into top-center y = 22.0.
-        self.toolbar_y.step(22.0, dt, 420.0, 29.0);
+        // Spring toolbar smoothly from -72*k -> 30*k.
+        self.toolbar_y.step(30.0 * k, dt, 380.0, 28.0);
+
+        // Smooth bottom hint fade-in on enter and fast fade-out once dragging starts.
+        let hint_target = if self.dragging || self.shutter_start.is_some() { 0.0 } else { ease_out };
+        let hint_rate = if hint_target < self.hint_alpha { 14.0 } else { 8.0 };
+        self.hint_alpha += (hint_target - self.hint_alpha) * (hint_rate * dt).min(1.0);
+
+        // Smooth hover highlight opacity spring.
+        if let Some(hb) = self.hover_btn {
+            self.hover_last = Some(hb);
+            self.hover_alpha.step(1.0, dt, 520.0, 38.0);
+        } else {
+            self.hover_alpha.step(0.0, dt, 420.0, 36.0);
+            if self.hover_alpha.x < 0.02 {
+                self.hover_last = None;
+            }
+        }
+
+        // Compute toolbar geometry & spring-slide active mode highlight pill.
+        let (bar, btns, dividers) = self.toolbar_layout();
+        if let Some((ar, _)) = btns.iter().find(|(_, b)| matches!(b.kind, BtnKind::Mode(m) if m == self.mode)) {
+            let rel_x = ar.left - bar.left;
+            let rel_w = ar.right - ar.left;
+            if !self.active_init {
+                self.active_x = SpringVal::new(rel_x);
+                self.active_w = SpringVal::new(rel_w);
+                self.active_init = true;
+            } else {
+                self.active_x.step(rel_x, dt, 460.0, 31.0);
+                self.active_w.step(rel_w, dt, 460.0, 31.0);
+            }
+        }
 
         // Determine active selection box target.
         let target = if self.dragging {
@@ -525,6 +666,7 @@ impl OverlayState {
 
         let Some(rt) = self.rt.clone() else { return };
         let Some(bmp) = self.bmp.clone() else { return };
+        let round_ss = self.round_stroke.as_ref();
 
         unsafe {
             rt.BeginDraw();
@@ -536,118 +678,260 @@ impl OverlayState {
             };
             rt.DrawBitmap(&bmp, Some(&full), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
 
-            let veil = make_brush(&rt, 0.0, 0.0, 0.0, self.veil_alpha);
-            if let Some(ref vb) = veil {
+            // 1. Dim veil + crisp selection cutout + sleek L-corner brackets + DPI-scaled `W × H` pill.
+            if let Some(vb) = make_brush(&rt, 0.0, 0.0, 0.0, self.veil_alpha) {
                 if self.sel_init && (self.sel_r.x - self.sel_l.x) > 2.0 && (self.sel_b.x - self.sel_t.x) > 2.0 {
                     let sl = self.sel_l.x.clamp(0.0, self.mon_w);
                     let st = self.sel_t.x.clamp(0.0, self.mon_h);
                     let sr = self.sel_r.x.clamp(sl, self.mon_w);
                     let sb = self.sel_b.x.clamp(st, self.mon_h);
-                    // Four dim bands outside the crisp selection hole.
-                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: self.mon_w, bottom: st }, vb);
-                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: sb, right: self.mon_w, bottom: self.mon_h }, vb);
-                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: st, right: sl, bottom: sb }, vb);
-                    rt.FillRectangle(&D2D_RECT_F { left: sr, top: st, right: self.mon_w, bottom: sb }, vb);
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: self.mon_w, bottom: st }, &vb);
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: sb, right: self.mon_w, bottom: self.mon_h }, &vb);
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: st, right: sl, bottom: sb }, &vb);
+                    rt.FillRectangle(&D2D_RECT_F { left: sr, top: st, right: self.mon_w, bottom: sb }, &vb);
 
-                    // Crisp white border + 8 subtle corner/edge handles.
                     let border_col = if self.mode == CaptureMode::Record {
-                        (0.96, 0.28, 0.25, 0.96)
+                        (0.937, 0.267, 0.267, 0.96) // #EF4444
                     } else {
-                        (1.0, 1.0, 1.0, 0.95)
+                        (1.0, 1.0, 1.0, 0.94)
                     };
                     if let Some(wb) = make_brush(&rt, border_col.0, border_col.1, border_col.2, border_col.3) {
-                        rt.DrawRectangle(&D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb }, &wb, 1.5, None);
+                        rt.DrawRectangle(
+                            &D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb },
+                            &wb,
+                            1.5 * k,
+                            None,
+                        );
                         if self.mode == CaptureMode::Region || self.mode == CaptureMode::Record {
-                            let mx = (sl + sr) * 0.5;
-                            let my = (st + sb) * 0.5;
-                            let hs = 3.5;
-                            for (hx, hy) in [
-                                (sl, st), (mx, st), (sr, st),
-                                (sl, my), (sr, my),
-                                (sl, sb), (mx, sb), (sr, sb),
-                            ] {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: hx - hs,
-                                            top: hy - hs,
-                                            right: hx + hs,
-                                            bottom: hy + hs,
-                                        },
-                                        radiusX: 2.0,
-                                        radiusY: 2.0,
-                                    },
-                                    &wb,
-                                );
+                            let blen = (14.0 * k).min((sr - sl) * 0.35).min((sb - st) * 0.35);
+                            if blen >= 4.0 {
+                                let bsw = 2.5 * k;
+                                // Top-left L bracket
+                                d2d_line(&rt, (sl, st + blen), (sl, st), &wb, bsw, round_ss);
+                                d2d_line(&rt, (sl, st), (sl + blen, st), &wb, bsw, round_ss);
+                                // Top-right L bracket
+                                d2d_line(&rt, (sr - blen, st), (sr, st), &wb, bsw, round_ss);
+                                d2d_line(&rt, (sr, st), (sr, st + blen), &wb, bsw, round_ss);
+                                // Bottom-left L bracket
+                                d2d_line(&rt, (sl, sb - blen), (sl, sb), &wb, bsw, round_ss);
+                                d2d_line(&rt, (sl, sb), (sl + blen, sb), &wb, bsw, round_ss);
+                                // Bottom-right L bracket
+                                d2d_line(&rt, (sr - blen, sb), (sr, sb), &wb, bsw, round_ss);
+                                d2d_line(&rt, (sr, sb), (sr, sb - blen), &wb, bsw, round_ss);
                             }
                         }
                     }
 
-                    // Live floating `W × H` pill.
+                    // Crisp DPI-scaled floating `W × H` capsule pill avoiding top toolbar collision.
                     let sw = (sr - sl).round() as i32;
                     let sh = (sb - st).round() as i32;
-                    if sw >= 8 && sh >= 8 {
+                    if sw >= 8 && sh >= 8 && !(self.mode == CaptureMode::Full && self.shutter_start.is_none()) {
                         let dim_txt = format!("{sw} × {sh}");
-                        let pill_w = 96.0;
-                        let pill_h = 24.0;
-                        let px = sl.clamp(12.0, (self.mon_w - pill_w - 12.0).max(12.0));
-                        let py = if st >= pill_h + 10.0 { st - pill_h - 8.0 } else { (sb + 8.0).min(self.mon_h - pill_h - 12.0) };
+                        let pill_w = (dim_txt.chars().count() as f32 * 8.2 + 28.0) * k;
+                        let pill_h = 30.0 * k;
+                        let margin = 12.0 * k;
+                        let px = sl.clamp(margin, (self.mon_w - pill_w - margin).max(margin));
+                        let above_y = st - pill_h - 10.0 * k;
+                        let below_y = (sb + 10.0 * k).min(self.mon_h - pill_h - margin);
+                        let collides_bar = |y: f32| {
+                            px < bar.right + 8.0 * k
+                                && (px + pill_w) > bar.left - 8.0 * k
+                                && y < bar.bottom + 10.0 * k
+                                && (y + pill_h) > bar.top - 8.0 * k
+                        };
+                        let py = if above_y >= margin && !collides_bar(above_y) {
+                            above_y
+                        } else if !collides_bar(below_y) {
+                            below_y
+                        } else {
+                            (st + 10.0 * k).min(self.mon_h - pill_h - margin)
+                        };
                         let pr = D2D_RECT_F { left: px, top: py, right: px + pill_w, bottom: py + pill_h };
-                        if let Some(bg) = make_brush(&rt, 0.067, 0.067, 0.075, 0.90) {
-                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: 12.0, radiusY: 12.0 }, &bg);
+                        let r_rad = pill_h * 0.5;
+                        draw_ambient_shadow(&rt, pr, r_rad, k, 1.0);
+                        if let Some(bg) = make_brush(&rt, 0.051, 0.051, 0.063, 0.93) {
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: r_rad, radiusY: r_rad }, &bg);
                         }
                         if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.14) {
-                            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: 12.0, radiusY: 12.0 }, &hl, 1.0, None);
+                            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: r_rad, radiusY: r_rad }, &hl, 1.1 * k, None);
                         }
-                        if let Some(fg) = make_brush(&rt, 0.96, 0.96, 0.97, 0.98) {
+                        if let Some(fg) = make_brush(&rt, 0.96, 0.96, 0.98, 0.98) {
                             let wide: Vec<u16> = dim_txt.encode_utf16().collect();
                             rt.DrawText(&wide, &self.small_fmt, &pr, &fg, Default::default(), Default::default());
                         }
                     }
                 } else {
-                    rt.FillRectangle(&full, vb);
+                    rt.FillRectangle(&full, &vb);
                 }
             }
 
-            // Sleek dark-glass floating toolbar (`#111113` 92% fill, `#ffffff18` hairline).
-            let (bar, btns) = self.toolbar_layout();
-            if let Some(bg) = make_brush(&rt, 0.067, 0.067, 0.075, 0.92) {
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: 22.0, radiusY: 22.0 }, &bg);
+            // 2. Subtle hairline crosshair guides in Region mode before dragging (clipped outside toolbar).
+            if self.mode == CaptureMode::Region
+                && !self.dragging
+                && !self.in_toolbar_bar(self.cursor.0, self.cursor.1)
+                && self.shutter_start.is_none()
+            {
+                let (cx, cy) = self.cursor;
+                if let Some(gb) = make_brush(&rt, 1.0, 1.0, 1.0, 0.18) {
+                    let gpad = 4.0 * k;
+                    let bl = bar.left - gpad;
+                    let br = bar.right + gpad;
+                    let bt = bar.top - gpad;
+                    let bb = bar.bottom + gpad;
+                    // Vertical line skipping toolbar band if intersecting.
+                    if cx >= bl && cx <= br {
+                        if bt > 0.0 {
+                            d2d_line(&rt, (cx, 0.0), (cx, bt), &gb, 1.0 * k, None);
+                        }
+                        if bb < self.mon_h {
+                            d2d_line(&rt, (cx, bb), (cx, self.mon_h), &gb, 1.0 * k, None);
+                        }
+                    } else {
+                        d2d_line(&rt, (cx, 0.0), (cx, self.mon_h), &gb, 1.0 * k, None);
+                    }
+                    // Horizontal line skipping toolbar band if intersecting.
+                    if cy >= bt && cy <= bb {
+                        if bl > 0.0 {
+                            d2d_line(&rt, (0.0, cy), (bl, cy), &gb, 1.0 * k, None);
+                        }
+                        if br < self.mon_w {
+                            d2d_line(&rt, (br, cy), (self.mon_w, cy), &gb, 1.0 * k, None);
+                        }
+                    } else {
+                        d2d_line(&rt, (0.0, cy), (self.mon_w, cy), &gb, 1.0 * k, None);
+                    }
+                }
             }
-            if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.10) {
-                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: 22.0, radiusY: 22.0 }, &hl, 1.0, None);
+
+            // 3. Flagship Floating Glass Dock with multi-layered ambient drop shadow & sliding spring pill.
+            let dock_rad = (bar.bottom - bar.top) * 0.5;
+            let btn_rad = 21.0 * k;
+            draw_ambient_shadow(&rt, bar, dock_rad, k, 1.0);
+            // Deep obsidian matte fill (#0D0D10 @ 94%)
+            if let Some(bg) = make_brush(&rt, 0.051, 0.051, 0.063, 0.94) {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: dock_rad, radiusY: dock_rad }, &bg);
             }
+            // Crisp top/edge hairline (rgba(255,255,255,0.13), 1.2*k)
+            if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.13) {
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: dock_rad, radiusY: dock_rad }, &hl, 1.2 * k, None);
+            }
+
+            // Vertical hairline dividers inside the dock.
+            if let Some(db) = make_brush(&rt, 1.0, 1.0, 1.0, 0.12) {
+                let dv_top = bar.top + 15.0 * k;
+                let dv_bot = bar.bottom - 15.0 * k;
+                for &dx in &dividers {
+                    d2d_line(&rt, (dx, dv_top), (dx, dv_bot), &db, 1.0 * k, None);
+                }
+            }
+
+            // Smooth hover pill behind hovered non-active button.
+            if let Some(h_idx) = self.hover_last {
+                if self.hover_alpha.x > 0.02 {
+                    if let Some((hr, hb)) = btns.get(h_idx) {
+                        let is_active_mode = matches!(hb.kind, BtnKind::Mode(m) if m == self.mode);
+                        if !is_active_mode && hb.kind != BtnKind::StartRec {
+                            if let Some(hbrush) = make_brush(&rt, 1.0, 1.0, 1.0, 0.11 * self.hover_alpha.x) {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT { rect: *hr, radiusX: btn_rad, radiusY: btn_rad },
+                                    &hbrush,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Spring-sliding active mode highlight pill!
+            if self.active_init {
+                let ar = D2D_RECT_F {
+                    left: bar.left + self.active_x.x,
+                    top: bar.top + 8.0 * k,
+                    right: bar.left + self.active_x.x + self.active_w.x,
+                    bottom: bar.bottom - 8.0 * k,
+                };
+                let pill_col = if self.mode == CaptureMode::Record {
+                    (0.937, 0.267, 0.267, 0.96) // #EF4444 crimson capsule
+                } else {
+                    (1.0, 1.0, 1.0, 0.94) // crisp white frosted capsule
+                };
+                if let Some(ab) = make_brush(&rt, pill_col.0, pill_col.1, pill_col.2, pill_col.3) {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ar, radiusX: btn_rad, radiusY: btn_rad }, &ab);
+                }
+            }
+
+            // Draw button vector icons & crisp labels.
             for (idx, (r, b)) in btns.iter().enumerate() {
                 let active = matches!(b.kind, BtnKind::Mode(m) if m == self.mode);
                 let hovered = self.hover_btn == Some(idx);
-                let pill_fill = if b.kind == BtnKind::StartRec {
-                    Some((0.92, 0.24, 0.22, if hovered { 1.0 } else { 0.90 }))
-                } else if active {
-                    Some((1.0, 1.0, 1.0, 0.95))
-                } else if hovered {
-                    Some((1.0, 1.0, 1.0, 0.12))
-                } else {
-                    None
-                };
-                if let Some((cr, cg, cb, ca)) = pill_fill {
-                    if let Some(pb) = make_brush(&rt, cr, cg, cb, ca) {
-                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *r, radiusX: 16.0, radiusY: 16.0 }, &pb);
+
+                if b.kind == BtnKind::StartRec {
+                    let boost = if hovered { 1.0 } else { 0.92 };
+                    if let Some(sb) = make_brush(&rt, 0.937, 0.267, 0.267, boost) {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *r, radiusX: btn_rad, radiusY: btn_rad }, &sb);
                     }
                 }
-                let text_col = if active {
-                    (0.05, 0.05, 0.06, 1.0)
-                } else if b.kind == BtnKind::StartRec {
-                    (1.0, 1.0, 1.0, 1.0)
-                } else {
-                    (0.92, 0.92, 0.95, 0.95)
+
+                let fg = match b.kind {
+                    BtnKind::Mode(CaptureMode::Record) if active => (1.0, 1.0, 1.0, 1.0),
+                    BtnKind::Mode(_) if active => (0.043, 0.043, 0.051, 1.0), // #0B0B0D
+                    BtnKind::StartRec => (1.0, 1.0, 1.0, 1.0),
+                    BtnKind::Close => {
+                        if hovered { (1.0, 1.0, 1.0, 0.98) } else { (0.85, 0.85, 0.90, 0.88) }
+                    }
+                    _ => (0.93, 0.93, 0.96, 0.94),
                 };
-                if let Some(tb) = make_brush(&rt, text_col.0, text_col.1, text_col.2, text_col.3) {
-                    let wide: Vec<u16> = b.label.encode_utf16().collect();
-                    rt.DrawText(&wide, &self.text_fmt, r, &tb, Default::default(), Default::default());
+
+                let cy = (r.top + r.bottom) * 0.5;
+                if b.kind == BtnKind::Close {
+                    let cx = (r.left + r.right) * 0.5;
+                    draw_close_icon(&rt, cx, cy, k, fg, round_ss);
+                } else {
+                    let icon_cx = r.left + 21.0 * k;
+                    match b.kind {
+                        BtnKind::Mode(CaptureMode::Region) => draw_region_icon(&rt, icon_cx, cy, k, fg, round_ss),
+                        BtnKind::Mode(CaptureMode::Window) => draw_window_icon(&rt, icon_cx, cy, k, fg, round_ss),
+                        BtnKind::Mode(CaptureMode::Full) => draw_screen_icon(&rt, icon_cx, cy, k, fg, round_ss),
+                        BtnKind::Mode(CaptureMode::Record) => draw_record_icon(&rt, icon_cx, cy, k, active, round_ss),
+                        BtnKind::StartRec => draw_start_dot_icon(&rt, icon_cx, cy, k),
+                        BtnKind::Close => {}
+                    }
+                    if let Some(tb) = make_brush(&rt, fg.0, fg.1, fg.2, fg.3) {
+                        let txt_r = D2D_RECT_F {
+                            left: r.left + 35.0 * k,
+                            top: r.top,
+                            right: r.right - 8.0 * k,
+                            bottom: r.bottom,
+                        };
+                        let wide: Vec<u16> = b.label.encode_utf16().collect();
+                        rt.DrawText(&wide, &self.label_fmt, &txt_r, &tb, Default::default(), Default::default());
+                    }
                 }
             }
 
-            // Shutter flash overlay for Full capture.
+            // 4. Subtle bottom-center glass hint pill (fades out cleanly once dragging starts).
+            if self.hint_alpha > 0.02 {
+                let hint = self.hint_text();
+                let hint_w = (hint.chars().count() as f32 * 7.4 + 34.0) * k;
+                let hint_h = 34.0 * k;
+                let hx = (self.mon_w - hint_w) * 0.5;
+                let hy = self.mon_h - hint_h - 32.0 * k;
+                let hr = D2D_RECT_F { left: hx, top: hy, right: hx + hint_w, bottom: hy + hint_h };
+                let hrad = hint_h * 0.5;
+                draw_ambient_shadow(&rt, hr, hrad, k, self.hint_alpha * 0.8);
+                if let Some(bg) = make_brush(&rt, 0.051, 0.051, 0.063, 0.84 * self.hint_alpha) {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hr, radiusX: hrad, radiusY: hrad }, &bg);
+                }
+                if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.11 * self.hint_alpha) {
+                    rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hr, radiusX: hrad, radiusY: hrad }, &hl, 1.0 * k, None);
+                }
+                if let Some(fg) = make_brush(&rt, 0.90, 0.90, 0.94, 0.90 * self.hint_alpha) {
+                    let wide: Vec<u16> = hint.encode_utf16().collect();
+                    rt.DrawText(&wide, &self.small_fmt, &hr, &fg, Default::default(), Default::default());
+                }
+            }
+
+            // 5. Shutter flash overlay for Full Screen capture.
             if shutter_alpha > 0.005 {
                 if let Some(fb) = make_brush(&rt, 1.0, 1.0, 1.0, shutter_alpha) {
                     rt.FillRectangle(&full, &fb);
@@ -656,6 +940,163 @@ impl OverlayState {
 
             let _ = rt.EndDraw(None, None);
         }
+    }
+}
+
+/// Multi-layered soft ambient drop shadow underneath floating glass capsules (3 concentric passes).
+unsafe fn draw_ambient_shadow(
+    rt: &ID2D1HwndRenderTarget,
+    r: D2D_RECT_F,
+    radius: f32,
+    k: f32,
+    alpha_scale: f32,
+) {
+    let layers = [
+        (10.0 * k, 7.0 * k, 0.10 * alpha_scale),
+        (5.5 * k, 4.0 * k, 0.16 * alpha_scale),
+        (2.0 * k, 2.0 * k, 0.24 * alpha_scale),
+    ];
+    for (spread, dy, a) in layers {
+        if let Some(sb) = make_brush(rt, 0.0, 0.0, 0.0, a) {
+            let sr = D2D_RECT_F {
+                left: r.left - spread,
+                top: r.top - spread * 0.45 + dy,
+                right: r.right + spread,
+                bottom: r.bottom + spread + dy,
+            };
+            let srad = radius + spread * 0.7;
+            unsafe {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: sr, radiusX: srad, radiusY: srad },
+                    &sb,
+                );
+            }
+        }
+    }
+}
+
+/// Crisp vector corner-bracket capture frame icon (Region).
+unsafe fn draw_region_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let r = 6.8 * k;
+    let arm = 4.2 * k;
+    let sw = 1.85 * k;
+    let (l, t, ri, bo) = (cx - r, cy - r, cx + r, cy + r);
+    unsafe {
+        // TL
+        d2d_line(rt, (l, t + arm), (l, t), &b, sw, ss);
+        d2d_line(rt, (l, t), (l + arm, t), &b, sw, ss);
+        // TR
+        d2d_line(rt, (ri - arm, t), (ri, t), &b, sw, ss);
+        d2d_line(rt, (ri, t), (ri, t + arm), &b, sw, ss);
+        // BL
+        d2d_line(rt, (l, bo - arm), (l, bo), &b, sw, ss);
+        d2d_line(rt, (l, bo), (l + arm, bo), &b, sw, ss);
+        // BR
+        d2d_line(rt, (ri - arm, bo), (ri, bo), &b, sw, ss);
+        d2d_line(rt, (ri, bo), (ri, bo - arm), &b, sw, ss);
+    }
+}
+
+/// Crisp rounded app window with top bar icon (Window).
+unsafe fn draw_window_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let hw = 7.4 * k;
+    let hh = 6.2 * k;
+    let sw = 1.75 * k;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh },
+        radiusX: 2.6 * k,
+        radiusY: 2.6 * k,
+    };
+    unsafe {
+        rt.DrawRoundedRectangle(&rr, &b, sw, ss);
+        let bar_y = cy - hh + 4.0 * k;
+        d2d_line(rt, (cx - hw + 1.0 * k, bar_y), (cx + hw - 1.0 * k, bar_y), &b, 1.35 * k, ss);
+    }
+}
+
+/// Crisp widescreen display with stand icon (Screen).
+unsafe fn draw_screen_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let hw = 7.8 * k;
+    let top = cy - 6.5 * k;
+    let bot = cy + 3.2 * k;
+    let sw = 1.75 * k;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: cx - hw, top, right: cx + hw, bottom: bot },
+        radiusX: 2.2 * k,
+        radiusY: 2.2 * k,
+    };
+    unsafe {
+        rt.DrawRoundedRectangle(&rr, &b, sw, ss);
+        d2d_line(rt, (cx, bot + 0.5 * k), (cx, cy + 6.4 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 4.0 * k, cy + 6.4 * k), (cx + 4.0 * k, cy + 6.4 * k), &b, sw, ss);
+    }
+}
+
+/// Crisp crimson ring + solid inner dot icon (Record; turns crisp white when active on crimson capsule).
+unsafe fn draw_record_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    active: bool,
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let col = if active { (1.0, 1.0, 1.0, 1.0) } else { (0.937, 0.267, 0.267, 1.0) };
+    let Some(b) = make_brush(rt, col.0, col.1, col.2, col.3) else { return };
+    unsafe {
+        rt.DrawEllipse(&d2d_ellipse(cx, cy, 6.6 * k, 6.6 * k), &b, 1.7 * k, ss);
+        rt.FillEllipse(&d2d_ellipse(cx, cy, 3.2 * k, 3.2 * k), &b);
+    }
+}
+
+/// Crisp white inner dot glyph for the vivid crimson Start recording CTA pill.
+unsafe fn draw_start_dot_icon(rt: &ID2D1HwndRenderTarget, cx: f32, cy: f32, k: f32) {
+    if let Some(b) = make_brush(rt, 1.0, 1.0, 1.0, 1.0) {
+        unsafe {
+            rt.FillEllipse(&d2d_ellipse(cx, cy, 4.0 * k, 4.0 * k), &b);
+        }
+    }
+}
+
+/// Crisp rounded vector `×` close glyph.
+unsafe fn draw_close_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let r = 5.4 * k;
+    let sw = 2.0 * k;
+    unsafe {
+        d2d_line(rt, (cx - r, cy - r), (cx + r, cy + r), &b, sw, ss);
+        d2d_line(rt, (cx + r, cy - r), (cx - r, cy + r), &b, sw, ss);
     }
 }
 
@@ -901,6 +1342,8 @@ fn run_capture_overlay_blocking(
     };
     let windows = collect_monitor_windows(mon_rect);
 
+    let k = query_monitor_scale(mon_rect);
+
     let d2d: ID2D1Factory = match unsafe {
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
     } {
@@ -911,20 +1354,32 @@ fn run_capture_overlay_blocking(
         Ok(f) => f,
         Err(_) => return CaptureResult::Canceled,
     };
-    let text_fmt = match unsafe {
-        dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0,
-            w!("en-US"),
-        )
+    let label_fmt = match unsafe {
+        dwrite
+            .CreateTextFormat(
+                w!("Segoe UI Variable Display"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.5 * k,
+                w!("en-US"),
+            )
+            .or_else(|_| {
+                dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    14.5 * k,
+                    w!("en-US"),
+                )
+            })
     } {
         Ok(tf) => {
             unsafe {
-                let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
             tf
@@ -932,15 +1387,27 @@ fn run_capture_overlay_blocking(
         Err(_) => return CaptureResult::Canceled,
     };
     let small_fmt = match unsafe {
-        dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.5,
-            w!("en-US"),
-        )
+        dwrite
+            .CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.5 * k,
+                w!("en-US"),
+            )
+            .or_else(|_| {
+                dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.5 * k,
+                    w!("en-US"),
+                )
+            })
     } {
         Ok(tf) => {
             unsafe {
@@ -964,10 +1431,17 @@ fn run_capture_overlay_blocking(
         mon_rect,
         mon_w,
         mon_h,
+        k,
         frozen,
         mode: initial_mode,
         windows,
-        toolbar_y: SpringVal::new(-52.0),
+        toolbar_y: SpringVal::new(-72.0 * k),
+        active_x: SpringVal::new(0.0),
+        active_w: SpringVal::new(104.0 * k),
+        active_init: false,
+        hover_alpha: SpringVal::new(0.0),
+        hover_last: None,
+        hint_alpha: 0.0,
         veil_alpha: 0.0,
         created_at: now,
         last_frame: now,
@@ -988,7 +1462,8 @@ fn run_capture_overlay_blocking(
         d2d,
         rt: None,
         bmp: None,
-        text_fmt,
+        round_stroke: None,
+        label_fmt,
         small_fmt,
     });
     OVERLAY.set(Some(state));

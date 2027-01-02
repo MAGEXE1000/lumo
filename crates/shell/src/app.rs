@@ -119,8 +119,6 @@ pub enum Tick {
     Tasks,
     /// Lightweight ~30 FPS atmospheric weather animation tick ONLY while `What::Weather` is open.
     WeatherAnim,
-    /// 60 FPS `libraries.dev/waves` Distortion Wave tick ONLY while a Phone Drop wave is playing.
-    DropWave,
     /// Short 280 ms handoff so the phone's full-screen monochrome ripple launches FIRST before the laptop bar morphs.
     DropArrive,
     /// Auto-dismisses the morphed `What::DropPreview` square back into `Island::Pill` when not hovered.
@@ -750,7 +748,7 @@ impl App {
         !matches!(self.grab, crate::input::Grab::None)
             || self.st.toast.is_some()
             || self.screens.iter().any(|s| s.is_animating())
-            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal | Tick::DropWave))
+            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal))
     }
 
     /// Repaint what changed and find out when something happens next.
@@ -1527,18 +1525,6 @@ impl App {
                     self.later(Tick::WeatherAnim, dt_ms);
                 }
             }
-            Tick::DropWave => {
-                let now = Instant::now();
-                let mut any = false;
-                for s in &mut self.screens {
-                    if s.tick_drop_wave(now) || s.drop_wave_active() {
-                        any = true;
-                    }
-                }
-                if any {
-                    self.later(Tick::DropWave, 16);
-                }
-            }
             Tick::DropArrive => {
                 if let Some(arr) = self.pending_drop_arrivals.pop_front() {
                     let now = Instant::now();
@@ -1588,9 +1574,7 @@ impl App {
                     self.st.drop_preview = Some(preview);
                     self.st.drop.last_received = Some((msg.clone(), until));
                     self.st.shelf_result = Some((msg.clone(), until));
-                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
-                    self.later(Tick::DropWave, 16);
                     if !self.game && (self.shown.panel.is_none() || self.panel() == Some(&What::DropPreview)) {
                         let from = self
                             .screens
@@ -1611,8 +1595,8 @@ impl App {
                     if matches!(self.hover, Some((_, Slot::Pop, _))) {
                         self.after(Tick::DropPreviewClose, 900);
                     } else {
+                        // Keep `st.drop_preview` intact while collapsing so the preview stays crisp during the morph back!
                         self.close(false);
-                        self.st.drop_preview = None;
                     }
                 }
             }
@@ -2776,9 +2760,7 @@ impl App {
                         format!("{} {phone_name}", tr("Paired with")),
                         Instant::now() + Duration::from_secs(4),
                     ));
-                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
-                    self.later(Tick::DropWave, 16);
                     self.say(
                         &format!("{} {phone_name}", tr("Paired with")),
                         tr("Ready — tap Share on your phone"),
