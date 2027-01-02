@@ -102,7 +102,7 @@ fn islands_row(st: &State, sh: &Shared, ctx: &mut Ctx, order: &[Island], edge: E
     let compact = panel_other_than_activity && ctx.w < 1600.0;
     let mut items = measure_items(compact);
     if !compact && items.iter().any(|i| i.kind == Island::Activity) && items.iter().any(|i| i.kind == Island::Apps) {
-        let n = st.tasks_on(ctx.monitor).len();
+        let n = bar::app_bar_slot_count(st, ctx.monitor);
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + gap).sum();
         let room = ctx.w - MARGIN * 2.0 - others;
         let fit = fit_apps(n, bar::slot(st), bar::apps_fixed(st), room);
@@ -115,7 +115,7 @@ fn islands_row(st: &State, sh: &Shared, ctx: &mut Ctx, order: &[Island], edge: E
     // `Island::Apps` smoothly trims trailing app slots instead of getting evicted!).
     let has_apps = items.iter().any(|i| i.kind == Island::Apps);
     if has_apps {
-        let n = st.tasks_on(ctx.monitor).len();
+        let n = bar::app_bar_slot_count(st, ctx.monitor);
         loop {
             let others: f32 = items
                 .iter()
@@ -184,7 +184,7 @@ fn islands_row(st: &State, sh: &Shared, ctx: &mut Ctx, order: &[Island], edge: E
         if has_apps && !placed.iter().any(|p| p.kind == Island::Apps) {
             let max_left = (ctx.w - MARGIN * 2.0 - s.0 - gap).max(0.0);
             if max_left >= bar::apps_fixed(st) {
-                let n = st.tasks_on(ctx.monitor).len();
+                let n = bar::app_bar_slot_count(st, ctx.monitor);
                 ctx.apps = fit_apps(n, bar::slot(st), bar::apps_fixed(st), max_left);
                 let apps_w = bar::size(st, sh, *ctx, Island::Apps).0;
                 for it in items.iter_mut().filter(|it| it.kind == Island::Apps) {

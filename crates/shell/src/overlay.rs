@@ -450,7 +450,7 @@ impl Overlay {
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<bool> {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
-        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+        let (mut panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let want_toast = st.standalone_toast().is_some() && shown.toast_monitor.unwrap_or(st.main) == self.m.id;
         let bar_has_morphed = self.bar.iter().any(|(_, s)| !matches!(s.what, What::Island(_)));
         // Skip Direct2D/WARP rasterization while this screen is completely hidden (`Side::Gone`)
@@ -485,6 +485,13 @@ impl Overlay {
         } else {
             layout::islands(st, &sh, &mut self.ctx, grown)
         };
+        // Never open or keep an empty `...` overflow apps square (e.g. when closing a Live Activity
+        // panel gave `Island::Apps` back all its width on this frame).
+        if matches!(panel.as_ref().map(|p| &p.what), Some(What::Widget(Island::Apps)))
+            && views::bar::partition_app_entries(st, self.ctx.monitor, self.ctx.apps).1.is_empty()
+        {
+            panel = None;
+        }
         let bar_dirty = if skip_bar {
             0
         } else if self.side == Side::Here {

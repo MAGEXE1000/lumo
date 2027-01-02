@@ -740,6 +740,15 @@ impl App {
                 Err(_) => failed = true,
             }
         }
+        // Clear stale `What::Widget(Island::Apps)` if its overflow list emptied after layout settled
+        // (e.g. clicking `...` while a Live Activity panel was open collapsed that panel and reclaimed room).
+        if let Some(p) = self.shown.panel.as_ref().filter(|p| p.what == What::Widget(Island::Apps)) {
+            if let Some(s) = self.screens.iter().find(|s| s.m.id == p.monitor) {
+                if crate::views::bar::partition_app_entries(&self.st, s.ctx.monitor, s.ctx.apps).1.is_empty() {
+                    self.shown.panel = None;
+                }
+            }
+        }
         self.st.look_dir = 0;
         self.st.switch_dir = 0;
         self.st.page_swipe_dir = 0;
@@ -2006,12 +2015,12 @@ impl App {
             Msg::Fetched(v) => {
                 if st.update.busy() {
                     st.update.stage = Stage::Fetching(v);
-                    self.dirty |= topic::UPDATE;
+                    self.dirty |= topic::UPDATE | topic::PILL;
                 }
             }
             Msg::Updated(Ok(())) => {
                 st.update.stage = Stage::Ready;
-                self.dirty |= topic::UPDATE;
+                self.dirty |= topic::UPDATE | topic::PILL;
                 self.keep_timer();
                 self.quit();
             }
@@ -2020,7 +2029,7 @@ impl App {
                     self.say(tr("That did not work"), &e);
                 }
                 self.st.update.stage = Stage::Failed(e);
-                self.dirty |= topic::UPDATE;
+                self.dirty |= topic::UPDATE | topic::PILL;
             }
             Msg::Agents(now) => {
                 if now != st.agents {

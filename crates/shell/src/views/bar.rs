@@ -117,8 +117,11 @@ pub fn draw(ui: &mut Ui, i: Island) {
         let s = ui.spot(a, &whole.0, rad, whole.1);
         s.alt = Act::Open(What::Menu(Menu::Bar));
         s.detail = detail(st, i);
-        // Expanded Toast, Code & Undo pills carry their own action buttons; suppress outer capsule hover overlay.
-        if i == Island::Pill && matches!(st.pill(), Pill::Toast | Pill::Code | Pill::Undo) {
+        // Expanded Toast, Code, Undo & idle Update pills carry their own action buttons; suppress outer capsule hover overlay.
+        if i == Island::Pill
+            && (matches!(st.pill(), Pill::Toast | Pill::Code | Pill::Undo)
+                || (st.pill() == Pill::Update && !st.update.busy()))
+        {
             s.glow = None;
         }
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
@@ -201,8 +204,12 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Update => {
-                let ver = st.update.newer().map(|r| r.version.to_string()).unwrap_or_default();
-                (tr("Update {}").replace("{}", &ver), Act::Open(What::Update))
+                if st.update.busy() {
+                    (tr("Fetching the new version").into(), Act::Open(What::Update))
+                } else {
+                    let ver = st.update.newer().map(|r| r.version.to_string()).unwrap_or_default();
+                    (tr("Update {}").replace("{}", &ver), Act::Open(What::Update))
+                }
             }
             Pill::Call => {
                 let call = st.active_call()?;
@@ -882,182 +889,153 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     };
     let active_tile = if c.dark { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.075) };
     let tasks = st.tasks_on(ctx.monitor);
-    // Partition tasks into top-level bar slots: BarGroup 2×2 folder tiles (or expanded inline members)
-    // + loose ungrouped apps, preserving order.
-    let mut emitted_groups: Vec<&str> = Vec::new();
-    let mut slots_drawn = 0usize;
-    let mut any_overflow = false;
-    let mut overflow_alert = false;
+    let (visible, overflow) = partition_app_entries(st, ctx.monitor, ctx.apps);
+    let any_overflow = !overflow.is_empty();
+    let overflow_alert = overflow.iter().any(|e| match e {
+        AppBarEntry::App(t) => st.alert(t),
+        AppBarEntry::Group { alert, .. } => *alert,
+    });
 
-    for t in &tasks {
-        if let Some(grp) = st.cfg.bar.group_for_app(&t.id) {
-            if emitted_groups.contains(&grp.id.as_str()) {
-                continue;
-            }
-            emitted_groups.push(grp.id.as_str());
-            let expanded = st.cfg.bar.group_open == lumo_core::config::GroupOpen::Inline
-                && st.expanded_bar_group.as_deref() == Some(grp.id.as_str());
-
-            if expanded {
-                // Smooth inline unfolded group capsule inside `Island::Apps`.
-                let members: Vec<String> = grp.apps.clone();
-                if slots_drawn + members.len() > ctx.apps {
-                    any_overflow = true;
-                    continue;
-                }
-                let grp_w = (members.len() as f32 * a_slot) + 28.0;
-                let gid_outer = grp.id.clone();
-                let gname = if grp.name.trim().is_empty() { tr("Group").to_string() } else { grp.name.clone() };
-                f.add(grp_w, |ui, r| {
-                    let cap = r.center(grp_w - 4.0, hit_h);
-                    ui.p.fill(cap, hit_r + 2.0, c.card);
-                    ui.p.stroke(cap, hit_r + 2.0, 1.0, c.accent.alpha(0.45));
-                    let mut inner = cap.inset(4.0, 0.0);
-                    let fold_r = inner.cut_left(22.0).center(20.0, 20.0);
-                    ui.p.icon(g::LEFT, fold_r, 12.5, c.dim);
-                    ui.spot(fold_r, &gname, 10.0, Act::BarGroupOpen(gid_outer.clone())).tip = Some(gname.clone());
-                    for app_id in &members {
-                        let cell = inner.cut_left(a_slot);
-                        let aname = st.app_name(app_id);
-                        let m_task = tasks.iter().find(|x| x.id == *app_id);
-                        let on = m_task.is_some_and(|x| x.windows.contains(&st.active));
-                        if on {
-                            ui.p.fill(cell.inset(2.0, 3.0), hit_r - 1.0, active_tile);
+    for entry in visible {
+        match entry {
+            AppBarEntry::Group { id: gid, name: gname, members, expanded, any_active, any_running, .. } => {
+                if expanded {
+                    // Smooth inline unfolded group capsule inside `Island::Apps`.
+                    let grp_w = (members.len() as f32 * a_slot) + 28.0;
+                    let gid_outer = gid.clone();
+                    f.add(grp_w, |ui, r| {
+                        let cap = r.center(grp_w - 4.0, hit_h);
+                        ui.p.fill(cap, hit_r + 2.0, c.card);
+                        ui.p.stroke(cap, hit_r + 2.0, 1.0, c.accent.alpha(0.45));
+                        let mut inner = cap.inset(4.0, 0.0);
+                        let fold_r = inner.cut_left(22.0).center(20.0, 20.0);
+                        ui.p.icon(g::LEFT, fold_r, 12.5, c.dim);
+                        ui.spot(fold_r, &gname, 10.0, Act::BarGroupOpen(gid_outer.clone())).tip = Some(gname.clone());
+                        for app_id in &members {
+                            let cell = inner.cut_left(a_slot);
+                            let aname = st.app_name(app_id);
+                            let m_task = tasks.iter().find(|x| x.id == *app_id);
+                            let on = m_task.is_some_and(|x| x.windows.contains(&st.active));
+                            if on {
+                                ui.p.fill(cell.inset(2.0, 3.0), hit_r - 1.0, active_tile);
+                            }
+                            let s = ui.spot(cell, &aname, hit_r - 1.0, Act::App(app_id.clone()));
+                            s.alt = Act::Open(What::Menu(Menu::App(app_id.clone())));
+                            s.tip = Some(aname.clone());
+                            s.drag = Some(app_id.clone());
+                            s.pic = s.drag.clone();
+                            let ir = rect(cell.cx() - icon / 2.0, cell.cy() - icon / 2.0 - 1.5, icon, icon);
+                            let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
+                            let draw = match ui.st.icon(key) {
+                                Some(b) => Drawn::Icon(b, 1.0),
+                                None => Drawn::Letter(aname),
+                            };
+                            ui.out.sprites.push(Sprite { key: app_id.clone(), r: ir, draw, magnify: true, delay_ms: 0 });
                         }
-                        let s = ui.spot(cell, &aname, hit_r - 1.0, Act::App(app_id.clone()));
-                        s.alt = Act::Open(What::Menu(Menu::App(app_id.clone())));
-                        s.tip = Some(aname.clone());
-                        s.drag = Some(app_id.clone());
-                        s.pic = s.drag.clone();
-                        let ir = rect(cell.cx() - icon / 2.0, cell.cy() - icon / 2.0 - 1.5, icon, icon);
-                        let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
-                        let draw = match ui.st.icon(key) {
-                            Some(b) => Drawn::Icon(b, 1.0),
-                            None => Drawn::Letter(aname),
-                        };
-                        ui.out.sprites.push(Sprite { key: app_id.clone(), r: ir, draw, magnify: true, delay_ms: 0 });
-                    }
-                });
-                slots_drawn += members.len();
-            } else {
-                if slots_drawn >= ctx.apps {
-                    any_overflow = true;
-                    continue;
+                    });
+                } else {
+                    let member_ids: Vec<String> = members.iter().take(4).cloned().collect();
+                    let drop_here = st.group_drop_target.as_deref().is_some_and(|tgt| tgt == gid || members.iter().any(|id| id == tgt));
+                    f.add(a_slot, |ui, r| {
+                        let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
+                        let box_s = (icon + 5.0).clamp(24.0, hit_h - 6.0);
+                        let box_r = rect(r.cx() - box_s / 2.0, r.cy() - box_s / 2.0 - 1.0, box_s, box_s);
+                        st.group_icon_rects.borrow_mut().insert(gid.clone(), box_r);
+                        ui.p.fill(box_r, 8.0, if any_active { active_tile } else { c.well });
+                        ui.p.stroke(
+                            box_r,
+                            8.0,
+                            if drop_here { 1.5 } else { 1.0 },
+                            if drop_here { c.accent } else { c.line },
+                        );
+                        // Crisp 2×2 mini-icon grid inside the folder tile.
+                        let pad = 3.0;
+                        let gap = 2.0;
+                        let mini = ((box_s - pad * 2.0 - gap) / 2.0).max(6.0);
+                        for (idx, mid) in member_ids.iter().enumerate() {
+                            let col = (idx % 2) as f32;
+                            let row = (idx / 2) as f32;
+                            let mr = rect(box_r.x + pad + col * (mini + gap), box_r.y + pad + row * (mini + gap), mini, mini);
+                            let key = st.cfg.bar.icons.get(mid).unwrap_or(mid);
+                            ui.picture(&IconRef::App(key.clone()), mr);
+                        }
+                        let s = ui.spot(hit, &gname, hit_r, Act::BarGroupOpen(gid.clone()));
+                        s.alt = Act::Open(What::Menu(Menu::BarGroup(gid.clone())));
+                        s.tip = Some(gname.clone());
+                        s.drag = Some(format!("group:{gid}"));
+                        if any_running {
+                            let w = if any_active { 14.0 } else { 6.0 };
+                            ui.out.sprites.push(Sprite {
+                                key: format!("dot:grp:{gid}"),
+                                r: rect(r.cx() - w / 2.0, r.bottom() - 4.8, w, 2.8),
+                                draw: Drawn::Dot(if any_active { active_dot } else { c.faint }),
+                                magnify: false,
+                                delay_ms: 0,
+                            });
+                        }
+                    });
                 }
-                let gid = grp.id.clone();
-                let gname = if grp.name.trim().is_empty() { tr("Group").to_string() } else { grp.name.clone() };
-                let member_ids: Vec<String> = grp.apps.iter().take(4).cloned().collect();
-                let any_active = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && x.windows.contains(&st.active)));
-                let any_running = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && !x.windows.is_empty()));
-                let drop_here = st.group_drop_target.as_deref().is_some_and(|tgt| tgt == grp.id || grp.apps.iter().any(|id| id == tgt));
+            }
+            AppBarEntry::App(t) => {
                 f.add(a_slot, |ui, r| {
+                    let name = st.app_name(&t.id);
+                    let on = t.windows.contains(&st.active);
+                    let alert = st.alert(&t);
+                    let drop_here = st.group_drop_target.as_deref() == Some(t.id.as_str());
+                    let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
                     let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
-                    let box_s = (icon + 5.0).clamp(24.0, hit_h - 6.0);
-                    let box_r = rect(r.cx() - box_s / 2.0, r.cy() - box_s / 2.0 - 1.0, box_s, box_s);
-                    st.group_icon_rects.borrow_mut().insert(gid.clone(), box_r);
-                    ui.p.fill(box_r, 8.0, if any_active { active_tile } else { c.well });
-                    ui.p.stroke(
-                        box_r,
-                        8.0,
-                        if drop_here { 1.5 } else { 1.0 },
-                        if drop_here { c.accent } else { c.line },
-                    );
-                    // Crisp 2×2 mini-icon grid inside the folder tile.
-                    let pad = 3.0;
-                    let gap = 2.0;
-                    let mini = ((box_s - pad * 2.0 - gap) / 2.0).max(6.0);
-                    for (idx, mid) in member_ids.iter().enumerate() {
-                        let col = (idx % 2) as f32;
-                        let row = (idx / 2) as f32;
-                        let mr = rect(box_r.x + pad + col * (mini + gap), box_r.y + pad + row * (mini + gap), mini, mini);
-                        let key = st.cfg.bar.icons.get(mid).unwrap_or(mid);
-                        ui.picture(&IconRef::App(key.clone()), mr);
+                    let dom_col = (c.color_theme != lumo_core::color::ColorTheme::Monochrome)
+                        .then(|| st.icon_color_for_app(&t.id))
+                        .flatten();
+                    if drop_here {
+                        ui.p.fill(hit, hit_r, c.accent.alpha(if c.dark { 0.20 } else { 0.14 }));
+                        ui.p.stroke(hit, hit_r, 1.5, c.accent);
+                    } else if on {
+                        let tile_col = dom_col.map_or(active_tile, |col| col.alpha(if c.dark { 0.22 } else { 0.14 }));
+                        ui.p.fill(hit, hit_r, tile_col);
                     }
-                    let s = ui.spot(hit, &gname, hit_r, Act::BarGroupOpen(gid.clone()));
-                    s.alt = Act::Open(What::Menu(Menu::BarGroup(gid.clone())));
-                    s.tip = Some(gname.clone());
-                    s.drag = Some(format!("group:{gid}"));
-                    if any_running {
-                        let w = if any_active { 14.0 } else { 6.0 };
+                    let s = ui.spot(hit, &format!("{name}{open}"), hit_r, Act::App(t.id.clone()));
+                    s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
+                    s.tip = Some(name.clone());
+                    s.drag = Some(t.id.clone());
+                    s.pic = s.drag.clone();
+                    let icon_r = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.5, icon, icon);
+                    let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
+                    let draw = match ui.st.icon(key) {
+                        Some(b) => Drawn::Icon(b, 1.0),
+                        None => Drawn::Letter(name),
+                    };
+                    ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon_r, draw, magnify: true, delay_ms: 0 });
+                    if !t.windows.is_empty() {
+                        let w = if on {
+                            15.0
+                        } else if t.windows.len() > 1 {
+                            7.0
+                        } else {
+                            4.0
+                        };
+                        let col = if alert {
+                            c.warn
+                        } else if on {
+                            if st.cfg.bar.indicator == Indicator::Accent {
+                                dom_col.unwrap_or(active_dot)
+                            } else {
+                                active_dot
+                            }
+                        } else {
+                            c.faint
+                        };
                         ui.out.sprites.push(Sprite {
-                            key: format!("dot:grp:{gid}"),
+                            key: format!("dot:{}", t.id),
                             r: rect(r.cx() - w / 2.0, r.bottom() - 4.8, w, 2.8),
-                            draw: Drawn::Dot(if any_active { active_dot } else { c.faint }),
+                            draw: Drawn::Dot(col),
                             magnify: false,
                             delay_ms: 0,
                         });
                     }
                 });
-                slots_drawn += 1;
             }
-            continue;
         }
-
-        if slots_drawn >= ctx.apps {
-            any_overflow = true;
-            if st.alert(t) {
-                overflow_alert = true;
-            }
-            continue;
-        }
-        slots_drawn += 1;
-        f.add(a_slot, |ui, r| {
-            let name = st.app_name(&t.id);
-            let on = t.windows.contains(&st.active);
-            let alert = st.alert(t);
-            let drop_here = st.group_drop_target.as_deref() == Some(t.id.as_str());
-            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
-            let hit = r.center((a_slot - 2.0).max(28.0), hit_h);
-            let dom_col = (c.color_theme != lumo_core::color::ColorTheme::Monochrome)
-                .then(|| st.icon_color_for_app(&t.id))
-                .flatten();
-            if drop_here {
-                ui.p.fill(hit, hit_r, c.accent.alpha(if c.dark { 0.20 } else { 0.14 }));
-                ui.p.stroke(hit, hit_r, 1.5, c.accent);
-            } else if on {
-                let tile_col = dom_col.map_or(active_tile, |col| col.alpha(if c.dark { 0.22 } else { 0.14 }));
-                ui.p.fill(hit, hit_r, tile_col);
-            }
-            let s = ui.spot(hit, &format!("{name}{open}"), hit_r, Act::App(t.id.clone()));
-            s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
-            s.drag = Some(t.id.clone());
-            s.pic = s.drag.clone();
-            let icon_r = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.5, icon, icon);
-            let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
-            let draw = match ui.st.icon(key) {
-                Some(b) => Drawn::Icon(b, 1.0),
-                None => Drawn::Letter(name),
-            };
-            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon_r, draw, magnify: true, delay_ms: 0 });
-            if !t.windows.is_empty() {
-                let w = if on {
-                    15.0
-                } else if t.windows.len() > 1 {
-                    7.0
-                } else {
-                    4.0
-                };
-                let col = if alert {
-                    c.warn
-                } else if on {
-                    if st.cfg.bar.indicator == Indicator::Accent {
-                        dom_col.unwrap_or(active_dot)
-                    } else {
-                        active_dot
-                    }
-                } else {
-                    c.faint
-                };
-                ui.out.sprites.push(Sprite {
-                    key: format!("dot:{}", t.id),
-                    r: rect(r.cx() - w / 2.0, r.bottom() - 4.8, w, 2.8),
-                    draw: Drawn::Dot(col),
-                    magnify: false,
-                    delay_ms: 0,
-                });
-            }
-        });
     }
     if any_overflow {
         f.add(a_slot, |ui, r| {
@@ -1066,6 +1044,87 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         });
     }
     f.gap(6.0);
+}
+
+/// Top-level taskbar entry shared by `bar::apps`, `layout::islands`, and `widgets::draw(Island::Apps)`
+/// so visible and overflow (`...`) counts can never drift apart.
+#[derive(Clone, Debug)]
+pub enum AppBarEntry {
+    App(lumo_core::tasks::Task),
+    Group {
+        id: String,
+        name: String,
+        members: Vec<String>,
+        expanded: bool,
+        any_active: bool,
+        any_running: bool,
+        alert: bool,
+    },
+}
+
+fn collect_app_entries(st: &State, monitor: isize) -> Vec<AppBarEntry> {
+    let tasks = st.tasks_on(monitor);
+    let mut emitted_groups: Vec<&str> = Vec::new();
+    let mut entries = Vec::with_capacity(tasks.len());
+    for t in &tasks {
+        if let Some(grp) = st.cfg.bar.group_for_app(&t.id) {
+            if emitted_groups.contains(&grp.id.as_str()) {
+                continue;
+            }
+            emitted_groups.push(grp.id.as_str());
+            let expanded = st.cfg.bar.group_open == lumo_core::config::GroupOpen::Inline
+                && st.expanded_bar_group.as_deref() == Some(grp.id.as_str());
+            let any_active = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && x.windows.contains(&st.active)));
+            let any_running = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && !x.windows.is_empty()));
+            let alert = grp.apps.iter().any(|id| tasks.iter().any(|x| x.id == *id && st.alert(x)));
+            let name = if grp.name.trim().is_empty() { tr("Group").to_string() } else { grp.name.clone() };
+            entries.push(AppBarEntry::Group {
+                id: grp.id.clone(),
+                name,
+                members: grp.apps.clone(),
+                expanded,
+                any_active,
+                any_running,
+                alert,
+            });
+        } else {
+            entries.push(AppBarEntry::App(t.clone()));
+        }
+    }
+    entries
+}
+
+/// Exact number of top-level icon slots occupied by `Island::Apps` (collapsed group = 1,
+/// inline-expanded group = `members.len()`, ungrouped app = 1).
+pub fn app_bar_slot_count(st: &State, monitor: isize) -> usize {
+    collect_app_entries(st, monitor)
+        .into_iter()
+        .map(|e| match e {
+            AppBarEntry::Group { expanded: true, members, .. } => members.len(),
+            AppBarEntry::Group { .. } | AppBarEntry::App(_) => 1,
+        })
+        .sum()
+}
+
+/// Partition taskbar entries into `(visible, overflow)` using the exact same slot budget
+/// everywhere (`bar::apps`, `widgets::size/draw`, `overlay::refresh`, `app::refresh`).
+pub fn partition_app_entries(st: &State, monitor: isize, max_slots: usize) -> (Vec<AppBarEntry>, Vec<AppBarEntry>) {
+    let mut visible = Vec::new();
+    let mut overflow = Vec::new();
+    let mut slots_drawn = 0usize;
+    for entry in collect_app_entries(st, monitor) {
+        let cost = match &entry {
+            AppBarEntry::Group { expanded: true, members, .. } => members.len(),
+            AppBarEntry::Group { .. } | AppBarEntry::App(_) => 1,
+        };
+        if slots_drawn + cost <= max_slots {
+            slots_drawn += cost;
+            visible.push(entry);
+        } else {
+            overflow.push(entry);
+        }
+    }
+    (visible, overflow)
 }
 
 /// What an agent is up to.
@@ -1570,32 +1629,64 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(15.0);
         }
         Pill::Update => {
-            let Some(rel) = st.update.newer() else { return };
-            let ver = format!("v{}", rel.version);
-            let lbl = tr("Update {}").replace("{}", &ver);
-            let act_lbl = tr("Update");
-            let act_w = (f.sh.measure(act_lbl, 12.0, 700, None).0.ceil() + 22.0).max(66.0);
-            let btn_h = (f.h - 14.0).clamp(24.0, 28.0);
-            let close_s = (f.h - 16.0).clamp(22.0, 26.0);
-            f.gap(12.0);
-            f.icon(g::CLOUD_DOWNLOAD, 17.5, c.accent);
-            f.gap(8.0);
-            f.text(&lbl, 13.0, 700, c.text);
-            f.gap(10.0);
-            f.add(act_w, |ui, r| {
-                let b = r.center(act_w, btn_h);
-                ui.p.fill(b, btn_h / 2.0, c.accent);
-                ui.center(act_lbl, b, 12.0, 700, c.on_accent);
-                ui.spot(b, act_lbl, btn_h / 2.0, Act::Update).tip = Some(tr("Update now").into());
-            });
-            f.gap(6.0);
-            f.add(close_s, |ui, r| {
-                let b = r.center(close_s, close_s);
-                ui.p.circle(b.cx(), b.cy(), close_s / 2.0, c.track);
-                ui.p.icon(g::CLOSE, b, 12.0, c.dim);
-                ui.spot(b, tr("Dismiss"), close_s / 2.0, Act::UpdateDismiss).tip = Some(tr("Dismiss").into());
-            });
-            f.gap(8.0);
+            match st.update.stage {
+                Stage::Fetching(v) => {
+                    let frac = v.clamp(0.0, 1.0);
+                    let pct = percent(frac);
+                    f.gap(13.0);
+                    f.icon(g::CLOUD_DOWNLOAD, 17.0, c.accent);
+                    f.gap(8.0);
+                    f.text(tr("Update"), 12.8, 700, c.text);
+                    f.gap(10.0);
+                    f.add(108.0, |ui, r| {
+                        let wr = rect(r.x, r.cy() - 7.0, r.w, 14.0);
+                        ui.wavy_progress("pill:update:wave", wr, frac, c.accent, c.track, true);
+                    });
+                    f.gap(9.0);
+                    f.sized(&pct, "100%", 12.5, 700, c.text);
+                    f.gap(14.0);
+                }
+                Stage::Ready => {
+                    f.gap(13.0);
+                    f.icon(g::CHECK, 17.0, c.good);
+                    f.gap(8.0);
+                    f.text(tr("Starting it"), 12.8, 700, c.text);
+                    f.gap(10.0);
+                    f.add(76.0, |ui, r| {
+                        let wr = rect(r.x, r.cy() - 7.0, r.w, 14.0);
+                        ui.wavy_progress("pill:update:ready", wr, -1.0, c.good, c.track, true);
+                    });
+                    f.gap(14.0);
+                }
+                _ => {
+                    let Some(rel) = st.update.newer() else { return };
+                    let ver = format!("v{}", rel.version);
+                    let lbl = tr("Update {}").replace("{}", &ver);
+                    let act_lbl = tr("Update");
+                    let act_w = (f.sh.measure(act_lbl, 12.0, 700, None).0.ceil() + 22.0).max(66.0);
+                    let btn_h = (f.h - 14.0).clamp(24.0, 28.0);
+                    let close_s = (f.h - 16.0).clamp(22.0, 26.0);
+                    f.gap(12.0);
+                    f.icon(g::CLOUD_DOWNLOAD, 17.5, c.accent);
+                    f.gap(8.0);
+                    f.text(&lbl, 13.0, 700, c.text);
+                    f.gap(10.0);
+                    f.add(act_w, |ui, r| {
+                        let b = r.center(act_w, btn_h);
+                        ui.p.fill(b, btn_h / 2.0, c.accent);
+                        ui.center(act_lbl, b, 12.0, 700, c.on_accent);
+                        ui.spot(b, act_lbl, btn_h / 2.0, Act::Update).tip = Some(tr("Update now").into());
+                    });
+                    f.gap(6.0);
+                    f.add(close_s, |ui, r| {
+                        let b = r.center(close_s, close_s);
+                        ui.p.circle(b.cx(), b.cy(), close_s / 2.0, c.track);
+                        ui.p.icon(g::CLOSE, b, 12.0, c.dim);
+                        ui.spot(b, tr("Dismiss"), close_s / 2.0, Act::UpdateDismiss).tip = Some(tr("Dismiss").into());
+                    });
+                    f.gap(8.0);
+                }
+            }
         }
         Pill::Next(start, title) => {
             let min = (start - st.now + 59) / 60;
@@ -2109,5 +2200,33 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn overflow_partition_counts_groups_and_apps_consistently() {
+        use super::{app_bar_slot_count, partition_app_entries, AppBarEntry};
+        let mut st = crate::state::State::new(
+            lumo_core::config::Config::default(),
+            lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None },
+        );
+        st.cfg.bar.pins = Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]);
+        st.cfg.bar.bar_groups.push(lumo_core::config::BarGroup {
+            id: "g1".into(),
+            name: "Work".into(),
+            apps: vec!["a".into(), "b".into()],
+        });
+        st.tasks = vec!["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| lumo_core::tasks::Task { id: id.into(), windows: vec![], pinned: true })
+            .collect();
+        // Collapsed group ("a"+"b") = 1 slot + "c" = 1 + "d" = 1 => 3 total slots.
+        assert_eq!(app_bar_slot_count(&st, 0), 3);
+        let (vis, ov) = partition_app_entries(&st, 0, 3);
+        assert_eq!(vis.len(), 3);
+        assert!(ov.is_empty());
+        let (vis2, ov2) = partition_app_entries(&st, 0, 2);
+        assert_eq!(vis2.len(), 2);
+        assert_eq!(ov2.len(), 1);
+        assert!(matches!(&ov2[0], AppBarEntry::App(t) if t.id == "d"));
     }
 }

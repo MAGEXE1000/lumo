@@ -98,10 +98,11 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
     });
 }
 fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
-    let mut told = 0u64;
+    link.send(Msg::Fetched(0.01));
+    let mut told = 1u64;
     let part = |n: usize| {
         let p = (n as u64 * 100 / r.size.max(1)).min(100);
-        if p == 100 || p >= told + 2 {
+        if p == 100 || p > told {
             told = p;
             link.send(Msg::Fetched(p as f32 / 100.0));
         }

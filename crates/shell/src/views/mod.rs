@@ -21,6 +21,7 @@ pub mod uninstall;
 pub mod update;
 pub mod vault;
 pub mod voice;
+pub mod weather_art;
 pub mod welcome;
 pub mod widgets;
 
@@ -303,7 +304,8 @@ pub fn key(st: &State, w: &What) -> Key {
         // Keep `shell` constant so Inspecting -> Plan -> Running -> Done morphs smoothly in place!
         What::Uninstall => ("uninstall".into(), String::new()),
         What::Tasks => ("tasks".into(), format!("{:?}", st.tasks_mgr.tab)),
-        What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
+        // Keep `shell` constant so Available -> Fetching -> Ready -> Failed morphs smoothly in place!
+        What::Update => ("update".into(), String::new()),
         What::Changelog => ("changelog".into(), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}:{}", st.draft(Field::SettingsSearch).trim().to_lowercase())),
         w => (format!("{w:?}"), String::new()),

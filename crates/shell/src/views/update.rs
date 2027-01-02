@@ -10,7 +10,7 @@ use lumo_core::{rect, Rect};
 const W: f32 = 440.0;
 const PAD: f32 = 22.0;
 const HEAD: f32 = 46.0;
-const FOOT: f32 = 38.0;
+const FOOT: f32 = 44.0;
 /// The notes scroll when there are more than fit in here.
 const NOTES: f32 = 280.0;
 
@@ -49,6 +49,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx) -> (f32, f32) {
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let u = &st.update;
+    ui.out.entrance = Some(Entrance::card(0));
     let mut a = ui.p.area().inset(PAD, PAD);
     a.h += 4.0;
     let mut head = a.cut_top(HEAD);
@@ -88,16 +89,22 @@ pub fn draw(ui: &mut Ui) {
         }
     }
     let part = match u.stage {
-        Stage::Looking => Some((-1.0, tr("Looking for a new version…"), true)),
-        Stage::Fetching(v) => Some((v, tr("Fetching the new version"), true)),
-        Stage::Ready => Some((-1.0, tr("Starting it"), true)),
+        Stage::Looking => Some((-1.0, tr("Looking for a new version…"), true, c.accent)),
+        Stage::Fetching(v) => Some((v, tr("Fetching the new version"), true, c.accent)),
+        Stage::Ready => Some((-1.0, tr("Starting it"), true, c.good)),
         _ => None,
     };
-    if let Some((v, label, moving)) = part {
+    if let Some((v, label, moving, col)) = part {
         let mut r = foot;
-        ui.text(label, r.cut_top(18.0), 12.5, 600, c.text);
-        let wave_r = rect(r.x, r.y + 3.0, r.w, 16.0);
-        ui.wavy_progress("update:fetch:wave", wave_r, v, c.accent, c.track, moving);
+        let mut top = r.cut_top(20.0);
+        if v >= 0.0 {
+            let pct = super::bar::percent(v.clamp(0.0, 1.0));
+            let pw = ui.p.measure(&pct, 12.5, 700) + 4.0;
+            ui.right(&pct, top.cut_right(pw), 12.5, 700, c.text);
+        }
+        ui.text(label, top, 12.5, 600, c.text);
+        let wave_r = rect(r.x, r.y + 4.0, r.w, 16.0);
+        ui.wavy_progress("update:fetch:wave", wave_r, v, col, c.track, moving);
         ui.spot(foot, label, 12.0, Act::None).glow = None;
         return;
     }

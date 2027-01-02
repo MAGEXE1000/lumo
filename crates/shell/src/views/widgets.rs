@@ -56,7 +56,7 @@ fn memory_body_height(st: &State) -> f32 {
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
-        What::Weather => (424.0, if st.weather_menu { 476.0 } else { 434.0 }),
+        What::Weather => (424.0, if st.weather_menu { 484.0 } else { 442.0 }),
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
             let cols = n.min(4) as f32;
@@ -77,8 +77,12 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
             Island::Apps => {
-                let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
-                (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
+                let n = partition_app_entries(st, ctx.monitor, ctx.apps).1.len();
+                if n == 0 {
+                    (0.0, 0.0)
+                } else {
+                    (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
+                }
             }
             _ => (300.0, 200.0),
         },
@@ -234,18 +238,46 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.out.body = Some((a, st.wallpapers.len().div_ceil(3) as f32 * 88.0));
         }
         Island::Apps => {
-            let tasks = st.tasks_on(ui.ctx.monitor);
-            let rest = &tasks[ui.ctx.apps.min(tasks.len())..];
-            for (n, t) in rest.iter().enumerate() {
+            let rest = partition_app_entries(st, ui.ctx.monitor, ui.ctx.apps).1;
+            if rest.is_empty() {
+                return;
+            }
+            for (n, entry) in rest.iter().enumerate() {
                 let r = rect(12.0 + (n % 5) as f32 * 84.0, 12.0 + (n / 5) as f32 * 86.0, 84.0, 86.0).inset(2.0, 2.0);
-                let name = st.app_name(&t.id);
-                let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
-                s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-                ui.picture(&IconRef::App(t.id.clone()), rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
-                ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
-                if !t.windows.is_empty() {
-                    let col = if st.alert(t) { c.warn } else { c.accent };
-                    ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
+                match entry {
+                    AppBarEntry::App(t) => {
+                        let name = st.app_name(&t.id);
+                        let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
+                        s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
+                        let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
+                        ui.picture(&IconRef::App(key.clone()), rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
+                        ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 500, c.text);
+                        if !t.windows.is_empty() {
+                            let col = if st.alert(t) { c.warn } else { c.accent };
+                            ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
+                        }
+                    }
+                    AppBarEntry::Group { id, name, members, any_active, any_running, alert, .. } => {
+                        let s = ui.spot(r, name, 14.0, Act::BarGroupOpen(id.clone()));
+                        s.alt = Act::Open(What::Menu(Menu::BarGroup(id.clone())));
+                        let box_r = rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0);
+                        ui.p.fill(box_r, 9.0, if *any_active { c.accent.alpha(0.18) } else { c.well });
+                        ui.p.stroke(box_r, 9.0, 1.0, c.line);
+                        let (pad, gap): (f32, f32) = (4.0, 2.0);
+                        let mini = ((36.0 - pad * 2.0 - gap) / 2.0).max(6.0);
+                        for (idx, mid) in members.iter().take(4).enumerate() {
+                            let col = (idx % 2) as f32;
+                            let row = (idx / 2) as f32;
+                            let mr = rect(box_r.x + pad + col * (mini + gap), box_r.y + pad + row * (mini + gap), mini, mini);
+                            let key = st.cfg.bar.icons.get(mid).unwrap_or(mid);
+                            ui.picture(&IconRef::App(key.clone()), mr);
+                        }
+                        ui.center(name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 500, c.text);
+                        if *any_running {
+                            let col = if *alert { c.warn } else if *any_active { c.accent } else { c.faint };
+                            ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
+                        }
+                    }
                 }
             }
         }
@@ -310,245 +342,7 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
     }
 }
 
-fn draw_crescent_moon(p: &lumo_compose::Painter, cx: f32, cy: f32, r_outer: f32, col: lumo_core::color::Color) {
-    // True transparent geometric crescent via outer arc + concave inner arc (NEVER an opaque dark cutout circle!).
-    let r_inner = r_outer * 0.80;
-    let ox = cx + r_outer * 0.42;
-    let oy = cy - r_outer * 0.24;
-    // Exact circle-circle intersection points so tips meet in razor-sharp cusps.
-    let dx = ox - cx;
-    let dy = oy - cy;
-    let d = (dx * dx + dy * dy).sqrt().max(1e-4);
-    let base_ang = dy.atan2(dx);
-    let cos_a = ((r_outer * r_outer + d * d - r_inner * r_inner) / (2.0 * r_outer * d)).clamp(-0.99, 0.99);
-    let a = cos_a.acos();
-    let cos_b = ((r_inner * r_inner + d * d - r_outer * r_outer) / (2.0 * r_inner * d)).clamp(-0.99, 0.99);
-    let b = cos_b.acos();
-
-    let outer_start = base_ang + a;
-    let outer_end = base_ang + std::f32::consts::TAU - a;
-    let inner_start = (base_ang + std::f32::consts::PI) - b;
-    let inner_end = (base_ang + std::f32::consts::PI) + b;
-
-    const N: usize = 24;
-    let mut pts = Vec::with_capacity(N * 2 + 2);
-    for i in 0..=N {
-        let t = i as f32 / N as f32;
-        let ang = outer_start + (outer_end - outer_start) * t;
-        pts.push((cx + r_outer * ang.cos(), cy + r_outer * ang.sin()));
-    }
-    for i in 0..=N {
-        let t = i as f32 / N as f32;
-        let ang = inner_end + (inner_start - inner_end) * t;
-        pts.push((ox + r_inner * ang.cos(), oy + r_inner * ang.sin()));
-    }
-    p.polygon(&pts, col);
-}
-
-/// Custom layered vector weather illustration (true geometric crescent moon, sun corona, clouds, raindrops, lightning, snow).
-pub fn draw_weather_art_themed(p: &lumo_compose::Painter, r: Rect, sky: lumo_core::feeds::Sky, day: bool, phase: f32, dark: bool) {
-    use lumo_core::color::rgb;
-    use lumo_core::feeds::Sky::*;
-    let s = r.w.min(r.h);
-    let (cx, cy) = (r.cx(), r.cy());
-    let drift_f = (phase * 0.72).sin() * (s * 0.028);
-    let drift_b = (phase * 0.54 + 1.1).sin() * (s * 0.036);
-    let draw_cloud = |cx: f32, cy: f32, sc: f32, top: lumo_core::color::Color, bot: lumo_core::color::Color| {
-        let base_w = sc * 0.86;
-        let base_h = sc * 0.34;
-        let br = rect(cx - base_w * 0.5, cy - base_h * 0.15, base_w, base_h);
-        p.circle(cx - base_w * 0.22, cy - base_h * 0.12, base_h * 0.58, top);
-        p.circle(cx + base_w * 0.04, cy - base_h * 0.38, base_h * 0.72, top);
-        p.circle(cx + base_w * 0.27, cy - base_h * 0.06, base_h * 0.46, top.mix(bot, 0.35));
-        p.fill_gradient(br, base_h * 0.5, &[(0.0, top), (1.0, bot)], false);
-    };
-    let draw_sun = |sx: f32, sy: f32, sr: f32, pulse: f32| {
-        p.circle(sx, sy, sr * (1.52 + pulse * 0.12), rgb(0xFBBF24).alpha(0.14 + pulse * 0.05));
-        p.circle(sx, sy, sr * (1.22 + pulse * 0.06), rgb(0xF59E0B).alpha(0.28 + pulse * 0.06));
-        p.circle(sx, sy, sr, rgb(0xFDE047));
-        p.circle(sx - sr * 0.18, sy - sr * 0.22, sr * 0.65, rgb(0xFEF9C3).alpha(0.45));
-    };
-    let pulse = (phase * 1.6).sin() * 0.5 + 0.5;
-    match sky {
-        Clear => {
-            if day {
-                draw_sun(cx, cy, s * 0.27, pulse);
-            } else {
-                let float_y = (phase * 1.35).sin() * (s * 0.025);
-                let my = cy + float_y;
-                let (halo, moon_col, spark_col) = if dark {
-                    (rgb(0x93C5FD), rgb(0xF1F5F9), rgb(0xF8FAFC))
-                } else {
-                    (rgb(0x6366F1), rgb(0x4338CA), rgb(0x6366F1))
-                };
-                p.circle(cx - s * 0.02, my, s * (0.40 + pulse * 0.04), halo.alpha(0.08 + pulse * 0.03));
-                p.circle(cx - s * 0.02, my, s * (0.31 + pulse * 0.025), halo.alpha(0.14 + pulse * 0.04));
-                draw_crescent_moon(p, cx, my, s * 0.255, moon_col);
-                // Subtle drifting star sparkles beside the crescent
-                for (dx, dy, sr, sp) in [(0.24, -0.22, 0.022, 2.2), (0.31, 0.06, 0.017, 3.1), (-0.28, -0.24, 0.016, 1.7)] {
-                    let tw = ((phase * sp + dx * 19.0).sin() * 0.5 + 0.5).clamp(0.15, 1.0);
-                    p.circle(cx + s * dx, cy + s * dy, (s * sr).max(1.2), spark_col.alpha(0.30 + tw * 0.60));
-                }
-            }
-        }
-        Partly => {
-            if day {
-                draw_sun(cx + s * 0.18, cy - s * 0.16, s * 0.19, pulse);
-            } else {
-                let my = cy - s * 0.16 + (phase * 1.2).sin() * (s * 0.018);
-                let (halo, moon_col) = if dark { (rgb(0x93C5FD), rgb(0xE2E8F0)) } else { (rgb(0x6366F1), rgb(0x4F46E5)) };
-                p.circle(cx + s * 0.18, my, s * 0.22, halo.alpha(0.14));
-                draw_crescent_moon(p, cx + s * 0.18, my, s * 0.16, moon_col);
-            }
-            draw_cloud(cx - s * 0.04 + drift_f, cy + s * 0.09, s * 0.88, rgb(0xF8FAFC), rgb(0xCBD5E1));
-        }
-        Cloudy | Fog => {
-            draw_cloud(cx + s * 0.12 + drift_b, cy - s * 0.10, s * 0.68, rgb(0xCBD5E1), rgb(0x64748B));
-            draw_cloud(cx - s * 0.06 + drift_f, cy + s * 0.06, s * 0.88, rgb(0xE2E8F0), rgb(0x94A3B8));
-        }
-        Rain => {
-            draw_cloud(cx + s * 0.14 + drift_b, cy - s * 0.16, s * 0.62, rgb(0xCBD5E1), rgb(0x64748B));
-            draw_cloud(cx - s * 0.04 + drift_f, cy - s * 0.02, s * 0.86, rgb(0xE2E8F0), rgb(0x94A3B8));
-            for (i, (dx, dy)) in [(-0.22, 0.30), (0.04, 0.36), (0.28, 0.28)].into_iter().enumerate() {
-                let drop_p = if phase == 0.0 { 0.0 } else { (phase * 1.45 + i as f32 * 0.34).fract() };
-                let rx = cx + s * dx - drop_p * s * 0.04;
-                let ry = cy + s * dy + drop_p * s * 0.13;
-                let alpha = if phase == 0.0 { 1.0 } else { (1.0 - drop_p * 0.65).clamp(0.25, 1.0) };
-                let rw = (s * 0.095).max(3.5);
-                let rh = (s * 0.175).max(6.0);
-                p.fill_gradient(rect(rx - rw * 0.5, ry - rh * 0.5, rw, rh), rw * 0.5, &[(0.0, rgb(0x7DD3FC).alpha(alpha)), (1.0, rgb(0x38BDF8).alpha(alpha))], false);
-                p.circle(rx - rw * 0.16, ry - rh * 0.16, rw * 0.18, rgb(0xFFFFFF).alpha(0.65 * alpha));
-            }
-        }
-        Snow => {
-            draw_cloud(cx + drift_f, cy - s * 0.06, s * 0.86, rgb(0xF1F5F9), rgb(0x94A3B8));
-            for (i, (dx, dy)) in [(-0.22, 0.28), (0.02, 0.35), (0.24, 0.26), (-0.08, 0.21)].into_iter().enumerate() {
-                let fall = if phase == 0.0 { 0.0 } else { (phase * 0.55 + i as f32 * 0.27).fract() };
-                let sway = if phase == 0.0 { 0.0 } else { (phase * 2.1 + i as f32 * 1.7).sin() * s * 0.04 };
-                let alpha = if phase == 0.0 { 0.92 } else { (1.0 - fall * 0.55) * 0.92 };
-                p.circle(cx + s * dx + sway, cy + s * dy + fall * s * 0.16, (s * 0.055).max(2.0), rgb(0xFFFFFF).alpha(alpha));
-            }
-        }
-        Storm => {
-            draw_cloud(cx + s * 0.10 + drift_b, cy - s * 0.16, s * 0.62, rgb(0x94A3B8), rgb(0x475569));
-            draw_cloud(cx - s * 0.04 + drift_f, cy - s * 0.02, s * 0.86, rgb(0xCBD5E1), rgb(0x64748B));
-            let flash = if phase == 0.0 { 1.0 } else {
-                let m = (phase * 0.85).fract();
-                if m < 0.10 { 1.0 } else if m < 0.18 { 0.55 } else { 0.85 }
-            };
-            // Crisp zigzag lightning bolt polygon!
-            let bolt = [
-                (cx + s * 0.03, cy + s * 0.12),
-                (cx - s * 0.07, cy + s * 0.29),
-                (cx + s * 0.01, cy + s * 0.29),
-                (cx - s * 0.05, cy + s * 0.45),
-                (cx + s * 0.09, cy + s * 0.24),
-                (cx + s * 0.01, cy + s * 0.24),
-            ];
-            p.polygon(&bolt, rgb(0xFDE047).alpha(flash));
-            p.circle(cx - s * 0.24, cy + s * 0.33, (s * 0.045).max(2.0), rgb(0x38BDF8));
-            p.circle(cx + s * 0.24, cy + s * 0.30, (s * 0.045).max(2.0), rgb(0x38BDF8));
-        }
-    }
-}
-
-/// Atmospheric sky palette matching `sky`, `day`, and active theme (`dark` obsidian vs light porcelain).
-#[allow(clippy::too_many_arguments)]
-pub fn sky_backdrop_themed(
-    p: &mut lumo_compose::Painter,
-    r: Rect,
-    rad: f32,
-    sky: lumo_core::feeds::Sky,
-    day: bool,
-    dark: bool,
-    base: lumo_core::color::Color,
-    phase: f32,
-) {
-    use lumo_core::color::rgb;
-    use lumo_core::feeds::Sky::*;
-    let top_tint = if dark {
-        match (sky, day) {
-            (Clear, true) => rgb(0x1E3A5F),
-            (Clear, false) => rgb(0x1F204D),
-            (Partly, true) => rgb(0x283E58),
-            (Partly, false) => rgb(0x232944),
-            (Cloudy | Fog, _) => rgb(0x2B3748),
-            (Rain, _) => rgb(0x24364A),
-            (Snow, _) => rgb(0x314154),
-            (Storm, _) => rgb(0x2A1F42),
-        }
-    } else {
-        match (sky, day) {
-            (Clear, true) => rgb(0xDBEAFE),
-            (Clear, false) => rgb(0xE0E7FF),
-            (Partly, true) => rgb(0xE0F2FE),
-            (Partly, false) => rgb(0xE2E8F0),
-            (Cloudy | Fog, _) => rgb(0xE2E8F0),
-            (Rain, _) => rgb(0xCFE4F5),
-            (Snow, _) => rgb(0xE8F1FA),
-            (Storm, _) => rgb(0xDDD6FE),
-        }
-    };
-    let mid = top_tint.mix(base, if dark { 0.62 } else { 0.56 });
-    p.fill_gradient(r, rad, &[(0.0, top_tint), (0.52, mid), (1.0, base)], false);
-    if matches!(sky, Storm) && phase > 0.0 {
-        let m = (phase * 0.85).fract();
-        if m < 0.07 {
-            p.fill(r, rad, rgb(0xE0F2FE).alpha((0.07 - m) * if dark { 1.4 } else { 0.9 }));
-        }
-    }
-    p.clip(r);
-    match sky {
-        Rain | Storm => {
-            let streak = (if dark { rgb(0xFFFFFF) } else { rgb(0x334155) }).alpha(if dark { 0.085 } else { 0.07 });
-            for i in 0..16 {
-                let speed = 0.42 + (i % 4) as f32 * 0.09;
-                let fx = (((i * 73) % 100) as f32 / 100.0 - phase * 0.08).rem_euclid(1.0);
-                let fy = (((i * 41) % 100) as f32 / 100.0 + phase * speed).rem_euclid(1.0);
-                let x = r.x + fx * r.w;
-                let y = r.y + fy * r.h - 14.0;
-                p.line((x, y), (x - 6.0, y + 22.0), 1.1, streak);
-            }
-        }
-        Snow => {
-            for i in 0..20 {
-                let speed = 0.09 + (i % 3) as f32 * 0.04;
-                let fx = (((i * 67 + 11) % 98) as f32 / 100.0 + (phase * 0.9 + i as f32).sin() * 0.025).clamp(0.0, 1.0);
-                let fy = (((i * 37 + 5) % 96) as f32 / 100.0 + phase * speed).rem_euclid(1.0);
-                let col = if dark { rgb(0xFFFFFF) } else { rgb(0x64748B) };
-                let flake = col.alpha((if dark { 0.14 } else { 0.11 }) + (i % 3) as f32 * 0.05);
-                p.circle(r.x + fx * r.w, r.y + fy * r.h, if i % 3 == 0 { 2.1 } else { 1.3 }, flake);
-            }
-        }
-        Clear if !day => {
-            let star_base = if dark { rgb(0xE2E8F0) } else { rgb(0x4F46E5) };
-            for i in 0..18 {
-                let fx = ((i * 59 + 17) % 96) as f32 / 100.0;
-                let fy = ((i * 29 + 7) % 62) as f32 / 100.0;
-                let tw = if phase == 0.0 {
-                    if dark { 0.24 } else { 0.14 }
-                } else {
-                    let s = (phase * (1.1 + (i % 5) as f32 * 0.35) + i as f32 * 1.9).sin() * 0.5 + 0.5;
-                    if dark { 0.12 + 0.38 * s } else { 0.08 + 0.22 * s }
-                };
-                p.circle(r.x + fx * r.w, r.y + fy * r.h, if i % 4 == 0 { 1.65 } else { 1.05 }, star_base.alpha(tw));
-            }
-            if phase > 0.0 && dark {
-                let cycle = (phase * 0.22).fract();
-                if cycle < 0.14 {
-                    let t = cycle / 0.14;
-                    let sx = r.x + r.w * (0.18 + t * 0.38);
-                    let sy = r.y + r.h * (0.09 + t * 0.14);
-                    let alpha = (1.0 - (t - 0.35).abs() * 2.2).clamp(0.0, 1.0) * 0.55;
-                    p.line((sx - 28.0, sy - 10.0), (sx, sy), 1.4, rgb(0xF8FAFC).alpha(alpha));
-                    p.circle(sx, sy, 1.8, rgb(0xFFFFFF).alpha(alpha * 1.2));
-                }
-            }
-        }
-        _ => {}
-    }
-    p.unclip();
-}
+pub use super::weather_art::{draw_weather_art_themed, sky_backdrop_themed};
 
 fn weather(ui: &mut Ui, _a: Rect) {
     use lumo_core::color::rgb;
@@ -637,12 +431,12 @@ fn weather(ui: &mut Ui, _a: Rect) {
         a.cut_top(8.0);
     }
 
-    // Hero: huge 54px tabular temp + condition on left, animated custom weather art on right.
-    a.cut_top(6.0);
-    let mut hero = a.cut_top(108.0);
-    let art_r = hero.cut_right(128.0).center(120.0, 104.0);
+    // Hero: huge 54px tabular temp + condition on left, photorealistic volumetric weather art on right.
+    a.cut_top(4.0);
+    let mut hero = a.cut_top(118.0);
+    let art_r = hero.cut_right(156.0).center(150.0, 114.0);
     draw_weather_art_themed(ui.p, art_r, w.sky, w.day, phase, dark);
-    hero.cut_right(8.0);
+    hero.cut_right(6.0);
     let temp_str = degrees(st, w.temp);
     ui.enter_heading("weather:hdr:temp", &temp_str, hero.cut_top(64.0), 54.0, 700, c.text, lumo_compose::Align::Left);
     hero.cut_top(2.0);
@@ -681,18 +475,13 @@ fn weather(ui: &mut Ui, _a: Rect) {
     let cols = fcard.inset(10.0, 12.0).columns(4, 6.0);
     let day_labels = [tr("Today"), tr("Tomorrow"), tr("In 2 days"), tr("In 3 days")];
     let track_bg = if dark { rgb(0xFFFFFF).alpha(0.09) } else { rgb(0x0F172A).alpha(0.08) };
-    let bar_stops = if dark {
-        [(0.0, rgb(0xFBBF24)), (0.5, rgb(0x34D399)), (1.0, rgb(0x38BDF8))]
-    } else {
-        [(0.0, rgb(0xF59E0B)), (0.5, rgb(0x10B981)), (1.0, rgb(0x0EA5E9))]
-    };
     for (idx, (col, d)) in cols.into_iter().zip(days4.iter()).enumerate() {
         let mut cr = col;
         let lbl = day_labels.get(idx).copied().unwrap_or(tr("Today"));
         ui.center(&super::ai::fit_line(ui, lbl, cr.w, 11.4, if idx == 0 { 700 } else { 500 }), cr.cut_top(18.0), 11.4, if idx == 0 { 700 } else { 500 }, if idx == 0 { c.text } else { c.dim });
         cr.cut_top(4.0);
-        let mini_r = cr.cut_top(38.0).center(42.0, 34.0);
-        draw_weather_art_themed(ui.p, mini_r, d.3, true, phase + idx as f32 * 0.9, dark);
+        let mini_r = cr.cut_top(38.0).center(44.0, 36.0);
+        super::weather_art::draw_mini_weather_art(ui.p, mini_r, d.3, true, phase + idx as f32 * 0.9, dark);
         cr.cut_top(8.0);
         let bar_area = cr.cut_top(68.0);
         let bar_h = bar_area.h - 4.0;
@@ -707,6 +496,7 @@ fn weather(ui: &mut Ui, _a: Rect) {
         let stagger = ((reveal_all - idx as f32 * 0.08) / 0.76).clamp(0.08, 1.0);
         let fh = (full_fh * stagger).max(8.0);
         let fy = (full_fy + full_fh) - fh;
+        let bar_stops = super::weather_art::forecast_bar_stops(d.1, d.2, dark);
         ui.p.fill_gradient(rect(track.x, fy, bar_w, fh), bar_w * 0.5, &bar_stops, false);
         let tx = track.right() + 8.0;
         let tw = (bar_area.right() - tx).max(24.0);

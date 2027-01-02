@@ -114,6 +114,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.code = None;
             return Some(vec![]);
         }
+        "bar-updating" => {
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.own.clear();
+            st.update = new_version(true);
+            st.update_dismissed = false;
+            st.update.stage = Stage::Fetching(0.58);
+            return Some(vec![]);
+        }
         "bar-shelf" => {
             st.code = None;
             st.track = None;
@@ -1026,6 +1036,33 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "sound" => What::Quick(Quick::Sound),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
+        "weather-partly" | "weather-cloudy" | "weather-rain" | "weather-storm" | "weather-snow" | "weather-partly-night" => {
+            let (sky, day) = match name {
+                "weather-partly" => (Sky::Partly, true),
+                "weather-cloudy" => (Sky::Cloudy, true),
+                "weather-rain" => (Sky::Rain, true),
+                "weather-storm" => (Sky::Storm, true),
+                "weather-snow" => (Sky::Snow, true),
+                _ => (Sky::Partly, false),
+            };
+            if let Some(w) = st.weather.as_mut() {
+                w.sky = sky;
+                w.day = day;
+                w.temp = 10.0;
+                w.feels = 8.0;
+                w.wind = 14.0;
+                w.humidity = 72.0;
+                if w.days.len() >= 4 {
+                    w.days[0] = (w.days[0].0, 5.0, 11.0, sky);
+                    w.days[1] = (w.days[1].0, 6.0, 13.0, Sky::Partly);
+                    w.days[2] = (w.days[2].0, -3.0, 1.0, Sky::Snow);
+                    w.days[3] = (w.days[3].0, 4.0, 12.0, Sky::Storm);
+                }
+            }
+            st.cfg.weather.town = Some(Town { name: "Lyon".into(), region: "Auvergne-Rhône-Alpes".into(), lat: 45.76, lon: 4.83 });
+            st.weather_anim_t = 0.0;
+            What::Weather
+        }
         "weather-night" => {
             if let Some(w) = st.weather.as_mut() {
                 w.sky = lumo_core::feeds::Sky::Clear;

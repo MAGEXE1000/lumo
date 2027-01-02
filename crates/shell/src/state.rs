@@ -3080,7 +3080,7 @@ impl State {
             Pill::Timer
         } else if !self.shelf.is_empty() {
             Pill::Shelf
-        } else if self.update.newer().is_some() && !self.update_dismissed {
+        } else if matches!(self.update.stage, Stage::Fetching(_) | Stage::Ready) || (self.update.newer().is_some() && !self.update_dismissed) {
             Pill::Update
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())

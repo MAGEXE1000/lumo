@@ -77,7 +77,12 @@ impl App {
             }
             Act::Close => self.close(true),
 
-            Act::App(id) => self.app(&id, at.monitor),
+            Act::App(id) => {
+                if self.panel() == Some(&What::Widget(lumo_core::config::Island::Apps)) {
+                    self.close(false);
+                }
+                self.app(&id, at.monitor);
+            }
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => {
@@ -2873,8 +2878,12 @@ impl App {
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
                     self.st.update.stage = Stage::Fetching(0.0);
-                    self.dirty |= topic::UPDATE | topic::PILL;
+                    self.st.update_dismissed = false;
+                    self.dirty |= topic::UPDATE | topic::PILL | topic::VIEW;
                     crate::update::fetch(&self.link, r, self.run.trial);
+                }
+                if self.panel() != Some(&What::Update) {
+                    self.open(What::Update, Some(at.monitor), None);
                 }
             }
             Act::UpdateDismiss => self.dismiss_update(),
