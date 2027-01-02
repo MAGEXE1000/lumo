@@ -912,7 +912,14 @@ impl App {
                 }
             }
             Act::CallHangUp => {
-                if let Some(call) = self.st.live_call.take() {
+                let target_key = self.st.active_call().map(|c| c.activity.key.clone());
+                let removed = if let Some(ref key) = target_key {
+                    let pos = self.st.live_calls.iter().position(|c| c.activity.key.eq_ignore_ascii_case(key));
+                    pos.map(|i| self.st.live_calls.remove(i)).or_else(|| self.st.live_call.take())
+                } else {
+                    self.st.live_call.take()
+                };
+                if let Some(call) = removed {
                     self.st.call_levels = Default::default();
                     if call.demo_until.is_none() {
                         self.st.call_cooldown = Some((call.activity.key.clone(), call.activity.pid, Instant::now() + Duration::from_millis(5000)));
@@ -922,7 +929,8 @@ impl App {
                         });
                     }
                 }
-                if self.panel() == Some(&What::Call) {
+                self.st.sync_focused_call();
+                if self.panel() == Some(&What::Call) && self.st.active_live().is_none() {
                     self.close(false);
                 }
                 self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
@@ -944,7 +952,24 @@ impl App {
                 self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
             }
             Act::CallDismiss => {
-                if let Some(call) = &mut self.st.live_call {
+                if self.st.activity_pill() == Some(ActivityPill::Recording) {
+                    if let Some(rec) = &mut self.st.live_recording {
+                        if rec.demo_until.is_some() {
+                            self.st.live_recording = None;
+                        } else {
+                            rec.dismissed = true;
+                        }
+                    }
+                } else if let Some(key) = self.st.active_call().map(|c| c.activity.key.clone()) {
+                    if let Some(pos) = self.st.live_calls.iter().position(|c| c.activity.key.eq_ignore_ascii_case(&key)) {
+                        if self.st.live_calls[pos].demo_until.is_some() {
+                            self.st.live_calls.remove(pos);
+                        } else {
+                            self.st.live_calls[pos].dismissed = true;
+                        }
+                    }
+                    self.st.sync_focused_call();
+                } else if let Some(call) = &mut self.st.live_call {
                     if call.demo_until.is_some() {
                         self.st.live_call = None;
                     } else {
@@ -957,7 +982,7 @@ impl App {
                         rec.dismissed = true;
                     }
                 }
-                if self.panel() == Some(&What::Call) {
+                if self.panel() == Some(&What::Call) && self.st.active_live().is_none() {
                     self.close(false);
                 }
                 self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
@@ -1002,7 +1027,12 @@ impl App {
                     camera: false,
                     screen: false,
                 };
-                self.st.live_call = Some(LiveCall { info, activity, started: now - Duration::from_secs(40), dismissed: false, demo_until: Some(now + Duration::from_secs(30)) });
+                let demo = LiveCall { info, activity, started: now - Duration::from_secs(40), dismissed: false, demo_until: Some(now + Duration::from_secs(30)) };
+                self.st.live_calls.retain(|c| c.activity.key != "demo:xbox-party");
+                self.st.live_calls.push(demo);
+                self.st.active_call_key = Some("demo:xbox-party".into());
+                self.st.activity_focus = ActivityFocus::Call;
+                self.st.sync_focused_call();
                 self.st.call_levels = audio::CallLevels { you: 0.56, others: 0.42, mic_muted: self.st.sound.mic_muted, call_muted: self.st.sound.call_muted };
                 self.dirty |= topic::PRIVACY | topic::PILL | topic::VIEW;
             }

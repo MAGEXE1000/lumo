@@ -9,13 +9,13 @@
 //!   Woken cleanly on `stop()` via a loopback UDP datagram.
 //! - Dual-use QR code URL (`http://<lan_ip>:<tcp_port>/?t=<session_pin>`) works for both
 //!   one-time Native Android pairing (`POST /api/pair`) and the mobile PWA fallback (`GET /`).
-//! - Streams uploads & downloads in **64 KB chunks** directly to/from disk
+//! - Streams uploads & downloads in **256 KB chunks** directly to/from disk
 //!   (`%USERPROFILE%\Downloads\Lumo Drop\`) with zero full-file RAM buffering.
 
 pub use lumo_core::config::PairedPhone;
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PORT: u16 = 48321;
 pub const UDP_DISCOVERY_PORT: u16 = 48322;
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024;
+const FILE_BUF_SIZE: usize = 512 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_PAIR_BODY_BYTES: usize = 1024;
 const WAKE_UDP_PAYLOAD: &[u8] = b"LUMO_WAKE";
@@ -48,6 +49,7 @@ pub struct SharedFile {
 pub enum DropEvent {
     Incoming { name: String, done: u64, total: u64, batch: Option<(u32, u32)> },
     Received { path: PathBuf, name: String, size: u64 },
+    Canceled { name: String },
     TextReceived(String),
     Paired(PairedPhone),
 }
@@ -663,6 +665,7 @@ fn unique_dest_path(dir: &Path, clean_name: &str) -> PathBuf {
 #[derive(Default)]
 struct ReqHeaders {
     content_length: u64,
+    chunked: bool,
     expect_continue: bool,
     x_lumo_token: Option<String>,
     x_device_name: Option<String>,
@@ -698,6 +701,10 @@ fn handle_conn(
             let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
                 hdrs.content_length = v.parse::<u64>().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                hdrs.chunked = true;
             } else if k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue") {
                 hdrs.expect_continue = true;
             } else if k.eq_ignore_ascii_case("x-lumo-token") {
@@ -786,6 +793,14 @@ fn handle_conn(
 
     // 3. All transfer/API routes (and APK download) require paired token OR session_pin while qr_open.
     if !shared.is_transfer_authorized(hdrs.x_lumo_token.as_deref(), query_token.as_deref()) {
+        if hdrs.x_lumo_token.is_some() {
+            return send_response(
+                &mut writer,
+                "401 Unauthorized",
+                "application/json",
+                br#"{"ok":false,"error":"unpaired"}"#,
+            );
+        }
         return send_response(&mut writer, "403 Forbidden", "text/plain; charset=utf-8", b"Invalid or expired session token");
     }
 
@@ -817,10 +832,11 @@ fn handle_conn(
                 .unwrap_or(&clean_name)
                 .to_string();
 
-            let mut file = File::create(&dest)?;
+            let raw_file = File::create(&dest)?;
+            let mut file = BufWriter::with_capacity(FILE_BUF_SIZE, raw_file);
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut done: u64 = 0;
-            let total = hdrs.content_length;
+            let total = if hdrs.chunked { 0 } else { hdrs.content_length };
             let mut last_pct: u64 = 0;
             let mut last_emit = Instant::now() - Duration::from_secs(1);
 
@@ -831,28 +847,106 @@ fn handle_conn(
                 batch: hdrs.x_lumo_batch,
             });
 
-            let mut remaining = hdrs.content_length;
-            while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
-                let n = reader.read(&mut buf[..want])?;
-                if n == 0 {
-                    break;
+            let mut aborted = false;
+            if hdrs.chunked {
+                loop {
+                    let mut size_line = String::new();
+                    match reader.read_line(&mut size_line) {
+                        Ok(0) | Err(_) => {
+                            aborted = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                    let hex_part = size_line.split(';').next().unwrap_or("").trim();
+                    let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                        aborted = true;
+                        break;
+                    };
+                    if chunk_len == 0 {
+                        // Consume trailing headers up to empty CRLF line.
+                        let mut trailer = String::new();
+                        while reader.read_line(&mut trailer).is_ok_and(|n| n > 0) {
+                            if trailer.trim().is_empty() {
+                                break;
+                            }
+                            trailer.clear();
+                        }
+                        break;
+                    }
+                    let mut left = chunk_len;
+                    while left > 0 {
+                        let want = left.min(buf.len());
+                        match reader.read(&mut buf[..want]) {
+                            Ok(0) | Err(_) => {
+                                aborted = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                file.write_all(&buf[..n])?;
+                                done += n as u64;
+                                left -= n;
+                                if last_emit.elapsed() >= Duration::from_millis(80) {
+                                    last_emit = Instant::now();
+                                    on_event(DropEvent::Incoming {
+                                        name: final_name.clone(),
+                                        done,
+                                        total: 0,
+                                        batch: hdrs.x_lumo_batch,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if aborted {
+                        break;
+                    }
+                    // Consume trailing CRLF after chunk payload.
+                    let mut crlf = String::new();
+                    if reader.read_line(&mut crlf).is_err() {
+                        aborted = true;
+                        break;
+                    }
                 }
-                file.write_all(&buf[..n])?;
-                done += n as u64;
-                remaining -= n as u64;
-                let pct = (done * 100).checked_div(total).unwrap_or(0);
-                if pct >= last_pct + 4 || last_emit.elapsed() >= Duration::from_millis(120) {
-                    last_pct = pct;
-                    last_emit = Instant::now();
-                    on_event(DropEvent::Incoming {
-                        name: final_name.clone(),
-                        done,
-                        total,
-                        batch: hdrs.x_lumo_batch,
-                    });
+            } else {
+                let mut remaining = hdrs.content_length;
+                while remaining > 0 {
+                    let want = (remaining as usize).min(buf.len());
+                    match reader.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => {
+                            aborted = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            file.write_all(&buf[..n])?;
+                            done += n as u64;
+                            remaining -= n as u64;
+                            let pct = (done * 100).checked_div(total).unwrap_or(0);
+                            if pct >= last_pct + 4 || last_emit.elapsed() >= Duration::from_millis(80) {
+                                last_pct = pct;
+                                last_emit = Instant::now();
+                                on_event(DropEvent::Incoming {
+                                    name: final_name.clone(),
+                                    done,
+                                    total,
+                                    batch: hdrs.x_lumo_batch,
+                                });
+                            }
+                        }
+                    }
+                }
+                if done < hdrs.content_length {
+                    aborted = true;
                 }
             }
+
+            if aborted {
+                drop(file);
+                let _ = fs::remove_file(&dest);
+                on_event(DropEvent::Canceled { name: final_name });
+                return Ok(());
+            }
+
             file.flush()?;
             drop(file);
 
@@ -1282,7 +1376,9 @@ mod tests {
             assert_eq!(pj["pc_id"], "0123456789abcdef");
             assert_eq!(pj["port"], port);
         }
-        assert_eq!(http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", "deadbeef")], b"").0, 403);
+        let (bad_code, bad_body) = http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", "deadbeef")], b"");
+        assert_eq!(bad_code, 401);
+        assert!(bad_body.contains("\"unpaired\""));
 
         // 4. UDP discovery: specific pc_id ALWAYS returns 4 fields (never leaks pin);
         // '*' returns 5 fields (including session_pin) while qr_open=true!
@@ -1347,9 +1443,16 @@ mod tests {
         assert_eq!(closed_reply.split(':').count(), 4);
         assert!(closed_reply.starts_with(&format!("LUMO_HERE:0123456789abcdef:{port}:")));
 
-        // Revoking paired tokens blocks immediately.
+        // Revoking paired tokens returns 401 Unauthorized with {"ok":false,"error":"unpaired"} immediately.
         srv.set_paired_tokens(Vec::new());
-        assert_eq!(http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", token.as_str())], b"").0, 403);
+        let (rev_code, rev_body) = http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", token.as_str())], b"");
+        assert_eq!(rev_code, 401);
+        let rev_json: serde_json::Value = serde_json::from_str(&rev_body).unwrap();
+        assert_eq!(rev_json["ok"], false);
+        assert_eq!(rev_json["error"], "unpaired");
+
+        // Missing X-Lumo-Token still returns 403 Forbidden.
+        assert_eq!(http_req(port, "GET", "/api/ping", &[], b"").0, 403);
 
         // Clean immediate stop of both blocking threads.
         let t0 = Instant::now();
@@ -1447,5 +1550,160 @@ mod tests {
 
         srv.stop();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn chunked_upload_streams_exact_bytes_and_emits_received() {
+        let events: Arc<Mutex<Vec<DropEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = events.clone();
+        let tok = "abcdef0123456789abcdef0123456789".to_string();
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "2233445566778899".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: vec![tok.clone()],
+                qr_open: false,
+                require_lan_ip: false,
+                apk_override: Some(None),
+            },
+            Arc::new(move |ev| ev_sink.lock().unwrap().push(ev)),
+        )
+        .expect("start server");
+
+        let chunk1 = b"Hello, ";
+        let chunk2 = b"chunked Lumo Drop!";
+        let mut expected = Vec::new();
+        expected.extend_from_slice(chunk1);
+        expected.extend_from_slice(chunk2);
+
+        let fname = format!("lumo_chunked_test_{}.bin", std::process::id());
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "PUT /api/upload?name={fname} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lumo-Token: {tok}\r\nTransfer-Encoding: chunked\r\nX-Lumo-Batch: 1/2\r\nConnection: close\r\n\r\n{:x}\r\n",
+            chunk1.len()
+        )
+        .unwrap();
+        s.write_all(chunk1).unwrap();
+        write!(s, "\r\n{:x}\r\n", chunk2.len()).unwrap();
+        s.write_all(chunk2).unwrap();
+        s.write_all(b"\r\n0\r\n\r\n").unwrap();
+        s.flush().unwrap();
+
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+
+        let received_path = {
+            let evs = events.lock().unwrap();
+            evs.iter().find_map(|e| match e {
+                DropEvent::Received { path, size, .. } => {
+                    assert_eq!(*size, expected.len() as u64);
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+        }
+        .expect("DropEvent::Received emitted");
+
+        let disk = fs::read(&received_path).unwrap();
+        assert_eq!(disk, expected);
+        let _ = fs::remove_file(&received_path);
+        srv.stop();
+    }
+
+    #[test]
+    fn aborted_upload_deletes_partial_file_and_emits_canceled() {
+        let events: Arc<Mutex<Vec<DropEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = events.clone();
+        let tok = "fedcba9876543210fedcba9876543210".to_string();
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "3344556677889900".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: vec![tok.clone()],
+                qr_open: false,
+                require_lan_ip: false,
+                apk_override: Some(None),
+            },
+            Arc::new(move |ev| ev_sink.lock().unwrap().push(ev)),
+        )
+        .expect("start server");
+
+        let fname = format!("lumo_abort_test_{}.bin", std::process::id());
+        let expected_path = drop_folder().join(&fname);
+        let _ = fs::remove_file(&expected_path);
+
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            write!(
+                s,
+                "PUT /api/upload?name={fname} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lumo-Token: {tok}\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            s.write_all(&vec![0xAAu8; 4096]).unwrap();
+            s.flush().unwrap();
+            // Drop socket abruptly mid-body!
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_canceled = false;
+        let mut saw_received = false;
+        while Instant::now() < deadline {
+            {
+                let evs = events.lock().unwrap();
+                saw_canceled = evs.iter().any(|e| matches!(e, DropEvent::Canceled { name } if name == &fname));
+                saw_received = evs.iter().any(|e| matches!(e, DropEvent::Received { .. }));
+            }
+            if saw_canceled {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(saw_canceled, "expected DropEvent::Canceled for {fname}");
+        assert!(!saw_received, "aborted upload must not emit DropEvent::Received");
+        assert!(!expected_path.exists(), "partial file must be deleted: {expected_path:?}");
+        srv.stop();
+    }
+
+    #[test]
+    fn revoked_lumo_token_returns_401_unpaired_across_transfer_endpoints() {
+        let tok = "11112222333344445555666677778888".to_string();
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "4455667788990011".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: vec![tok.clone()],
+                qr_open: false,
+                require_lan_ip: false,
+                apk_override: Some(None),
+            },
+            Arc::new(|_| {}),
+        )
+        .expect("start server");
+
+        assert_eq!(http_req(srv.port, "GET", "/api/ping", &[("X-Lumo-Token", tok.as_str())], b"").0, 200);
+
+        // Unpair on PC -> all transfer routes with revoked X-Lumo-Token return 401 + "unpaired".
+        srv.set_paired_tokens(Vec::new());
+        for (method, path, body) in [
+            ("GET", "/api/ping", &b""[..]),
+            ("POST", "/api/text", &b"hello"[..]),
+            ("PUT", "/api/upload?name=test.bin", &b"abc"[..]),
+        ] {
+            let (code, resp) = http_req(srv.port, method, path, &[("X-Lumo-Token", tok.as_str())], body);
+            assert_eq!(code, 401, "{method} {path} should return 401");
+            assert!(resp.contains("\"unpaired\""), "{method} {path} body={resp}");
+        }
+
+        // Without X-Lumo-Token header, still returns 403 Forbidden.
+        assert_eq!(http_req(srv.port, "GET", "/api/ping", &[], b"").0, 403);
+        assert_eq!(http_req(srv.port, "GET", "/api/ping?t=stale", &[], b"").0, 403);
+        srv.stop();
     }
 }

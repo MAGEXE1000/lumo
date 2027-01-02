@@ -209,4 +209,14 @@ class ProtocolTest {
         assertNull(Protocol.formatBatchHeader(1, 1))
         assertEquals("2/5", Protocol.formatBatchHeader(2, 5))
     }
+
+    @Test
+    fun isUnpairedHttpResponse_detects401And403Unpaired() {
+        assertTrue(Protocol.isUnpairedHttpResponse(401, """{"ok":false,"error":"unpaired"}"""))
+        assertTrue(Protocol.isUnpairedHttpResponse(401, ""))
+        assertTrue(Protocol.isUnpairedHttpResponse(403, """{"ok":false,"error":"Phone unpaired"}"""))
+        assertFalse(Protocol.isUnpairedHttpResponse(403, """{"ok":false,"error":"forbidden"}"""))
+        assertFalse(Protocol.isUnpairedHttpResponse(200, """{"ok":true}"""))
+        assertFalse(Protocol.isUnpairedHttpResponse(500, "unpaired"))
+    }
 }

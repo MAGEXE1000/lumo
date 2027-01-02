@@ -8,7 +8,7 @@ use lumo_shapes::color::Color;
 use lumo_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
@@ -1951,152 +1951,149 @@ impl SoftPulse {
     }
 }
 
-/// Dramatic GPU-composited 3-ring AirDrop shockwave + luminous card bloom ripple.
+/// Live `https://libraries.dev/waves` **Distortion Waves** overlay for Lumo Drop.
 ///
-/// Zero idle CPU/GPU when stopped; fires entirely on the Windows Composition thread:
-/// - Luminous interior + edge flash over the exact receiving surface (`0 -> 0.34 -> 0` over 560 ms).
-/// - 3 staggered concentric expanding rounded-rect shockwave rings radiating outward across 54 DIP.
+/// Renders the sweeping Oklab prismatic wave, 7-lump animated perimeter rim, shimmering inner
+/// hairline, and twinkling sparkle particles onto a lazy-allocated `Layer`.
+/// Consumes **0% idle CPU and 0 bytes of GPU/RAM** when inactive (`stop()` releases both the
+/// backing `CompositionDrawingSurface` and pixel buffer immediately).
 pub struct DropShockwave {
     pub visual: ContainerVisual,
-    flash: ShapeVisual,
-    flash_geo: CompositionRoundedRectangleGeometry,
-    flash_shape: CompositionSpriteShape,
-    rings: [ShapeVisual; 3],
-    geos: [CompositionRoundedRectangleGeometry; 3],
-    shapes: [CompositionSpriteShape; 3],
+    layer: Layer,
+    active: Option<DropWaveAnim>,
+    bgra_buf: Vec<u8>,
+}
+
+struct DropWaveAnim {
+    started: Instant,
+    rect: crate::waves::WaveRenderRect,
+    scale: f32,
+    cfg: crate::waves::WaveConfig,
+    pal: crate::waves::OklabPalette,
 }
 
 impl DropShockwave {
-    pub const PAD_DIP: f32 = 54.0;
+    pub const PAD_DIP: f32 = 42.0;
 
-    pub fn new(gfx: &Gfx) -> Result<Self> {
+    pub fn new(gfx: &Rc<Gfx>) -> Result<Self> {
         let c = &gfx.compositor;
         let visual = c.CreateContainerVisual()?;
-
-        let flash = c.CreateShapeVisual()?;
-        flash.SetOpacity(0.0)?;
-        let flash_geo = c.CreateRoundedRectangleGeometry()?;
-        let flash_shape = c.CreateSpriteShapeWithGeometry(&flash_geo)?;
-        flash.Shapes()?.Append(&flash_shape)?;
-        visual.Children()?.InsertAtTop(&flash)?;
-
-        let mut rings_v = Vec::with_capacity(3);
-        let mut geos_v = Vec::with_capacity(3);
-        let mut shapes_v = Vec::with_capacity(3);
-        for _ in 0..3 {
-            let sv = c.CreateShapeVisual()?;
-            sv.SetOpacity(0.0)?;
-            let geo = c.CreateRoundedRectangleGeometry()?;
-            let sh = c.CreateSpriteShapeWithGeometry(&geo)?;
-            sv.Shapes()?.Append(&sh)?;
-            visual.Children()?.InsertAtTop(&sv)?;
-            rings_v.push(sv);
-            geos_v.push(geo);
-            shapes_v.push(sh);
-        }
+        let layer = gfx.layer()?;
+        layer.visual.SetOpacity(0.0)?;
+        visual.Children()?.InsertAtTop(&layer.visual)?;
         Ok(Self {
             visual,
-            flash,
-            flash_geo,
-            flash_shape,
-            rings: rings_v.try_into().expect("3 rings"),
-            geos: geos_v.try_into().expect("3 geos"),
-            shapes: shapes_v.try_into().expect("3 shapes"),
+            layer,
+            active: None,
+            bgra_buf: Vec::new(),
         })
     }
 
-    pub fn trigger(&self, gfx: &Gfx, card_px: Rect, rad_px: f32, scale_dpi: f32, accent: Color, reduced: bool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger(
+        &mut self,
+        gfx: &Gfx,
+        card_px: Rect,
+        rad_px: f32,
+        scale_dpi: f32,
+        accent: Color,
+        dark: bool,
+        reduced: bool,
+    ) -> Result<()> {
+        let _ = (gfx, accent);
         if reduced || card_px.w <= 8.0 || card_px.h <= 8.0 {
             return self.stop();
         }
         let k = scale_dpi.clamp(1.0, 3.0);
-        let pad = (Self::PAD_DIP * k).round();
-        let box_w = card_px.w + pad * 2.0;
-        let box_h = card_px.h + pad * 2.0;
-        self.visual.SetOffset(v3(card_px.x - pad, card_px.y - pad))?;
-        self.visual.SetSize(v2(box_w, box_h))?;
+        let pad_px = (Self::PAD_DIP * k).round();
+        let box_w_px = card_px.w + pad_px * 2.0;
+        let box_h_px = card_px.h + pad_px * 2.0;
 
-        let c = &gfx.compositor;
-        let ease = c.CreateCubicBezierEasingFunction(v2(0.12, 0.94), v2(0.24, 1.0))?;
-        let corner = rad_px.clamp(0.0, card_px.w.min(card_px.h) * 0.5);
+        self.visual.SetOffset(v3(card_px.x - pad_px, card_px.y - pad_px))?;
+        self.visual.SetSize(v2(box_w_px, box_h_px))?;
+        let _ = self.layer.visual.StopAnimation(h!("Opacity"));
+        put(&self.layer.visual, h!("Opacity"), 1.0)?;
 
-        // Luminous interior + edge flash over the receiving File Shelf / Center Pill.
-        self.flash.SetSize(v2(box_w, box_h))?;
-        self.flash.SetCenterPoint(v3(box_w * 0.5, box_h * 0.5))?;
-        self.flash_geo.SetOffset(v2(pad, pad))?;
-        self.flash_geo.SetSize(v2(card_px.w, card_px.h))?;
-        self.flash_geo.SetCornerRadius(v2(corner, corner))?;
-        self.flash_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.32)))?)?;
-        self.flash_shape.SetStrokeThickness((2.4 * k).max(1.5))?;
-        self.flash_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.92)))?)?;
+        let canvas_w = box_w_px / k;
+        let canvas_h = box_h_px / k;
+        let pad_dip = pad_px / k;
+        let corner_dip = (rad_px / k).clamp(0.0, (card_px.w.min(card_px.h) * 0.5) / k);
 
-        let f_op = c.CreateScalarKeyFrameAnimation()?;
-        f_op.InsertKeyFrame(0.0, 0.0)?;
-        f_op.InsertKeyFrame(0.12, 1.0)?;
-        f_op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
-        f_op.SetDuration(span(Duration::from_millis(560)))?;
-        self.flash.StartAnimation(h!("Opacity"), &f_op)?;
+        // Use Vertical sweep for tall panels (File Shelf) and Center ripple for compact wide pills.
+        let aspect = card_px.w / card_px.h.max(1.0);
+        let cfg = if aspect > 3.2 && card_px.h / k < 72.0 {
+            crate::waves::WaveConfig::center(dark)
+        } else {
+            crate::waves::WaveConfig::vertical(dark)
+        };
+        let pal = crate::waves::OklabPalette::new(crate::waves::WavePaletteKind::Colorful, dark);
 
-        // 3 staggered concentric expanding shockwave rings radiating outward across the desktop.
-        let aspect_boost = (card_px.w / card_px.h.max(1.0)).clamp(1.0, 2.6);
-        let configs: [(u64, u64, f32, f32, f32, f32); 3] = [
-            (0, 720, 0.85, 2.6 * k, 0.97, 1.32),
-            (110, 860, 0.56, 1.8 * k, 0.99, 1.46),
-            (220, 1020, 0.32, 1.2 * k, 1.00, 1.60),
-        ];
-        for (i, &(delay_ms, dur_ms, peak_a, stroke_px, start_s, end_s)) in configs.iter().enumerate() {
-            let sv = &self.rings[i];
-            let geo = &self.geos[i];
-            let sh = &self.shapes[i];
-            sv.SetSize(v2(box_w, box_h))?;
-            sv.SetCenterPoint(v3(box_w * 0.5, box_h * 0.5))?;
-            geo.SetOffset(v2(pad, pad))?;
-            geo.SetSize(v2(card_px.w, card_px.h))?;
-            geo.SetCornerRadius(v2(corner, corner))?;
-            sh.SetStrokeThickness(stroke_px.max(1.0))?;
-            sh.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent))?)?;
-
-            let dur = span(Duration::from_millis(dur_ms));
-            let delay = span(Duration::from_millis(delay_ms));
-            // Keep outward ring expansion balanced around wide pills vs square panels.
-            let end_sx = (1.0 + (end_s - 1.0) / aspect_boost.sqrt()).min(end_s);
-            let end_sy = (1.0 + (end_s - 1.0) * aspect_boost.sqrt().min(1.55)).min(2.15);
-
-            for (prop, target_s) in [(h!("Scale.X"), end_sx), (h!("Scale.Y"), end_sy)] {
-                let sc = c.CreateScalarKeyFrameAnimation()?;
-                sc.InsertKeyFrame(0.0, start_s)?;
-                sc.InsertKeyFrameWithEasingFunction(1.0, target_s, &ease)?;
-                sc.SetDuration(dur)?;
-                if delay_ms > 0 {
-                    sc.SetDelayTime(delay)?;
-                    sc.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
-                }
-                sv.StartAnimation(prop, &sc)?;
-            }
-
-            let op = c.CreateScalarKeyFrameAnimation()?;
-            op.InsertKeyFrame(0.0, 0.0)?;
-            op.InsertKeyFrame(0.11, peak_a.clamp(0.0, 1.0))?;
-            op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
-            op.SetDuration(dur)?;
-            if delay_ms > 0 {
-                op.SetDelayTime(delay)?;
-                op.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
-            }
-            sv.StartAnimation(h!("Opacity"), &op)?;
-        }
+        self.active = Some(DropWaveAnim {
+            started: Instant::now(),
+            rect: crate::waves::WaveRenderRect { canvas_w, canvas_h, pad_dip, corner_dip },
+            scale: k,
+            cfg,
+            pal,
+        });
         Ok(())
     }
 
-    pub fn stop(&self) -> Result<()> {
-        let _ = self.flash.StopAnimation(h!("Opacity"));
-        put(&self.flash, h!("Opacity"), 0.0)?;
-        for sv in &self.rings {
-            let _ = sv.StopAnimation(h!("Scale.X"));
-            let _ = sv.StopAnimation(h!("Scale.Y"));
-            let _ = sv.StopAnimation(h!("Opacity"));
-            put(sv, h!("Opacity"), 0.0)?;
+    /// Advance the Distortion Waves animation by one frame. Returns `true` while still running;
+    /// automatically releases all GPU/CPU buffers and returns `false` on completion.
+    pub fn tick(&mut self, gfx: &Gfx, now: Instant) -> Result<bool> {
+        let _ = gfx;
+        let Some(ref anim) = self.active else {
+            return Ok(false);
+        };
+        let elapsed = now.saturating_duration_since(anim.started).as_secs_f32();
+        if elapsed >= anim.cfg.total_duration() {
+            self.stop()?;
+            return Ok(false);
         }
+
+        let step = crate::waves::wave_step(&anim.cfg, elapsed);
+        let w_px = (anim.rect.canvas_w * anim.scale).ceil().max(8.0);
+        let h_px = (anim.rect.canvas_h * anim.scale).ceil().max(8.0);
+        // Half-res rasterization capped to keep every frame well under 0.7 ms in Release.
+        let bw = ((w_px * 0.5).round() as u32).clamp(48, 360);
+        let bh = ((h_px * 0.5).round() as u32).clamp(24, 360);
+
+        crate::waves::render_wave_bgra(anim.rect, &anim.cfg, &anim.pal, &step, bw, bh, &mut self.bgra_buf);
+        let particles = crate::waves::particles_at(anim.rect, &anim.cfg, &anim.pal, &step);
+
+        let bgra = std::mem::take(&mut self.bgra_buf);
+        let bmp = crate::painter::Bitmap::new(bw, bh, bgra);
+        let area_w = anim.rect.canvas_w;
+        let area_h = anim.rect.canvas_h;
+        let scale = anim.scale;
+
+        self.layer.paint(area_w, area_h, scale, |p| {
+            let full = rect(0.0, 0.0, area_w, area_h);
+            p.image_fit(&bmp, full, 1.0);
+            for pt in &particles {
+                if pt.alpha > 0.35 {
+                    p.circle(pt.x, pt.y, pt.radius * 2.1, pt.color.alpha(pt.alpha * 0.28));
+                }
+                p.circle(pt.x, pt.y, pt.radius, pt.color);
+            }
+        })?;
+        // Reclaim heap capacity when Bitmap has no other clones.
+        if let Ok(inner) = Rc::try_unwrap(bmp) {
+            self.bgra_buf = inner.bgra;
+        }
+        Ok(true)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        self.active = None;
+        self.bgra_buf = Vec::new();
+        let _ = self.layer.visual.StopAnimation(h!("Opacity"));
+        put(&self.layer.visual, h!("Opacity"), 0.0)?;
+        self.layer.release();
         Ok(())
     }
 }
@@ -2896,9 +2893,19 @@ mod tests {
         let spr = SoftPulse::new(&gfx).unwrap();
         spr.trigger(&gfx, rect(10.0, 10.0, 64.0, 64.0), 16.0, 1.5, pal.accent, false).unwrap();
         spr.stop().unwrap();
-        let sw = DropShockwave::new(&gfx).unwrap();
-        sw.trigger(&gfx, rect(10.0, 10.0, 200.0, 120.0), 16.0, 1.5, pal.accent, false).unwrap();
+        let mut sw = DropShockwave::new(&gfx).unwrap();
+        assert!(!sw.is_active());
+        sw.trigger(&gfx, rect(10.0, 10.0, 260.0, 160.0), 18.0, 1.5, pal.accent, true, false).unwrap();
+        assert!(sw.is_active());
+        let t0 = Instant::now();
+        assert!(sw.tick(&gfx, t0).unwrap());
+        assert!(sw.tick(&gfx, t0 + Duration::from_millis(900)).unwrap());
+        assert!(!sw.tick(&gfx, t0 + Duration::from_secs(5)).unwrap());
+        assert!(!sw.is_active());
+        sw.trigger(&gfx, rect(10.0, 10.0, 220.0, 44.0), 22.0, 1.5, pal.accent, false, false).unwrap();
+        assert!(sw.tick(&gfx, Instant::now() + Duration::from_millis(400)).unwrap());
         sw.stop().unwrap();
+        assert!(!sw.is_active());
         enter_visual(&v1, Entrance::header(), 1.25, m.text_enter(), m.content_in()).unwrap();
         enter_visual(&v2, Entrance::text_line(2), 1.25, m.text_enter(), m.content_in()).unwrap();
         enter_visual(&v1, Entrance::card(1), 1.25, m.card_enter(), m.content_in()).unwrap();

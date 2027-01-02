@@ -250,8 +250,9 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Notes => ("notes".into(), String::new()),
         What::Call => (
             format!(
-                "call:{}:{}",
-                st.active_live().is_some_and(|l| l.is_recording() && st.active_call().is_none()) as u8,
+                "call:{}:{}:{}",
+                st.active_live().is_some_and(|l| l.is_recording()) as u8,
+                st.active_call().map_or("", |c| c.activity.key.as_str()),
                 st.live_activities().len()
             ),
             String::new(),

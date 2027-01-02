@@ -348,7 +348,7 @@ fn weather_strip(ui: &mut Ui, r: Rect) {
 
 fn live_call_strip(ui: &mut Ui, r: Rect, call: &LiveCall) {
     let (st, c) = (ui.st, ui.c);
-    let rec = call.is_recording() && st.active_call().is_none();
+    let rec = call.is_recording();
     let muted = st.sound.mic_muted;
     let deaf = st.sound.call_muted;
     let live_col = if rec || muted { c.bad } else { call.info.color };
@@ -1013,18 +1013,22 @@ pub(super) fn draw_activity_switcher(ui: &mut Ui, a: &mut Rect) -> bool {
     let cells = bar.inset(3.0, 3.0).columns(count, 4.0);
     if let Some((_, active_cell)) = entries.iter().take(count).zip(&cells).find(|(e, _)| e.active) {
         ui.tab_pill(0x4143_5449_5649_5459, *active_cell, 9.0, c.raised);
+        ui.p.stroke(*active_cell, 9.0, 1.0, c.line.alpha(if c.dark { 0.85 } else { 0.65 }));
     }
     for (entry, cell) in entries.into_iter().take(count).zip(cells) {
         let mut inner = cell.inset(7.0, 0.0);
         let ic = inner.cut_left(16.0).center(15.0, 15.0);
-        let bmp = (!entry.icon_key.is_empty() && !entry.icon_key.starts_with("demo:"))
-            .then(|| st.icon(&entry.icon_key))
-            .flatten();
+        let icon_key = if !entry.icon_key.is_empty() && !entry.icon_key.starts_with("demo:") {
+            Some(entry.icon_key.as_str())
+        } else {
+            None
+        };
+        let bmp = icon_key.and_then(|k| st.icon(k));
         if let Some(b) = bmp {
             ui.p.image_fit(&b, ic, 1.0);
         } else {
             let gl = match &entry.pick {
-                ActivityPick::Call => g::PHONE,
+                ActivityPick::Call(_) => g::PHONE,
                 ActivityPick::Recording => g::RECORD,
                 ActivityPick::Media(_) => g::SPACE_MUSIC,
             };
@@ -1033,7 +1037,8 @@ pub(super) fn draw_activity_switcher(ui: &mut Ui, a: &mut Rect) -> bool {
         inner.cut_left(5.0);
         let short = fit_text_one_line(ui, &entry.label, inner.w, 11.5, if entry.active { 700 } else { 600 });
         ui.text(&short, inner, 11.5, if entry.active { 700 } else { 600 }, if entry.active { c.text } else { c.dim });
-        ui.tab_spot(cell, &entry.label, entry.active, Act::SelectActivity(entry.pick));
+        ui.tab_spot(cell, &entry.label, entry.active, Act::SelectActivity(entry.pick)).tip =
+            Some(entry.label.clone());
     }
     true
 }

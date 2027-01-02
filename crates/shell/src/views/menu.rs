@@ -64,11 +64,6 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
                 }
             }
-            if !id.eq_ignore_ascii_case(lumo_core::tasks::EXPLORER) {
-                v.push(None);
-                v.push(bad(g::DELETE, tr("Uninstall…"), Act::OpenUninstall { id: id.clone(), force: false }));
-                v.push(bad(g::FORCE_UNINSTALL, tr("Force uninstall…"), Act::OpenUninstall { id: id.clone(), force: true }));
-            }
             v
         }
         Menu::StartApp(id) => {
@@ -288,5 +283,25 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         }
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.5, 600, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_menu_excludes_uninstall_while_start_menus_keep_both() {
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let st = State::new(lumo_core::config::Config::default(), look);
+
+        let bar_items = items(&st, 0, &Menu::App("Notes".into()));
+        assert!(!bar_items.iter().flatten().any(|it| matches!(it.act, Act::OpenUninstall { .. })));
+
+        for menu in [Menu::StartApp("Notes".into()), Menu::StartGroupApp("Notes".into(), "g1".into())] {
+            let list = items(&st, 0, &menu);
+            assert!(list.iter().flatten().any(|it| matches!(it.act, Act::OpenUninstall { force: false, .. })));
+            assert!(list.iter().flatten().any(|it| matches!(it.act, Act::OpenUninstall { force: true, .. })));
+        }
     }
 }

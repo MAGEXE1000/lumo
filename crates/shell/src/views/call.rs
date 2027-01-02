@@ -33,7 +33,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let Some(live) = st.active_live() else {
         return (W, 180.0);
     };
-    let rec = live.is_recording() && st.active_call().is_none();
+    let rec = live.is_recording();
     // Generous scrollable Call panel (~540 DIP max): shows Call card, Voice Mixer, and Speak into
     // right away with nothing fixed at the top, naturally shrinking if fewer devices exist!
     let full_h = PAD + body_content_height(st, rec) + PAD;
@@ -84,7 +84,7 @@ pub fn draw(ui: &mut Ui) {
         ui.empty(a, g::PHONE, tr("No active call"), "");
         return;
     };
-    let rec = live.is_recording() && st.active_call().is_none();
+    let rec = live.is_recording();
     ui.out.entrance = Some(Entrance::card(0));
     // Nothing stuck fixed at the top: entire Call panel scrolls smoothly together inside `Body`!
     ui.out.body = Some((a, body_content_height(st, rec).max(a.h)));
@@ -282,7 +282,7 @@ fn draw_device_section(ui: &mut Ui, a: &mut Rect, heading: &str, devices: &[Devi
 pub fn body(ui: &mut Ui) {
     let st = ui.st;
     let Some(live) = st.active_live().cloned() else { return };
-    let rec = live.is_recording() && st.active_call().is_none();
+    let rec = live.is_recording();
     let mut a = ui.p.area();
     draw_call_header_and_card(ui, &mut a, &live, rec);
     if !rec {

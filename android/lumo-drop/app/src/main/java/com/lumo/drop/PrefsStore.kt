@@ -4,11 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Shader
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
@@ -30,6 +27,7 @@ object PrefsStore {
     private const val KEY_LAST_IP = "last_ip"
     private const val KEY_PORT = "port"
     private const val KEY_UDP_PORT = "udp_port"
+    private const val KEY_REQUIRE_QR_SCAN = "require_qr_scan"
 
     private const val SHORTCUT_ID_PC = "lumo_pc_direct_share"
     private const val SHARE_TARGET_CATEGORY = "com.lumo.drop.category.SHARE_TARGET"
@@ -54,6 +52,11 @@ object PrefsStore {
         )
     }
 
+    fun requiresQrScan(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_REQUIRE_QR_SCAN, false)
+
     fun save(context: Context, pc: PairedPc) {
         val appCtx = context.applicationContext
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -64,6 +67,7 @@ object PrefsStore {
             .putString(KEY_LAST_IP, pc.lastIp)
             .putInt(KEY_PORT, pc.port)
             .putInt(KEY_UDP_PORT, pc.udpPort)
+            .putBoolean(KEY_REQUIRE_QR_SCAN, false)
             .apply()
         pushDirectShareShortcut(appCtx, pc)
     }
@@ -80,11 +84,17 @@ object PrefsStore {
         save(context, updated)
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context, requireQrScan: Boolean = true) {
         val appCtx = context.applicationContext
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .clear()
+            .remove(KEY_PC_ID)
+            .remove(KEY_PC_NAME)
+            .remove(KEY_TOKEN)
+            .remove(KEY_LAST_IP)
+            .remove(KEY_PORT)
+            .remove(KEY_UDP_PORT)
+            .putBoolean(KEY_REQUIRE_QR_SCAN, requireQrScan)
             .apply()
         runCatching {
             ShortcutManagerCompat.removeDynamicShortcuts(appCtx, listOf(SHORTCUT_ID_PC))
@@ -117,60 +127,42 @@ object PrefsStore {
     }
 
     /**
-     * Renders a crisp 192x192 adaptive bitmap showing Lumo's obsidian PC emblem with sky-blue accent.
+     * Renders a crisp 192x192 pure AMOLED monochrome Direct Share bitmap:
+     * solid black background with minimal pure white upward arrow and dock pill.
      */
     private fun renderShortcutAvatarBitmap(): Bitmap {
         val size = 192
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
 
-        // Obsidian background
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, size.toFloat(), size.toFloat(),
-                0xFF121620.toInt(), 0xFF090B0F.toInt(),
-                Shader.TileMode.CLAMP
-            )
+            color = 0xFF000000.toInt()
         }
         canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), bgPaint)
 
-        // Soft sky-blue glow halo
-        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x3338BDF8
-        }
-        canvas.drawCircle(size * 0.5f, size * 0.5f, size * 0.30f, glowPaint)
-
-        // Minimal monitor outline (inside adaptive safe zone)
-        val screenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 8f
-            color = 0xFF38BDF8.toInt()
+            strokeWidth = 14f
+            color = 0xFFFFFFFF.toInt()
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        val screenRect = RectF(60f, 62f, 132f, 112f)
-        canvas.drawRoundRect(screenRect, 12f, 12f, screenPaint)
+        val arrow = Path().apply {
+            moveTo(68f, 88f)
+            lineTo(96f, 58f)
+            lineTo(124f, 88f)
+            moveTo(96f, 60f)
+            lineTo(96f, 114f)
+        }
+        canvas.drawPath(arrow, iconPaint)
 
-        // Stand base
-        canvas.drawLine(96f, 112f, 96f, 128f, screenPaint)
-        canvas.drawLine(76f, 128f, 116f, 128f, screenPaint)
-
-        // Center beaming chevron inside screen
-        val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 7f
-            color = 0xFF34D399.toInt()
+            strokeWidth = 11f
+            color = 0xFFFFFFFF.toInt()
             strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
         }
-        val chevron = Path().apply {
-            moveTo(84f, 89f)
-            lineTo(96f, 77f)
-            lineTo(108f, 89f)
-            moveTo(96f, 78f)
-            lineTo(96f, 98f)
-        }
-        canvas.drawPath(chevron, arrowPaint)
+        canvas.drawLine(72f, 134f, 120f, 134f, barPaint)
 
         return bmp
     }

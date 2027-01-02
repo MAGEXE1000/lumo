@@ -14,6 +14,7 @@ const PAD: f32 = 16.0;
 const HEAD_H: f32 = 36.0;
 const DROP_BANNER_H: f32 = 42.0;
 const DROP_CARD_H: f32 = 152.0;
+const DROP_INCOMING_H: f32 = 64.0;
 const DROP_ERR_H: f32 = 76.0;
 const DROP_PAIRED_ROW_H: f32 = 34.0;
 const STATUS_BANNER_H: f32 = 34.0;
@@ -40,16 +41,19 @@ fn items_total_height(st: &State) -> f32 {
 }
 
 fn drop_card_height(st: &State) -> f32 {
-    if !st.drop.active && st.drop.error.is_none() {
-        return 0.0;
+    if st.drop.active || st.drop.error.is_some() {
+        let base = if st.drop.active { DROP_CARD_H } else { DROP_ERR_H };
+        let has_footer = !st.cfg.drop.paired.is_empty() || st.drop.active;
+        if !has_footer {
+            return base;
+        }
+        let extra_rows = st.cfg.drop.paired.len().saturating_sub(1).div_ceil(2) as f32;
+        base + 8.0 + DROP_PAIRED_ROW_H + extra_rows * 28.0
+    } else if st.drop.incoming.is_some() {
+        DROP_INCOMING_H
+    } else {
+        0.0
     }
-    let base = if st.drop.active { DROP_CARD_H } else { DROP_ERR_H };
-    let has_footer = !st.cfg.drop.paired.is_empty() || st.drop.active;
-    if !has_footer {
-        return base;
-    }
-    let extra_rows = st.cfg.drop.paired.len().saturating_sub(1).div_ceil(2) as f32;
-    base + 8.0 + DROP_PAIRED_ROW_H + extra_rows * 28.0
 }
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
@@ -143,7 +147,11 @@ pub fn draw(ui: &mut Ui) {
         let dc = a.cut_top(dch);
         ui.section_break(a.y + 5.0);
         a.cut_top(10.0);
-        draw_drop_card(ui, dc);
+        if st.drop.active || st.drop.error.is_some() {
+            draw_drop_card(ui, dc);
+        } else {
+            draw_incoming_card(ui, dc);
+        }
     }
 
     // Live busy progress banner (WavyBar) OR emerald confirmation pill for 3.5s.
@@ -294,8 +302,15 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
         let pw = ui.p.measure(&pct, 11.4, 700).ceil() + 6.0;
         ui.right(&pct, lr.cut_right(pw), 11.4, 700, c.accent);
         ui.text(&fit_single_line(ui, name, lr.w, 12.0, 600), lr, 12.0, 600, c.dim);
-        inner.cut_top(6.0);
+        inner.cut_top(4.0);
         ui.wavy_progress("shelf:drop:wave", inner.cut_top(15.0), frac, c.accent, c.track, true);
+        let meta = if total > 0 {
+            format!("{} / {}", bytes(done), bytes(total))
+        } else {
+            bytes(done)
+        };
+        let mr = inner.cut_top(14.0);
+        ui.text(&fit_single_line(ui, &meta, mr.w, 10.6, 500), mr, 10.6, 500, c.faint);
     } else {
         inner.cut_top(6.0);
         for step in [
@@ -328,6 +343,47 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
     if let Some(mut fr) = footer_rect {
         draw_drop_footer(ui, &mut fr);
     }
+}
+
+fn draw_incoming_card(ui: &mut Ui, card: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let Some((ref name, done, total)) = st.drop.incoming else { return };
+    let rad = c.card_radius.clamp(14.0, 18.0);
+    ui.p.fill(card, rad, c.card);
+    ui.p.stroke(card, rad, 1.0, c.accent.alpha(0.55));
+
+    let mut r = card.inset(12.0, 10.0);
+    let badge = r.cut_left(38.0).center(38.0, 38.0);
+    ui.p.fill(badge, 11.0, c.accent.alpha(if c.dark { 0.18 } else { 0.12 }));
+    ui.p.icon(g::MOBILE, badge, 18.0, c.accent);
+    r.cut_left(10.0);
+
+    let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { -1.0 };
+    let pct = if total > 0 { format!("{}%", (frac * 100.0).round() as u32) } else { "…".into() };
+    let mut top = r.cut_top(18.0);
+    let pw = ui.p.measure(&pct, 11.8, 700).ceil() + 4.0;
+    ui.right(&pct, top.cut_right(pw), 11.8, 700, c.accent);
+    if let Some((idx, cnt)) = st.drop.batch {
+        let bl = format!("{idx}/{cnt}");
+        let bw = (ui.p.measure(&bl, 10.4, 700).ceil() + 12.0).min(top.w);
+        top.cut_right(6.0);
+        let br = top.cut_right(bw).center(bw, 17.0);
+        ui.p.fill(br, 8.5, c.well);
+        ui.center(&bl, br, 10.4, 700, c.dim);
+        top.cut_right(6.0);
+    }
+    ui.text(&fit_single_line(ui, name, top.w, 12.6, 700), top, 12.6, 700, c.text);
+
+    let meta = if total > 0 {
+        format!("{} / {}", bytes(done), bytes(total))
+    } else {
+        bytes(done)
+    };
+    let mr = r.cut_top(14.0);
+    ui.text(&fit_single_line(ui, &meta, mr.w, 10.8, 500), mr, 10.8, 500, c.dim);
+
+    r.cut_top(2.0);
+    ui.wavy_progress("shelf:drop:incoming:wave", r.cut_top(12.0), frac, c.accent, c.track, true);
 }
 
 fn draw_drop_footer(ui: &mut Ui, fr: &mut Rect) {

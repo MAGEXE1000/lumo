@@ -1063,6 +1063,57 @@ fn is_shell_overlay(class: &str, exe: &str) -> bool {
         || name.eq_ignore_ascii_case("ShellExperienceHost")
 }
 
+/// Whether a window class or executable belongs to a screenshot/snipping overlay.
+fn is_screenshot_overlay(class: &str, exe: &str) -> bool {
+    if matches!(
+        class,
+        "ScreenClippingHost"
+            | "Microsoft-Windows-SnipperToolbar"
+            | "Microsoft-Windows-SnipperCaptureForm"
+            | "Microsoft-Windows-SnipperEditor"
+    ) {
+        return true;
+    }
+    let name = file_stem(exe);
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "screenclippinghost"
+            | "snippingtool"
+            | "screensketch"
+            | "snippingtoolhost"
+            | "sharex"
+            | "lightshot"
+            | "greenshot"
+            | "flameshot"
+            | "picpick"
+            | "gyazo"
+            | "snipaste"
+    )
+}
+
+/// Whether `h` belongs to a screenshot/snipping overlay so Lumo keeps open menus and panels visible.
+pub fn screenshot_overlay(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    unsafe {
+        let w = hwnd(h);
+        let mut p = 0;
+        GetWindowThreadProcessId(w, Some(&mut p));
+        if p == 0 || p == GetCurrentProcessId() {
+            return false;
+        }
+        let c = class(w);
+        if c == "ApplicationFrameWindow" {
+            if let Ok(inner) = FindWindowExW(Some(w), None, w!("Windows.UI.Core.CoreWindow"), None) {
+                GetWindowThreadProcessId(inner, Some(&mut p));
+            }
+        }
+        let exe = process_path(p).unwrap_or_default();
+        is_screenshot_overlay(&c, &exe)
+    }
+}
+
 /// Whether `h` belongs to a native Windows shell overlay (Start menu, Search, Task View, etc.).
 pub fn shell_overlay(h: isize) -> bool {
     if h == 0 {
@@ -1669,6 +1720,18 @@ mod tests {
         assert!(!is_shell_overlay("CabinetWClass", r"C:\Windows\explorer.exe"));
         assert!(!is_shell_overlay("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(!is_shell_overlay("GLFW30", r"C:\Program Files\Java\bin\javaw.exe"));
+    }
+    #[test]
+    fn screenshot_overlay_matches_snipping_tools_and_excludes_normal_apps() {
+        assert!(is_screenshot_overlay("Windows.UI.Core.CoreWindow", r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\ScreenClippingHost.exe"));
+        assert!(is_screenshot_overlay("ScreenClippingHost", ""));
+        assert!(is_screenshot_overlay("Microsoft-Windows-SnipperToolbar", r"C:\Windows\System32\SnippingTool.exe"));
+        assert!(is_screenshot_overlay("Qt5QWindowIcon", r"C:\Program Files\Flameshot\flameshot.exe"));
+        assert!(is_screenshot_overlay("WindowsForms10.Window", r"C:\Program Files\ShareX\ShareX.exe"));
+        assert!(is_screenshot_overlay("AnyClass", r"C:\Users\User\AppData\Local\Programs\Snipaste.exe"));
+        assert!(!is_screenshot_overlay("CabinetWClass", r"C:\Windows\explorer.exe"));
+        assert!(!is_screenshot_overlay("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(!is_screenshot_overlay("WINDOWSCLIENT", r"C:\Roblox\RobloxPlayerBeta.exe"));
     }
     #[test]
     fn space_tile_rects_cover_all_five_layouts_without_overlap() {

@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,10 +60,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -139,17 +138,15 @@ fun QrScannerOverlay(
                 Text(
                     text = if (permissionDenied) "Camera permission needed" else "Starting camera…",
                     color = LumoColors.TextPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleLarge,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = "Allow camera access to scan Lumo's QR code, or enter your PC IP and PIN manually.",
                     color = LumoColors.TextSecondary,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 20.sp
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(24.dp))
                 if (permissionDenied) {
@@ -158,10 +155,10 @@ fun QrScannerOverlay(
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = LumoColors.Accent,
-                            contentColor = Color(0xFF041019)
+                            contentColor = LumoColors.OnAccent
                         )
                     ) {
-                        Text("Allow camera", fontWeight = FontWeight.SemiBold)
+                        Text("Allow camera", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -179,14 +176,13 @@ fun QrScannerOverlay(
             Text(
                 text = "Scan Lumo QR",
                 color = LumoColors.TextPrimary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold
+                style = MaterialTheme.typography.titleLarge
             )
             Box(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .background(Color(0x9914161D))
+                    .background(Color(0xAA0D0D0D))
                     .clickable(onClick = onClose),
                 contentAlignment = Alignment.Center
             ) {
@@ -205,24 +201,23 @@ fun QrScannerOverlay(
         ) {
             invalidQrBanner?.let { msg ->
                 LumoBentoCard(
-                    containerColor = Color(0xDD1A1416),
-                    borderColor = LumoColors.Danger.copy(alpha = 0.4f),
+                    containerColor = Color(0xEE120A0A),
+                    borderColor = LumoColors.Danger.copy(alpha = 0.45f),
                     cornerRadius = 14.dp,
                     modifier = Modifier.padding(bottom = 14.dp)
                 ) {
                     Text(
                         text = msg,
                         color = LumoColors.Danger,
-                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
             }
             Text(
                 text = "Open File Shelf → Phone Drop on your PC",
-                color = Color(0xFFE5E7EB),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                color = LumoColors.TextPrimary,
+                style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(10.dp))
@@ -230,8 +225,7 @@ fun QrScannerOverlay(
                 Text(
                     text = "Enter manually instead",
                     color = LumoColors.Accent,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }
@@ -389,7 +383,7 @@ private fun ScannerReticleOverlay() {
             )
         }
         clipPath(holePath, clipOp = ClipOp.Difference) {
-            drawRect(Color(0xAA07080C))
+            drawRect(Color(0xBB000000))
         }
 
         // Crisp sky-blue corner brackets

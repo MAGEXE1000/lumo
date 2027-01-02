@@ -320,6 +320,56 @@ impl App {
         if !open && n > 0 || n > LARGE {
             icons.retain(|k, _| !k.starts_with(BIG) || shot.as_ref() == Some(k));
         }
+        // While Task Manager is open, bound transient process icon growth via LRU eviction.
+        if matches!(self.panel(), Some(What::Tasks)) && icons.len() > 56 {
+            let mut essential: std::collections::HashSet<String> = self
+                .st
+                .tasks
+                .iter()
+                .map(|t| t.id.clone())
+                .chain(self.st.taskbar_pins.iter().cloned())
+                .chain(self.st.cfg.bar.icons.values().cloned())
+                .collect();
+            for c in &self.st.live_calls {
+                essential.insert(c.activity.icon_key.clone());
+            }
+            if let Some(c) = &self.st.live_call {
+                essential.insert(c.activity.icon_key.clone());
+            }
+            if let Some(r) = &self.st.live_recording {
+                essential.insert(r.activity.icon_key.clone());
+            }
+            let lru = self.st.icon_lru.borrow();
+            let mut newest: Vec<(String, u64)> = icons
+                .keys()
+                .filter_map(|k| Some((k.clone(), *lru.get(k)?)))
+                .collect();
+            newest.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
+            for (k, _) in newest.into_iter().take(48) {
+                essential.insert(k);
+            }
+            drop(lru);
+            let mut evicted = Vec::new();
+            icons.retain(|k, v| {
+                let keep = k.starts_with("tray:") || essential.contains(k);
+                if !keep {
+                    if let Some(bmp) = v.as_ref() {
+                        bmp.evict_gpu();
+                    }
+                    evicted.push(k.clone());
+                }
+                keep
+            });
+            drop(icons);
+            if !evicted.is_empty() {
+                let mut lru = self.st.icon_lru.borrow_mut();
+                let mut cols = self.st.icon_colors.borrow_mut();
+                for k in &evicted {
+                    lru.remove(k);
+                    cols.remove(k);
+                }
+            }
+        }
     }
 
     // The list.

@@ -1,36 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep obsidian background -->
-    <path android:pathData="M0,0h108v108h-108z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="108"
-                android:endY="108"
-                android:startX="0"
-                android:startY="0"
-                android:type="linear">
-                <item android:color="#10131B" android:offset="0" />
-                <item android:color="#08090D" android:offset="1" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Subtle glowing sky-blue atmospheric halo -->
-    <path android:pathData="M54,12 A42,42 0 1,1 53.99,12 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:centerX="54"
-                android:centerY="46"
-                android:gradientRadius="44"
-                android:type="radial">
-                <item android:color="#4038BDF8" android:offset="0" />
-                <item android:color="#1238BDF8" android:offset="0.55" />
-                <item android:color="#000B0C10" android:offset="1" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <path
+        android:fillColor="#000000"
+        android:pathData="M0,0h108v108h-108z" />
 </vector>

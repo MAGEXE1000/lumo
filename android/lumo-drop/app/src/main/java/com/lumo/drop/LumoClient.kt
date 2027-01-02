@@ -1,6 +1,9 @@
 package com.lumo.drop
 
 import android.os.Build
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.DatagramPacket
@@ -8,10 +11,13 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -32,7 +38,17 @@ class LumoHttpException(
     message: String
 ) : IOException(message)
 
+class UnpairedException(
+    message: String = "Unpaired on PC — Scan QR code to pair again"
+) : IOException(message)
+
+class LumoTransferCanceledException : IOException("Transfer canceled")
+
 object LumoClient {
+
+    private const val SOCKET_SEND_BUFFER_BYTES = 1024 * 1024
+    private const val SOCKET_RECV_BUFFER_BYTES = 128 * 1024
+    private const val PROGRESS_THROTTLE_MS = 60L
 
     fun friendlyDeviceName(): String {
         val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
@@ -116,9 +132,12 @@ object LumoClient {
             val code = conn.responseCode
             val body = readResponseBody(conn, code)
             if (code !in 200..299) {
+                if (Protocol.isUnpairedHttpResponse(code, body)) {
+                    throw UnpairedException()
+                }
                 throw LumoHttpException(
                     code,
-                    if (code == 401 || code == 403) "PC unpaired or token revoked" else "HTTP $code"
+                    if (code == 403) "PC rejected request" else "HTTP $code"
                 )
             }
             val parsed = Protocol.parsePingResponse(body)
@@ -142,13 +161,17 @@ object LumoClient {
     }
 
     /**
-     * Races cached `last_ip:port` `/api/ping` (150ms connect timeout) IN PARALLEL with
+     * Races cached `last_ip:port` `/api/ping` (100ms connect timeout) IN PARALLEL with
      * UDP broadcast + directed subnet broadcast discovery on `udpPort` (48322).
-     * Returns whichever responds first!
+     *
+     * Every UDP `LUMO_HERE` hit is strictly verified via authenticated `/api/ping` before
+     * returning, so an unpaired/revoked token NEVER silently passes as Ready and immediately
+     * surfaces `UnpairedException`.
      */
     fun discoverFast(pc: PairedPc): Result<DiscoveredPc> {
         val hasCachedIp = pc.lastIp.isNotBlank()
         val winner = AtomicReference<DiscoveredPc?>(null)
+        val unpairedError = AtomicReference<UnpairedException?>(null)
         val authError = AtomicReference<Throwable?>(null)
         val cancelled = AtomicBoolean(false)
         val done = CountDownLatch(1)
@@ -173,8 +196,17 @@ object LumoClient {
                             done.countDown()
                         }
                     }.onFailure { err ->
-                        if (err is LumoHttpException && (err.statusCode == 401 || err.statusCode == 403)) {
-                            authError.compareAndSet(null, err)
+                        when (err) {
+                            is UnpairedException -> {
+                                unpairedError.compareAndSet(null, err)
+                                cancelled.set(true)
+                                done.countDown()
+                            }
+                            is LumoHttpException -> {
+                                if (err.statusCode == 403) {
+                                    authError.compareAndSet(null, err)
+                                }
+                            }
                         }
                     }
                 } finally {
@@ -186,15 +218,45 @@ object LumoClient {
 
         pool.execute {
             try {
-                val hit = discoverUdp(
+                val udpHit = discoverUdp(
                     pcId = pc.pcId,
                     udpPort = pc.udpPort,
                     cancelled = cancelled,
                     timeoutMs = Protocol.UDP_DISCOVERY_TIMEOUT_MS
                 )
-                if (hit != null && winner.compareAndSet(null, hit)) {
-                    cancelled.set(true)
-                    done.countDown()
+                if (udpHit != null && !cancelled.get()) {
+                    // Verify token via /api/ping before accepting UDP hit
+                    val verified = ping(
+                        host = udpHit.host,
+                        port = udpHit.port,
+                        token = pc.token,
+                        expectedPcId = pc.pcId,
+                        connectTimeoutMs = 250,
+                        readTimeoutMs = 450
+                    )
+                    verified.onSuccess { pingHit ->
+                        val combined = pingHit.copy(
+                            latencyMs = (udpHit.latencyMs + pingHit.latencyMs).coerceAtLeast(1L),
+                            viaUdp = true
+                        )
+                        if (winner.compareAndSet(null, combined)) {
+                            cancelled.set(true)
+                            done.countDown()
+                        }
+                    }.onFailure { err ->
+                        when (err) {
+                            is UnpairedException -> {
+                                unpairedError.compareAndSet(null, err)
+                                cancelled.set(true)
+                                done.countDown()
+                            }
+                            is LumoHttpException -> {
+                                if (err.statusCode == 403) {
+                                    authError.compareAndSet(null, err)
+                                }
+                            }
+                        }
+                    }
                 }
             } finally {
                 allFinished.countDown()
@@ -203,10 +265,12 @@ object LumoClient {
         }
 
         return try {
-            done.await(Protocol.UDP_DISCOVERY_TIMEOUT_MS + 250L, TimeUnit.MILLISECONDS)
+            done.await(Protocol.UDP_DISCOVERY_TIMEOUT_MS + 450L, TimeUnit.MILLISECONDS)
             cancelled.set(true)
+            val unpaired = unpairedError.get()
             val found = winner.get()
             when {
+                unpaired != null -> Result.failure(unpaired)
                 found != null -> Result.success(found)
                 authError.get() != null -> Result.failure(authError.get()!!)
                 else -> Result.failure(
@@ -252,7 +316,7 @@ object LumoClient {
 
                 while (System.currentTimeMillis() < deadlineMs) {
                     val now = System.currentTimeMillis()
-                    if (now - lastResendMs >= 320L) {
+                    if (now - lastResendMs >= Protocol.UDP_BURST_INTERVAL_MS) {
                         sendBurst()
                         lastResendMs = now
                     }
@@ -321,7 +385,7 @@ object LumoClient {
 
                 while (!cancelled.get() && System.currentTimeMillis() < deadlineMs) {
                     val now = System.currentTimeMillis()
-                    if (now - lastResendMs >= 220L) {
+                    if (now - lastResendMs >= Protocol.UDP_BURST_INTERVAL_MS) {
                         sendBurst()
                         lastResendMs = now
                     }
@@ -373,8 +437,11 @@ object LumoClient {
     }
 
     /**
-     * Streaming file upload: `PUT /api/upload?name=<percent-encoded-filename>`
-     * Streams directly from `inputStream` in 64 KB chunks with zero full-file RAM buffering.
+     * Ultra-fast raw HTTP/1.1 streaming upload over `java.net.Socket`.
+     * - `tcpNoDelay = true`, 1 MB send buffer, 128 KB receive buffer, 256 KB buffered output
+     * - Supports both `Content-Length` (when size is known) and `Transfer-Encoding: chunked`
+     * - Immediate abort (< 10 ms) when `cancelFlag` flips or the caller closes the registered socket
+     * - Throttled progress updates (~60 ms) with smoothed throughput
      */
     fun uploadStream(
         host: String,
@@ -385,71 +452,193 @@ object LumoClient {
         knownSizeBytes: Long,
         batchIndex: Int = 1,
         batchTotal: Int = 1,
+        cancelFlag: AtomicBoolean = AtomicBoolean(false),
+        onSocketOpen: (Socket?) -> Unit = {},
         onProgress: (bytesSent: Long, totalBytes: Long, speedBytesPerSec: Long) -> Unit = { _, _, _ -> }
     ): Result<UploadResult> = runCatching {
-        val safeName = Protocol.sanitizeFilename(filename)
-        val url = URL(Protocol.buildUploadUrl(host, port, safeName))
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
-            connectTimeout = 4000
-            readTimeout = 30000
-            doOutput = true
-            useCaches = false
-            setRequestProperty(Protocol.HEADER_TOKEN, token)
-            setRequestProperty("Content-Type", "application/octet-stream")
-            Protocol.formatBatchHeader(batchIndex, batchTotal)?.let {
-                setRequestProperty(Protocol.HEADER_BATCH, it)
-            }
-            if (knownSizeBytes >= 0L) {
-                setFixedLengthStreamingMode(knownSizeBytes)
-            } else {
-                setChunkedStreamingMode(Protocol.UPLOAD_CHUNK_BYTES)
-            }
-        }
+        if (cancelFlag.get()) throw LumoTransferCanceledException()
 
+        val safeName = Protocol.sanitizeFilename(filename)
+        val encodedName = Protocol.percentEncode(safeName)
+        val hostHeader = if (host.contains(':') && !host.startsWith('[')) "[$host]:$port" else "$host:$port"
+        val useChunked = knownSizeBytes < 0L
+
+        val socket = Socket()
         try {
+            socket.tcpNoDelay = true
+            socket.sendBufferSize = SOCKET_SEND_BUFFER_BYTES
+            socket.receiveBufferSize = SOCKET_RECV_BUFFER_BYTES
+            socket.soTimeout = 30000
+            onSocketOpen(socket)
+
+            if (cancelFlag.get()) throw LumoTransferCanceledException()
+            socket.connect(InetSocketAddress(host, port), 3500)
+            if (cancelFlag.get()) throw LumoTransferCanceledException()
+
+            val out = BufferedOutputStream(socket.getOutputStream(), Protocol.UPLOAD_CHUNK_BYTES)
+            val headers = buildString(256) {
+                append("PUT /api/upload?name=").append(encodedName).append(" HTTP/1.1\r\n")
+                append("Host: ").append(hostHeader).append("\r\n")
+                append(Protocol.HEADER_TOKEN).append(": ").append(token).append("\r\n")
+                append("Content-Type: application/octet-stream\r\n")
+                Protocol.formatBatchHeader(batchIndex, batchTotal)?.let { batch ->
+                    append(Protocol.HEADER_BATCH).append(": ").append(batch).append("\r\n")
+                }
+                if (useChunked) {
+                    append("Transfer-Encoding: chunked\r\n")
+                } else {
+                    append("Content-Length: ").append(knownSizeBytes).append("\r\n")
+                }
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(headers.toByteArray(StandardCharsets.US_ASCII))
+
             val buffer = ByteArray(Protocol.UPLOAD_CHUNK_BYTES)
+            val crlf = "\r\n".toByteArray(StandardCharsets.US_ASCII)
             var totalSent = 0L
             val startNs = System.nanoTime()
             var lastEmitMs = 0L
             var smoothedBps = 0L
 
-            conn.outputStream.use { os ->
-                while (true) {
-                    val read = inputStream.read(buffer)
-                    if (read == -1) break
-                    if (read == 0) continue
-                    os.write(buffer, 0, read)
-                    totalSent += read
+            while (true) {
+                if (cancelFlag.get()) throw LumoTransferCanceledException()
+                val read = inputStream.read(buffer)
+                if (read == -1) break
+                if (read == 0) continue
 
-                    val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    if (elapsedMs - lastEmitMs >= 50L || (knownSizeBytes > 0L && totalSent >= knownSizeBytes)) {
-                        val instantBps = (totalSent * 1000L) / elapsedMs
-                        smoothedBps = if (smoothedBps == 0L) instantBps else ((smoothedBps * 3L) + instantBps) / 4L
-                        onProgress(totalSent, knownSizeBytes, smoothedBps)
-                        lastEmitMs = elapsedMs
-                    }
+                if (useChunked) {
+                    val chunkHeader = (read.toString(16) + "\r\n").toByteArray(StandardCharsets.US_ASCII)
+                    out.write(chunkHeader)
+                    out.write(buffer, 0, read)
+                    out.write(crlf)
+                } else {
+                    out.write(buffer, 0, read)
                 }
-                os.flush()
+                totalSent += read
+
+                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                if (elapsedMs - lastEmitMs >= PROGRESS_THROTTLE_MS ||
+                    (!useChunked && knownSizeBytes > 0L && totalSent >= knownSizeBytes)
+                ) {
+                    val instantBps = (totalSent * 1000L) / elapsedMs
+                    smoothedBps = if (smoothedBps == 0L) instantBps else ((smoothedBps * 3L) + instantBps) / 4L
+                    onProgress(totalSent, knownSizeBytes, smoothedBps)
+                    lastEmitMs = elapsedMs
+                }
             }
+
+            if (cancelFlag.get()) throw LumoTransferCanceledException()
+
+            if (useChunked) {
+                out.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+            }
+            out.flush()
 
             val finalElapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             val finalBps = (totalSent * 1000L) / finalElapsedMs
-            onProgress(totalSent, if (knownSizeBytes >= 0L) knownSizeBytes else totalSent, finalBps)
+            onProgress(totalSent, if (useChunked) totalSent else knownSizeBytes, finalBps)
 
-            val code = conn.responseCode
-            val body = readResponseBody(conn, code)
+            val (code, body) = readRawHttpResponse(socket.getInputStream())
+            if (cancelFlag.get()) throw LumoTransferCanceledException()
             if (code !in 200..299) {
+                if (Protocol.isUnpairedHttpResponse(code, body)) {
+                    throw UnpairedException()
+                }
                 val hint = when (code) {
-                    401, 403 -> "PC rejected token — try pairing again."
+                    403 -> "PC rejected token — try pairing again."
                     else -> "Upload failed (HTTP $code)"
                 }
                 throw LumoHttpException(code, hint)
             }
             Protocol.parseUploadResponse(body) ?: UploadResult(ok = true, name = safeName, size = totalSent)
+        } catch (e: IOException) {
+            if (cancelFlag.get()) throw LumoTransferCanceledException()
+            throw e
         } finally {
-            conn.disconnect()
+            onSocketOpen(null)
+            runCatching { socket.close() }
         }
+    }
+
+    private fun readRawHttpResponse(rawIn: InputStream): Pair<Int, String> {
+        val inp = BufferedInputStream(rawIn, 8192)
+        val headerBuf = ByteArrayOutputStream(512)
+        var state = 0
+        while (true) {
+            val b = inp.read()
+            if (b == -1) break
+            headerBuf.write(b)
+            state = when {
+                state == 0 && b == '\r'.code -> 1
+                state == 1 && b == '\n'.code -> 2
+                state == 2 && b == '\r'.code -> 3
+                state == 3 && b == '\n'.code -> 4
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (state == 4) break
+            if (headerBuf.size() > 32 * 1024) throw IOException("Response header too large")
+        }
+
+        val headerText = headerBuf.toString(StandardCharsets.US_ASCII.name())
+        val lines = headerText.split("\r\n")
+        val statusLine = lines.firstOrNull().orEmpty()
+        val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
+            ?: throw IOException("Invalid response from PC")
+
+        var contentLength: Int? = null
+        var isChunked = false
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val key = line.substring(0, colon).trim().lowercase(Locale.US)
+            val value = line.substring(colon + 1).trim()
+            if (key == "content-length") {
+                contentLength = value.toIntOrNull()
+            } else if (key == "transfer-encoding" && value.contains("chunked", ignoreCase = true)) {
+                isChunked = true
+            }
+        }
+
+        val bodyBytes = when {
+            isChunked -> readChunkedBody(inp)
+            contentLength != null -> readFixedBody(inp, contentLength.coerceIn(0, 1024 * 1024))
+            else -> inp.readBytes()
+        }
+        return code to String(bodyBytes, StandardCharsets.UTF_8)
+    }
+
+    private fun readFixedBody(inp: InputStream, length: Int): ByteArray {
+        val out = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val n = inp.read(out, offset, length - offset)
+            if (n == -1) break
+            offset += n
+        }
+        return if (offset == length) out else out.copyOf(offset)
+    }
+
+    private fun readChunkedBody(inp: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val lineBuf = ByteArrayOutputStream()
+        while (true) {
+            lineBuf.reset()
+            while (true) {
+                val b = inp.read()
+                if (b == -1 || b == '\n'.code) break
+                if (b != '\r'.code) lineBuf.write(b)
+            }
+            val sizeToken = lineBuf.toString(StandardCharsets.US_ASCII.name()).trim().substringBefore(';')
+            val chunkSize = sizeToken.toIntOrNull(16) ?: break
+            if (chunkSize <= 0) break
+            out.write(readFixedBody(inp, chunkSize))
+            // Consume trailing CRLF
+            val r = inp.read()
+            if (r == '\r'.code) inp.read()
+        }
+        return out.toByteArray()
     }
 
     /**
@@ -481,8 +670,11 @@ object LumoClient {
             val code = conn.responseCode
             val body = readResponseBody(conn, code)
             if (code !in 200..299) {
+                if (Protocol.isUnpairedHttpResponse(code, body)) {
+                    throw UnpairedException()
+                }
                 val hint = when (code) {
-                    401, 403 -> "PC rejected token — try pairing again."
+                    403 -> "PC rejected token — try pairing again."
                     else -> "Send failed (HTTP $code)"
                 }
                 throw LumoHttpException(code, hint)

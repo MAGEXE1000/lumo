@@ -43,12 +43,13 @@ data class UploadResult(
 object Protocol {
     const val DEFAULT_TCP_PORT = 48321
     const val DEFAULT_UDP_PORT = 48322
-    const val UPLOAD_CHUNK_BYTES = 64 * 1024
+    const val UPLOAD_CHUNK_BYTES = 256 * 1024
     const val MAX_TEXT_BYTES = 256 * 1024
-    const val CACHED_PING_CONNECT_TIMEOUT_MS = 150
-    const val CACHED_PING_READ_TIMEOUT_MS = 350
-    const val UDP_DISCOVERY_TIMEOUT_MS = 1200
-    const val AUTO_DISMISS_MS = 650L
+    const val CACHED_PING_CONNECT_TIMEOUT_MS = 100
+    const val CACHED_PING_READ_TIMEOUT_MS = 220
+    const val UDP_DISCOVERY_TIMEOUT_MS = 1000
+    const val UDP_BURST_INTERVAL_MS = 140L
+    const val AUTO_DISMISS_MS = 2000L
     const val HEADER_DEVICE_NAME = "X-Device-Name"
     const val HEADER_TOKEN = "X-Lumo-Token"
     const val HEADER_BATCH = "X-Lumo-Batch"
@@ -401,6 +402,13 @@ object Protocol {
         val obj = parseJsonObject(json) ?: return false
         return obj["ok"] as? Boolean ?: false
     }
+
+    /**
+     * Returns true when an HTTP error response indicates the PC revoked/unpaired this phone.
+     * Matches HTTP 401 Unauthorized or HTTP 403 whose body mentions "unpaired".
+     */
+    fun isUnpairedHttpResponse(statusCode: Int, body: String): Boolean =
+        statusCode == 401 || (statusCode == 403 && body.contains("unpaired", ignoreCase = true))
 
     fun formatBytes(bytes: Long): String {
         val b = bytes.coerceAtLeast(0L)

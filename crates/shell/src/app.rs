@@ -119,6 +119,8 @@ pub enum Tick {
     Tasks,
     /// Lightweight ~30 FPS atmospheric weather animation tick ONLY while `What::Weather` is open.
     WeatherAnim,
+    /// 60 FPS `libraries.dev/waves` Distortion Wave tick ONLY while a Phone Drop wave is playing.
+    DropWave,
 }
 
 struct TrayMenu {
@@ -721,7 +723,7 @@ impl App {
         !matches!(self.grab, crate::input::Grab::None)
             || self.st.toast.is_some()
             || self.screens.iter().any(|s| s.is_animating())
-            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal))
+            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal | Tick::DropWave))
     }
 
     /// Repaint what changed and find out when something happens next.
@@ -983,12 +985,19 @@ impl App {
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         let keep_live = self.st.cfg.alerts.keep_live_visible;
         let live_shown = self.st.active_live().is_some()
-            && (self.panel() == Some(&What::Call) || self.screens.iter().any(|s| s.side.shows(Island::Activity, keep_live)));
+            && (matches!(self.panel(), Some(What::Call | What::Home)) || self.screens.iter().any(|s| s.side.shows(Island::Activity, keep_live)));
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
         } else if (live_shown && self.visible && !self.game) || (music_view && playing) {
-            self.after(Tick::Second, 1000);
+            // Only arm when not already waiting so hover / 30Hz CallLevels never starve the 1s tick!
+            if !self.waiting(Tick::Second) {
+                let wait_ms = self.st.active_live().map_or(1000, |l| {
+                    let rem = 1000 - (Instant::now().saturating_duration_since(l.started).subsec_millis() as u64);
+                    rem.clamp(15, 1000)
+                });
+                self.after(Tick::Second, wait_ms);
+            }
         } else {
             self.cancel(Tick::Second);
         }
@@ -1024,7 +1033,13 @@ impl App {
         let code_collapse = self.st.code.as_ref().and_then(|c| (!c.compact).then_some(c.copied_at? + Duration::from_millis(750)));
         let toast_end = self.st.toast.as_ref().filter(|t| !t.is_paused()).map(|t| t.until);
         let undo_end = self.st.undo.as_ref().map(|u| u.until);
-        let demo_call_end = self.st.live_call.as_ref().and_then(|c| c.demo_until);
+        let demo_call_end = self
+            .st
+            .live_calls
+            .iter()
+            .filter_map(|c| c.demo_until)
+            .min()
+            .or_else(|| self.st.live_call.as_ref().and_then(|c| c.demo_until));
         let demo_rec_end = self.st.live_recording.as_ref().and_then(|c| c.demo_until);
         let bright_end = self.st.brightness_osd.map(|(_, t)| t);
         let app_vol_end = self.st.app_vol_osd.as_ref().map(|o| o.until);
@@ -1128,7 +1143,17 @@ impl App {
                         c.compact = true;
                     }
                 }
-                if self.st.live_call.as_ref().is_some_and(|c| c.demo_until.is_some_and(|t| t <= now)) {
+                let before_calls = self.st.live_calls.len();
+                self.st.live_calls.retain(|c| !c.demo_until.is_some_and(|t| t <= now));
+                if self.st.live_calls.len() != before_calls {
+                    self.st.sync_focused_call();
+                    if self.st.active_call().is_none() {
+                        self.st.call_levels = Default::default();
+                        if self.panel() == Some(&What::Call) && self.st.active_recording().is_none() {
+                            self.close(false);
+                        }
+                    }
+                } else if self.st.live_call.as_ref().is_some_and(|c| c.demo_until.is_some_and(|t| t <= now)) {
                     self.st.live_call = None;
                     self.st.call_levels = Default::default();
                     if self.panel() == Some(&What::Call) && self.st.active_recording().is_none() {
@@ -1161,6 +1186,10 @@ impl App {
             }
             Tick::Haul => self.haul(),
             Tick::Look => {
+                if !self.visible {
+                    self.after(Tick::Look, 4000);
+                    return;
+                }
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
@@ -1448,11 +1477,15 @@ impl App {
             }
             Tick::Tasks => {
                 if matches!(self.panel(), Some(What::Tasks)) {
-                    let ms = match self.st.tasks_mgr.tab {
-                        TaskTab::Performance => 1500,
-                        TaskTab::Processes | TaskTab::Details => 2500,
-                        TaskTab::Services => 5000,
-                        TaskTab::Startup => return,
+                    let ms = if self.st.tasks_mgr.snapshot.is_none() {
+                        450
+                    } else {
+                        match self.st.tasks_mgr.tab {
+                            TaskTab::Performance => 1500,
+                            TaskTab::Processes | TaskTab::Details => 2500,
+                            TaskTab::Services => 5000,
+                            TaskTab::Startup => return,
+                        }
                     };
                     self.refresh_tasks_snapshot();
                     self.after(Tick::Tasks, ms);
@@ -1465,6 +1498,18 @@ impl App {
                     self.st.weather_anim_t = (self.st.weather_anim_t + dt_ms as f32 * 0.001) % 600.0;
                     self.dirty |= topic::WEATHER;
                     self.later(Tick::WeatherAnim, dt_ms);
+                }
+            }
+            Tick::DropWave => {
+                let now = Instant::now();
+                let mut any = false;
+                for s in &mut self.screens {
+                    if s.tick_drop_wave(now) || s.drop_wave_active() {
+                        any = true;
+                    }
+                }
+                if any {
+                    self.later(Tick::DropWave, 16);
                 }
             }
         }
@@ -1485,6 +1530,10 @@ impl App {
                 }
                 // The first click on an icon may bring its program forward; the second one still needs the icon.
                 if !on && self.tray_click.is_some() {
+                    return;
+                }
+                // Win+Shift+S / Snipping Tool overlay takes focus transiently; keep the open panel & menu alive.
+                if !on && wins::screenshot_overlay(wins::foreground()) {
                     return;
                 }
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
@@ -1612,11 +1661,12 @@ impl App {
             let game_active = self.game || wins::game_running();
             let fs_mon = wins::fullscreen(h);
             for s in &self.screens {
-                // NEVER fight HWND_TOPMOST against an active/fullscreen game or covered monitor,
-                // and let a tray app's own popup appear over Quick settings.
+                // NEVER fight HWND_TOPMOST against an active/fullscreen game, covered monitor,
+                // or screenshot overlay, and let a tray app's own popup appear over Quick settings.
                 if !game_active
                     && !self.covered.contains(&s.m.id)
                     && fs_mon != Some(s.m.id)
+                    && !wins::screenshot_overlay(h)
                     && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input)
                 {
                     s.raise();
@@ -2571,8 +2621,19 @@ impl App {
             Msg::BundleImported(None) => {}
             Msg::Drop(ev) => match ev {
                 os::airdrop::DropEvent::Incoming { name, done, total, batch } => {
+                    let is_new = self.st.drop.incoming.is_none();
                     self.st.drop.incoming = Some((name, done, total));
                     self.st.drop.batch = batch;
+                    if is_new {
+                        self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
+                        self.revealed = Some(self.st.main);
+                        self.later(Tick::DropWave, 16);
+                    }
+                    self.dirty |= topic::VIEW | topic::PILL;
+                }
+                os::airdrop::DropEvent::Canceled { name: _ } => {
+                    self.st.drop.incoming = None;
+                    self.st.drop.batch = None;
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::Received { path, name, .. } => {
@@ -2587,6 +2648,7 @@ impl App {
                     self.st.shelf_result = Some((msg.clone(), until));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
+                    self.later(Tick::DropWave, 16);
                     self.say(tr("Phone Drop"), &msg);
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
@@ -2598,6 +2660,7 @@ impl App {
                     self.st.shelf_result = Some((msg.clone(), until));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
+                    self.later(Tick::DropWave, 16);
                     self.say(tr("Phone Drop"), &msg);
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
@@ -2623,6 +2686,7 @@ impl App {
                     ));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
+                    self.later(Tick::DropWave, 16);
                     self.say(
                         &format!("{} {phone_name}", tr("Paired with")),
                         tr("Ready — tap Share on your phone"),
@@ -2712,57 +2776,62 @@ impl App {
             LiveCall { info, activity: a.clone(), started, dismissed, demo_until: None }
         };
 
-        // 1. Real-time Calls & Parties (ignoring active Settings demo preview & recent Leave cooldown).
-        if !self.st.live_call.as_ref().is_some_and(|c| c.demo_until.is_some()) {
-            let mut detected_call = self.st.in_use.activities.iter().find(|a| a.is_call()).cloned();
-            if let Some((ref cd_key, cd_pid, cd_until)) = self.st.call_cooldown {
-                if now >= cd_until || detected_call.is_none() {
-                    self.st.call_cooldown = None;
-                } else if let Some(ref act) = detected_call {
-                    if act.key.eq_ignore_ascii_case(cd_key) || (cd_pid != 0 && act.pid == cd_pid) {
-                        detected_call = None;
-                    }
+        // 1. Real-time Calls & Parties (tracks ALL simultaneous calls/parties independently,
+        //    preserving active Settings demo previews & per-call Leave cooldown).
+        let mut detected_calls: Vec<os::privacy::Activity> = self.st.in_use.activities.iter().filter(|a| a.is_call()).cloned().collect();
+        if let Some((ref cd_key, cd_pid, cd_until)) = self.st.call_cooldown {
+            if now >= cd_until || detected_calls.is_empty() {
+                self.st.call_cooldown = None;
+            } else {
+                detected_calls.retain(|act| !act.key.eq_ignore_ascii_case(cd_key) && (cd_pid == 0 || act.pid != cd_pid));
+            }
+        }
+        let mut next_calls: Vec<LiveCall> = self.st.live_calls.iter().filter(|c| c.demo_until.is_some()).cloned().collect();
+        let mut joined_banners: Vec<(String, String, String)> = Vec::new();
+        for act in &detected_calls {
+            if let Some(existing) = self.st.live_calls.iter().find(|c| c.demo_until.is_none() && c.activity.key.eq_ignore_ascii_case(&act.key)) {
+                next_calls.push(make_live(act, existing.started, existing.dismissed));
+            } else {
+                let live = make_live(act, now, false);
+                joined_banners.push((live.info.app.clone(), live.info.detail.clone(), live.activity.icon_key.clone()));
+                next_calls.push(live);
+            }
+        }
+        let ended_calls: Vec<LiveCall> = self
+            .st
+            .live_calls
+            .iter()
+            .filter(|c| c.demo_until.is_none() && !detected_calls.iter().any(|a| a.key.eq_ignore_ascii_case(&c.activity.key)))
+            .cloned()
+            .collect();
+        self.st.live_calls = next_calls;
+        self.st.sync_focused_call();
+        if self.st.cfg.alerts.live_calls && self.st.cfg.alerts.call_banners && !self.quiet() && !self.game {
+            for (banner_title, banner_body, banner_aumid) in joined_banners {
+                let n = notify::Note { id: 0, app: banner_title.clone(), aumid: banner_aumid, title: banner_title, body: banner_body, at: util::now(), face: None, link: None };
+                self.enqueue_toast(Toast::new(n, Duration::from_millis(4500), To::Sender), false);
+            }
+            for ended in &ended_calls {
+                let secs = ended.elapsed_secs(now);
+                if secs >= 3 {
+                    let n = notify::Note {
+                        id: 0,
+                        app: ended.info.app.clone(),
+                        aumid: String::new(),
+                        title: format!("{} ended", ended.info.app),
+                        body: format!("Duration {}", lumo_core::date::countdown(secs)),
+                        at: util::now(),
+                        face: None,
+                        link: None,
+                    };
+                    self.enqueue_toast(Toast::new(n, Duration::from_secs(3), To::Sender), false);
                 }
             }
-            match (self.st.live_call.as_mut(), detected_call) {
-                (Some(cur), Some(act)) if cur.activity.key.eq_ignore_ascii_case(&act.key) => {
-                    let started = cur.started;
-                    let dismissed = cur.dismissed;
-                    *cur = make_live(&act, started, dismissed);
-                }
-                (_, Some(act)) => {
-                    let live = make_live(&act, now, false);
-                    let banner_title = live.info.app.clone();
-                    let banner_body = live.info.detail.clone();
-                    let banner_aumid = live.activity.icon_key.clone();
-                    self.st.live_call = Some(live);
-                    if self.st.cfg.alerts.live_calls && self.st.cfg.alerts.call_banners && !self.quiet() && !self.game {
-                        let n = notify::Note { id: 0, app: banner_title.clone(), aumid: banner_aumid, title: banner_title, body: banner_body, at: util::now(), face: None, link: None };
-                        self.enqueue_toast(Toast::new(n, Duration::from_millis(4500), To::Sender), false);
-                    }
-                }
-                (Some(_), None) => {
-                    let ended = self.st.live_call.take().unwrap();
-                    self.st.call_levels = Default::default();
-                    if self.panel() == Some(&What::Call) && self.st.active_recording().is_none() {
-                        self.close(false);
-                    }
-                    let secs = ended.elapsed_secs(now);
-                    if secs >= 3 && self.st.cfg.alerts.live_calls && self.st.cfg.alerts.call_banners && !self.quiet() && !self.game {
-                        let n = notify::Note {
-                            id: 0,
-                            app: ended.info.app.clone(),
-                            aumid: String::new(),
-                            title: format!("{} ended", ended.info.app),
-                            body: format!("Duration {}", lumo_core::date::countdown(secs)),
-                            at: util::now(),
-                            face: None,
-                            link: None,
-                        };
-                        self.enqueue_toast(Toast::new(n, Duration::from_secs(3), To::Sender), false);
-                    }
-                }
-                (None, None) => {}
+        }
+        if !ended_calls.is_empty() && self.st.active_call().is_none() {
+            self.st.call_levels = Default::default();
+            if self.panel() == Some(&What::Call) && self.st.active_recording().is_none() {
+                self.close(false);
             }
         }
 
@@ -3150,7 +3219,7 @@ impl App {
             }
             // What is in front on that screen decides, not only what has the keyboard.
             let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
-            if let Some(h) = [Some(front), top].into_iter().flatten().find(|h| wins::fullscreen(*h) == Some(s.m.id)) {
+            if let Some(h) = [Some(front), top].into_iter().flatten().find(|h| !wins::screenshot_overlay(*h) && wins::fullscreen(*h) == Some(s.m.id)) {
                 fs_monitors.push((s.m.id, is_game_hwnd(h) || game_running));
             }
         }
@@ -3205,7 +3274,11 @@ impl App {
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
             let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
-            let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None) || self.in_tray_menu();
+            let busy = self.shown.panel.is_some()
+                || self.shown.menu.is_some()
+                || !matches!(self.grab, crate::input::Grab::None)
+                || self.in_tray_menu()
+                || wins::screenshot_overlay(foreground);
             if !near && !busy {
                 self.revealed = None;
             } else {
@@ -3214,7 +3287,7 @@ impl App {
         }
         self.covered = covered;
         // The settings stay open next to other windows, but not on top of a video.
-        if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && wins::fullscreen(front) == Some(p.monitor)) {
+        if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && !wins::screenshot_overlay(front) && wins::fullscreen(front) == Some(p.monitor)) {
             self.close(false);
         }
         self.aside();
@@ -3589,11 +3662,15 @@ impl App {
                 if self.st.tasks_mgr.tab == TaskTab::Startup && self.st.startup_apps.is_empty() {
                     jobs::startup(&self.link);
                 }
-                let ms = match self.st.tasks_mgr.tab {
-                    TaskTab::Performance => 1500,
-                    TaskTab::Processes | TaskTab::Details => 2500,
-                    TaskTab::Services => 5000,
-                    TaskTab::Startup => 0,
+                let ms = if self.st.tasks_mgr.snapshot.is_none() {
+                    450
+                } else {
+                    match self.st.tasks_mgr.tab {
+                        TaskTab::Performance => 1500,
+                        TaskTab::Processes | TaskTab::Details => 2500,
+                        TaskTab::Services => 5000,
+                        TaskTab::Startup => 0,
+                    }
                 };
                 if ms > 0 {
                     self.after(Tick::Tasks, ms);
@@ -3860,21 +3937,39 @@ impl App {
                 .chain(self.st.taskbar_pins.iter().cloned())
                 .chain(self.st.cfg.bar.icons.values().cloned())
                 .collect();
+            for c in &self.st.live_calls {
+                keep.insert(c.activity.icon_key.clone());
+            }
             if let Some(c) = &self.st.live_call {
                 keep.insert(c.activity.icon_key.clone());
             }
             if let Some(r) = &self.st.live_recording {
                 keep.insert(r.activity.icon_key.clone());
             }
-            self.st.icons.borrow_mut().retain(|k, _| {
+            let keep_key = |k: &String| {
                 k.starts_with("tray:")
                     || keep.contains(k)
                     || k.starts_with(crate::icons::MAIL_BRAND)
                     || k.starts_with(crate::icons::BRAND)
                     || k.starts_with(crate::icons::WALL_PRESET)
                     || k.starts_with(crate::icons::FACE)
-            });
-            self.after(Tick::Trim, 900);
+            };
+            {
+                let mut icons = self.st.icons.borrow_mut();
+                icons.retain(|k, _| keep_key(k));
+                icons.shrink_to_fit();
+            }
+            {
+                let mut lru = self.st.icon_lru.borrow_mut();
+                lru.retain(|k, _| keep_key(k));
+                lru.shrink_to_fit();
+            }
+            {
+                let mut cols = self.st.icon_colors.borrow_mut();
+                cols.retain(|k, _| keep_key(k));
+                cols.shrink_to_fit();
+            }
+            self.after(Tick::Trim, 350);
         }
         if p.what == What::Weather {
             self.st.weather_menu = false;
@@ -4938,6 +5033,9 @@ impl App {
     pub fn trim_while_open(&mut self) {
         self.thin_out();
         self.gfx.trim_scratch();
+        if util::process_memory().1 > 32 * 1024 * 1024 {
+            self.gfx.trim();
+        }
     }
 
     /// Strict `< 20 MB` RAM reclamation: evict unused icon/wallpaper/panel caches, drop idle DWM
@@ -5001,6 +5099,9 @@ impl App {
             let mut keep: std::collections::HashSet<String> = self.st.tasks.iter().map(|t| t.id.clone()).collect();
             for id in self.st.cfg.bar.icons.values() {
                 keep.insert(id.clone());
+            }
+            for c in &self.st.live_calls {
+                keep.insert(c.activity.icon_key.clone());
             }
             if let Some(c) = &self.st.live_call {
                 keep.insert(c.activity.icon_key.clone());
@@ -5327,8 +5428,15 @@ impl App {
     /// Activate one specific live activity entry cleanly on both the bar pill and open activity panel.
     pub fn select_activity(&mut self, pick: ActivityPick, monitor: isize) {
         match pick {
-            ActivityPick::Call => {
+            ActivityPick::Call(key) => {
+                self.st.active_call_key = Some(key);
                 self.st.activity_focus = ActivityFocus::Call;
+                self.st.sync_focused_call();
+                let target = self.st.active_call().filter(|c| c.demo_until.is_none()).map(|c| c.activity.call_target());
+                if target != self.call_target {
+                    self.call_target = target.clone();
+                    let _ = self.to.audio.send(audio::Cmd::CallTarget(target));
+                }
                 if self.panel() == Some(&What::Music) {
                     self.open(What::Call, Some(monitor), None);
                 }
@@ -5948,7 +6056,8 @@ impl App {
         self.tasks_sampling = true;
         let include_svc = self.st.tasks_mgr.tab == TaskTab::Services;
         let need_ports = self.st.draft(Field::TasksSearch).contains(':');
-        jobs::tasks_sample(&self.link, self.tasks_sampler.clone(), include_svc, need_ports);
+        let include_net = self.st.tasks_mgr.tab == TaskTab::Performance;
+        jobs::tasks_sample(&self.link, self.tasks_sampler.clone(), include_svc, need_ports, include_net);
     }
 
     /// Push live DSP/bus/gain parameters lock-free into a running `VoiceEngine` (zero glitches mid-call!).

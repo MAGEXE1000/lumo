@@ -584,8 +584,8 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "tasks" | "tasks-perf" => {
             let mut s = os::taskmgr::TaskMgrSampler::new();
-            let _ = s.sample(false, false);
-            let snap = s.sample(true, false);
+            let _ = s.sample(false, false, false);
+            let snap = s.sample(true, false, true);
             st.tasks_mgr.tab = if name == "tasks-perf" { TaskTab::Performance } else { TaskTab::Processes };
             if let Some(first) = snap.groups.first() {
                 st.tasks_mgr.selected_group = Some(first.key.clone());

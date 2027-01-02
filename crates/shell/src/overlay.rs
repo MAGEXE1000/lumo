@@ -975,9 +975,10 @@ impl Overlay {
                 .then(|| self.bar.iter().find(|(i, _)| *i == Island::Pill).map(|(_, s)| (s.rect, s.what.clone(), &s.glass)))
                 .flatten();
             if let Some((target_r, what, glass)) = shelf_bar.or(shelf_pop).or(pill_bar) {
-                if let Some(ref sw) = self.drop_shockwave {
+                if let Some(ref mut sw) = self.drop_shockwave {
                     let rad = views::radius(st, &what, target_r.h) * self.scale;
-                    let _ = sw.trigger(&self.gfx, px(target_r, self.scale), rad, self.scale, st.pal.accent, motion.reduced);
+                    let _ = sw.trigger(&self.gfx, px(target_r, self.scale), rad, self.scale, st.pal.accent, st.pal.dark, motion.reduced);
+                    let _ = sw.tick(&self.gfx, std::time::Instant::now());
                     let _ = glass.otp_pop(motion.notify());
                 }
             }
@@ -995,6 +996,18 @@ impl Overlay {
         }
         self.mask(st);
         Ok(true)
+    }
+
+    /// Advance the live `libraries.dev/waves` Distortion Wave frame; returns `true` while active.
+    pub fn tick_drop_wave(&mut self, now: std::time::Instant) -> bool {
+        self.drop_shockwave
+            .as_mut()
+            .is_some_and(|sw| sw.tick(&self.gfx, now).unwrap_or(false))
+    }
+
+    /// Whether a Distortion Wave animation is currently running on this screen.
+    pub fn drop_wave_active(&self) -> bool {
+        self.drop_shockwave.as_ref().is_some_and(DropShockwave::is_active)
     }
 
     /// The picture of a carried window, if any of it is on this screen.

@@ -10,6 +10,7 @@ pub mod painter;
 pub mod parts;
 pub mod play;
 pub mod thumbs;
+pub mod waves;
 
 pub use brands::{brand_color, draw_ai_thinking_dots, draw_ai_working_ring, draw_brand, Brand};
 pub use gfx::{Gfx, Layer};

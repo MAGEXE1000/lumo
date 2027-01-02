@@ -1067,10 +1067,16 @@ impl App {
         };
 
         // 1. Scrolling vertically on `Island::Activity`:
-        //    - `Shift + Wheel` cycles live activities (`Call` / `Recording` / SMTC sessions).
-        //    - Plain vertical wheel steps that active app's WASAPI volume (`delta > 0` UP = louder, `±3%` per 120 notch).
+        //    - `Shift + Wheel` always cycles live activities (`Call` / `Party` / `Recording` / SMTC).
+        //    - When 2+ activities exist and NOT hovering inline audio controls (mute/deafen/leave/stop),
+        //      plain vertical scroll smoothly cycles between live activities!
+        //    - Hovering mute/deafen/leave/stop OR with only 1 activity adjusts that app's WASAPI volume (±3%).
         if matches!(what, Some(What::Island(Island::Activity))) {
-            if win::held(VK_SHIFT) {
+            let over_inline_audio = place
+                .and_then(|p| self.screens[n].spot(slot, p))
+                .is_some_and(|(sp, _)| matches!(sp.act, Act::ToggleMicMute | Act::ToggleCallMute | Act::CallHangUp | Act::StopRecording));
+            let should_cycle = win::held(VK_SHIFT) || (self.st.live_activities().len() >= 2 && !over_inline_audio);
+            if should_cycle {
                 let steps = step_wheel("activity:cycle", 120);
                 if steps != 0 {
                     let dir: i8 = if steps > 0 { -1 } else { 1 };

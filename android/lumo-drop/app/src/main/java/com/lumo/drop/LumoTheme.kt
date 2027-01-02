@@ -1,64 +1,94 @@
 package com.lumo.drop
 
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Typography
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlin.math.PI
-import kotlin.math.sin
+import androidx.compose.ui.unit.sp
 
 object LumoColors {
-    val Bg = Color(0xFF0B0C10)
-    val Card = Color(0xFF14161D)
-    val CardElevated = Color(0xFF191C26)
-    val Border = Color(0xFF232734)
-    val BorderAccent = Color(0x5538BDF8)
-    val Accent = Color(0xFF38BDF8)
-    val AccentDeep = Color(0xFF0284C7)
-    val AccentTint = Color(0x1F38BDF8)
+    val Bg = Color(0xFF000000)
+    val Card = Color(0xFF0D0D0D)
+    val CardElevated = Color(0xFF161616)
+    val Sheet = Color(0xFF0A0A0A)
+    val Border = Color(0xFF1F1F1F)
+    val BorderAccent = Color(0x40FFFFFF)
+    val Accent = Color(0xFFFFFFFF)
+    val OnAccent = Color(0xFF000000)
+    val AccentTint = Color(0x14FFFFFF)
     val Success = Color(0xFF34D399)
-    val SuccessTint = Color(0x1F34D399)
-    val Danger = Color(0xFFF87171)
-    val DangerTint = Color(0x1FF87171)
-    val TextPrimary = Color(0xFFF3F4F6)
-    val TextSecondary = Color(0xFF9CA3AF)
-    val TextMuted = Color(0xFF6B7280)
-    val Track = Color(0xFF232838)
+    val SuccessTint = Color(0x1A34D399)
+    val Danger = Color(0xFFEF4444)
+    val DangerTint = Color(0x1AEF4444)
+    val TextPrimary = Color(0xFFFFFFFF)
+    val TextSecondary = Color(0xFFA3A3A3)
+    val TextMuted = Color(0xFF666666)
+    val Track = Color(0xFF242424)
+}
+
+/**
+ * Tactile spring press scale (`0.965f` pressed -> `1.0f` bouncy release) for AMOLED buttons & tiles.
+ */
+fun Modifier.tactilePress(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.965f
+): Modifier = composed {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "tactile_press_scale"
+    )
+    this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
 }
 
 private val LumoDarkScheme = darkColorScheme(
     primary = LumoColors.Accent,
-    onPrimary = Color(0xFF041019),
+    onPrimary = LumoColors.OnAccent,
     secondary = LumoColors.Success,
+    onSecondary = Color(0xFF000000),
     background = LumoColors.Bg,
     onBackground = LumoColors.TextPrimary,
     surface = LumoColors.Card,
@@ -66,13 +96,89 @@ private val LumoDarkScheme = darkColorScheme(
     surfaceVariant = LumoColors.CardElevated,
     onSurfaceVariant = LumoColors.TextSecondary,
     error = LumoColors.Danger,
+    onError = Color(0xFFFFFFFF),
     outline = LumoColors.Border
+)
+
+val LumoTypography = Typography(
+    displaySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 32.sp,
+        lineHeight = 38.sp,
+        letterSpacing = (-0.6).sp
+    ),
+    headlineSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
+        letterSpacing = (-0.3).sp
+    ),
+    titleLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.2).sp
+    ),
+    titleMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+        letterSpacing = (-0.1).sp
+    ),
+    titleSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 20.sp
+    ),
+    bodyLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 22.sp
+    ),
+    bodyMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.5.sp,
+        lineHeight = 19.sp
+    ),
+    bodySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 17.sp
+    ),
+    labelLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 20.sp
+    ),
+    labelMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 12.sp,
+        lineHeight = 16.sp
+    ),
+    labelSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.2.sp
+    )
 )
 
 @Composable
 fun LumoTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = LumoDarkScheme,
+        typography = LumoTypography,
         content = content
     )
 }
@@ -95,11 +201,11 @@ fun LumoBentoCard(
 }
 
 /**
- * Custom animated Material 3 Expressive wavy linear progress bar.
- * Smoothly oscillates in a traveling sine wave while transferring,
- * supports indeterminate sweeping during discovery, and flattens + morphs
- * cleanly into emerald success green on completion.
+ * Official Material 3 Expressive wavy linear progress indicator (`androidx.compose.material3`).
+ * Renders in crisp AMOLED monochrome white while transferring, emerald on success, and red on error,
+ * flattening smoothly to amplitude 0 on completion or failure.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun LumoWavyProgressBar(
     progress: Float,
@@ -108,234 +214,97 @@ fun LumoWavyProgressBar(
     isError: Boolean = false,
     modifier: Modifier = Modifier
         .fillMaxWidth()
-        .height(20.dp)
+        .height(14.dp)
 ) {
-    val infinite = rememberInfiniteTransition(label = "wavy_phase")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1150, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase"
-    )
-    val sweep by infinite.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sweep"
-    )
-
-    val animatedProgress by animateFloatAsState(
-        targetValue = if (isSuccess) 1f else progress.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-        label = "progress"
-    )
-    val amplitudeFactor by animateFloatAsState(
-        targetValue = if (isSuccess || isError) 0f else 1f,
-        animationSpec = tween(durationMillis = 260),
-        label = "amp"
-    )
-
     val activeColor = when {
         isError -> LumoColors.Danger
         isSuccess -> LumoColors.Success
         else -> LumoColors.Accent
     }
-    val glowColor = activeColor.copy(alpha = 0.28f)
+    val density = LocalDensity.current
+    val strokePx = with(density) { 4.dp.toPx() }
+    val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    val animatedProgress by animateFloatAsState(
+        targetValue = if (isSuccess) 1f else progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        label = "m3_wavy_progress"
+    )
 
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val cy = size.height / 2f
-        val strokePx = 4.5.dp.toPx()
-        val trackPx = 4.dp.toPx()
-        val maxAmpPx = 4.2.dp.toPx() * amplitudeFactor
-        val wavelengthPx = 28.dp.toPx()
-        val edgePad = strokePx / 2f
-
-        val startFrac: Float
-        val endFrac: Float
-        if (indeterminate && !isSuccess && !isError) {
-            startFrac = sweep.coerceIn(0f, 1f)
-            endFrac = (sweep + 0.36f).coerceIn(0f, 1f)
-        } else {
-            startFrac = 0f
-            endFrac = animatedProgress.coerceIn(0f, 1f)
-        }
-
-        // Draw strictly from x = stroke/2 to fillX - stroke/2 so both start and end caps
-        // remain smoothly rounded at every percentage (including 10% and below).
-        val activeStartX = (w * startFrac + edgePad).coerceIn(edgePad, w - edgePad)
-        val fillX = w * endFrac
-        val activeEndX = (fillX - edgePad).coerceIn(edgePad, w - edgePad)
-        val hasProgress = if (indeterminate && !isSuccess && !isError) {
-            endFrac - startFrac > 0.005f
-        } else {
-            endFrac > 0.002f
-        }
-
-        // Background track (drawn flat across remaining range with clean cap gap)
-        if (indeterminate && !isSuccess && !isError) {
-            drawLine(
-                color = LumoColors.Track,
-                start = Offset(edgePad, cy),
-                end = Offset(w - edgePad, cy),
-                strokeWidth = trackPx,
-                cap = StrokeCap.Round
-            )
-        } else if (activeEndX < w - edgePad - 4.dp.toPx()) {
-            val trackStart = if (hasProgress) {
-                (activeEndX + strokePx + 6.dp.toPx()).coerceAtLeast(edgePad)
-            } else {
-                edgePad
-            }
-            if (trackStart < w - edgePad) {
-                drawLine(
-                    color = LumoColors.Track,
-                    start = Offset(trackStart, cy),
-                    end = Offset(w - edgePad, cy),
-                    strokeWidth = trackPx,
-                    cap = StrokeCap.Round
-                )
-            }
-        }
-
-        // Active wavy stroke with rounded start & end tails
-        if (hasProgress && activeEndX > activeStartX + 1f) {
-            val path = Path()
-            val stepPx = 2.5f
-            val taperPx = 12.dp.toPx()
-            var x = activeStartX
-            var first = true
-            while (x <= activeEndX) {
-                val t = ((x - edgePad) / wavelengthPx) * (2f * PI.toFloat()) - phase
-                // Taper amplitude gently at both ends so caps align horizontally with zero chop
-                val distFromStart = ((x - activeStartX) / taperPx).coerceIn(0f, 1f)
-                val distFromEnd = ((activeEndX - x) / taperPx).coerceIn(0f, 1f)
-                val env = (distFromStart * distFromEnd).coerceIn(0f, 1f)
-                val y = cy + sin(t) * maxAmpPx * env
-                if (first) {
-                    path.moveTo(x, y)
-                    first = false
-                } else {
-                    path.lineTo(x, y)
-                }
-                x += stepPx
-            }
-            path.lineTo(activeEndX, cy)
-
-            // Soft glow underneath
-            drawPath(
-                path = path,
-                color = glowColor,
-                style = Stroke(width = strokePx + 5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
-            // Crisp main wave
-            drawPath(
-                path = path,
-                color = activeColor,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
-        } else if (hasProgress) {
-            // Very small progress (fillX <= stroke): draw a smooth rounded glowing droplet
-            val dotY = cy + sin(((activeStartX - edgePad) / wavelengthPx) * (2f * PI.toFloat()) - phase) * maxAmpPx * 0.25f
-            drawCircle(
-                color = glowColor,
-                radius = (strokePx + 5.dp.toPx()) / 2f,
-                center = Offset(activeStartX, dotY)
-            )
-            drawCircle(
-                color = activeColor,
-                radius = strokePx / 2f,
-                center = Offset(activeStartX, dotY)
-            )
-        }
+    if (indeterminate && !isSuccess && !isError) {
+        LinearWavyProgressIndicator(
+            modifier = modifier,
+            color = activeColor,
+            trackColor = LumoColors.Track,
+            stroke = stroke,
+            trackStroke = stroke,
+            gapSize = 6.dp,
+            amplitude = 1f,
+            wavelength = WavyProgressIndicatorDefaults.LinearIndeterminateWavelength
+        )
+    } else {
+        LinearWavyProgressIndicator(
+            progress = { animatedProgress },
+            modifier = modifier,
+            color = activeColor,
+            trackColor = LumoColors.Track,
+            stroke = stroke,
+            trackStroke = stroke,
+            gapSize = 6.dp,
+            stopSize = if (isSuccess) 0.dp else 4.dp,
+            amplitude = { if (isSuccess || isError) 0f else 1f },
+            wavelength = WavyProgressIndicatorDefaults.LinearDeterminateWavelength
+        )
     }
 }
 
+/**
+ * Pure AMOLED monochromatic Lumo Drop emblem:
+ * clean solid white upward arrow over a short rounded dock pill on pure black.
+ */
 @Composable
-fun LumoLogoMark(modifier: Modifier = Modifier.size(68.dp)) {
+fun LumoLogoMark(modifier: Modifier = Modifier.size(64.dp)) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val pad = w * 0.04f
-        val r = w * 0.27f
+        val pad = w * 0.03f
 
-        // Outer soft halo
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x4038BDF8), Color.Transparent),
-                center = Offset(w * 0.5f, h * 0.45f),
-                radius = w * 0.55f
-            ),
-            radius = w * 0.55f
-        )
-
-        // Obsidian glass badge
+        // Minimal matte black rounded square tile with subtle hairline border
         drawRoundRect(
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF1A1F2B), Color(0xFF0F1218)),
-                start = Offset(0f, 0f),
-                end = Offset(w, h)
-            ),
+            color = LumoColors.Card,
             topLeft = Offset(pad, pad),
             size = Size(w - pad * 2, h - pad * 2),
-            cornerRadius = CornerRadius(r, r)
+            cornerRadius = CornerRadius(w * 0.27f, w * 0.27f)
         )
         drawRoundRect(
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0x9938BDF8), Color(0x33232734), Color(0x6634D399)),
-                start = Offset(0f, 0f),
-                end = Offset(w, h)
-            ),
+            color = LumoColors.Border,
             topLeft = Offset(pad, pad),
             size = Size(w - pad * 2, h - pad * 2),
-            cornerRadius = CornerRadius(r, r),
-            style = Stroke(width = 1.4.dp.toPx())
+            cornerRadius = CornerRadius(w * 0.27f, w * 0.27f),
+            style = Stroke(width = (w * 0.022f).coerceAtLeast(1.dp.toPx()))
         )
 
-        // Signal arc
-        val arcSize = w * 0.44f
-        drawArc(
-            color = Color(0x7338BDF8),
-            startAngle = 195f,
-            sweepAngle = 150f,
-            useCenter = false,
-            topLeft = Offset((w - arcSize) / 2f, h * 0.29f),
-            size = Size(arcSize, arcSize),
-            style = Stroke(width = w * 0.052f, cap = StrokeCap.Round)
-        )
-
-        // Upward beaming arrow
+        // Pure white upward arrow
         val cx = w * 0.5f
+        val arrowStroke = (w * 0.092f).coerceAtLeast(2.dp.toPx())
         val arrow = Path().apply {
-            moveTo(cx, h * 0.25f)
-            lineTo(cx + w * 0.16f, h * 0.44f)
-            moveTo(cx, h * 0.25f)
-            lineTo(cx - w * 0.16f, h * 0.44f)
-            moveTo(cx, h * 0.27f)
-            lineTo(cx, h * 0.65f)
+            moveTo(cx - w * 0.175f, h * 0.45f)
+            lineTo(cx, h * 0.26f)
+            lineTo(cx + w * 0.175f, h * 0.45f)
+            moveTo(cx, h * 0.275f)
+            lineTo(cx, h * 0.625f)
         }
         drawPath(
             path = arrow,
-            brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF7DD3FC), LumoColors.Accent),
-                startY = h * 0.24f,
-                endY = h * 0.66f
-            ),
-            style = Stroke(width = w * 0.088f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            color = Color.White,
+            style = Stroke(width = arrowStroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
 
-        // Dock bar in emerald
+        // Short clean rounded dock pill
         drawLine(
-            color = LumoColors.Success,
-            start = Offset(cx - w * 0.13f, h * 0.74f),
-            end = Offset(cx + w * 0.13f, h * 0.74f),
-            strokeWidth = w * 0.068f,
+            color = Color.White,
+            start = Offset(cx - w * 0.145f, h * 0.745f),
+            end = Offset(cx + w * 0.145f, h * 0.745f),
+            strokeWidth = (w * 0.072f).coerceAtLeast(2.dp.toPx()),
             cap = StrokeCap.Round
         )
     }
@@ -345,7 +314,7 @@ fun LumoLogoMark(modifier: Modifier = Modifier.size(68.dp)) {
 fun LumoSuccessCheck(modifier: Modifier = Modifier.size(28.dp)) {
     val progress by animateFloatAsState(
         targetValue = 1f,
-        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
         label = "check_draw"
     )
     Canvas(modifier = modifier) {
@@ -383,11 +352,9 @@ fun QrCodeIcon(color: Color, modifier: Modifier = Modifier.size(20.dp)) {
         val box = s * 0.32f
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
         val pad = s * 0.1f
-        // Three corner finder squares
         drawRoundRect(color, Offset(pad, pad), Size(box, box), CornerRadius(s * 0.05f), stroke)
         drawRoundRect(color, Offset(s - pad - box, pad), Size(box, box), CornerRadius(s * 0.05f), stroke)
         drawRoundRect(color, Offset(pad, s - pad - box), Size(box, box), CornerRadius(s * 0.05f), stroke)
-        // Bottom-right data dots
         val dot = s * 0.12f
         drawRoundRect(color, Offset(s - pad - box, s - pad - box), Size(dot, dot), CornerRadius(2f))
         drawRoundRect(color, Offset(s - pad - dot, s - pad - dot), Size(dot, dot), CornerRadius(2f))
@@ -519,9 +486,4 @@ fun KeyboardIcon(color: Color, modifier: Modifier = Modifier.size(18.dp)) {
         drawLine(color, Offset(w * 0.70f, h * 0.42f), Offset(w * 0.76f, h * 0.42f), sw, StrokeCap.Round)
         drawLine(color, Offset(w * 0.30f, h * 0.60f), Offset(w * 0.70f, h * 0.60f), sw, StrokeCap.Round)
     }
-}
-
-@Composable
-fun BoxSpacer(size: Dp) {
-    Box(modifier = Modifier.size(size))
 }

@@ -1537,10 +1537,10 @@ pub enum ActivityFocus {
     Media,
 }
 
-/// Target selector for `Act::SelectActivity` (unifies active Call, Recording, and every SMTC source).
+/// Target selector for `Act::SelectActivity` (unifies every active Call/Party, Recording, and SMTC source).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActivityPick {
-    Call,
+    Call(String),
     Recording,
     Media(String),
 }
@@ -1973,6 +1973,11 @@ pub struct State {
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
+    /// All simultaneous active calls & parties (e.g. Xbox Party + Discord Call).
+    pub live_calls: Vec<LiveCall>,
+    /// Key (`activity.key`) of the currently focused call inside `live_calls`.
+    pub active_call_key: Option<String>,
+    /// Compatibility mirror pointing to the currently focused call.
     pub live_call: Option<LiveCall>,
     pub live_recording: Option<LiveCall>,
     /// Real-time `You` (mic) and `Others` (call render session) peaks; polled ONLY while Call panel is open.
@@ -2313,6 +2318,8 @@ impl State {
             mode: None,
             plans: vec![],
             in_use: Default::default(),
+            live_calls: vec![],
+            active_call_key: None,
             live_call: None,
             live_recording: None,
             call_levels: Default::default(),
@@ -2950,12 +2957,56 @@ impl State {
             own
         }
     }
+    /// All currently active (non-dismissed, live) calls & parties.
+    pub fn active_calls(&self) -> Vec<&LiveCall> {
+        if !self.cfg.alerts.live_calls {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        if !self.live_calls.is_empty() {
+            self.live_calls.iter().filter(|c| c.active(now)).collect()
+        } else {
+            self.live_call.as_ref().filter(|c| c.active(now)).into_iter().collect()
+        }
+    }
+    /// Currently focused active call/party (respects `active_call_key`, else first active call).
     pub fn active_call(&self) -> Option<&LiveCall> {
         if !self.cfg.alerts.live_calls {
             return None;
         }
         let now = Instant::now();
-        self.live_call.as_ref().filter(|c| c.active(now))
+        if !self.live_calls.is_empty() {
+            if let Some(ref key) = self.active_call_key {
+                if let Some(c) = self.live_calls.iter().find(|c| c.active(now) && c.activity.key.eq_ignore_ascii_case(key)) {
+                    return Some(c);
+                }
+            }
+            self.live_calls.iter().find(|c| c.active(now))
+        } else {
+            self.live_call.as_ref().filter(|c| c.active(now))
+        }
+    }
+    /// Keep `active_call_key` and the `live_call` compatibility mirror aligned with `live_calls`.
+    pub fn sync_focused_call(&mut self) {
+        let now = Instant::now();
+        if self.live_calls.is_empty() {
+            self.active_call_key = None;
+            self.live_call = None;
+            return;
+        }
+        let focused = self
+            .active_call_key
+            .as_deref()
+            .and_then(|k| self.live_calls.iter().find(|c| c.active(now) && c.activity.key.eq_ignore_ascii_case(k)))
+            .or_else(|| self.live_calls.iter().find(|c| c.active(now)))
+            .or_else(|| self.live_calls.first());
+        if let Some(c) = focused {
+            self.active_call_key = Some(c.activity.key.clone());
+            self.live_call = Some(c.clone());
+        } else {
+            self.active_call_key = None;
+            self.live_call = None;
+        }
     }
     pub fn active_recording(&self) -> Option<&LiveCall> {
         if !self.cfg.alerts.live_calls {
@@ -2964,9 +3015,13 @@ impl State {
         let now = Instant::now();
         self.live_recording.as_ref().filter(|c| c.active(now))
     }
-    /// Highest-priority active live session (Call/Party first, then Screen Recording).
+    /// Currently focused live session (respects `activity_pill()` so Recording shows when focused).
     pub fn active_live(&self) -> Option<&LiveCall> {
-        self.active_call().or_else(|| self.active_recording())
+        if self.activity_pill() == Some(ActivityPill::Recording) {
+            self.active_recording().or_else(|| self.active_call())
+        } else {
+            self.active_call().or_else(|| self.active_recording())
+        }
     }
     /// Active non-expired toast, regardless of placement anchor.
     pub fn active_toast(&self) -> Option<&Toast> {
@@ -2988,18 +3043,21 @@ impl State {
         let now = Instant::now();
         self.app_vol_osd.as_ref().filter(|o| o.until > now)
     }
-    /// Unified ordered list of all active live activities (Call, Recording, and every SMTC media
-    /// session) so horizontal scroll / `Shift+Wheel` / indicator dots cycle cleanly across them.
+    /// Unified ordered list of all active live activities (every active Call/Party, Recording,
+    /// and every SMTC media session) so horizontal/vertical scroll & indicator dots cycle cleanly.
     pub fn live_activities(&self) -> Vec<LiveActivityEntry> {
         let mut out = Vec::new();
         let pill = self.activity_pill();
-        if let Some(call) = self.active_call() {
+        let selected_key = self.active_call().map(|c| c.activity.key.as_str());
+        for call in self.active_calls() {
+            let is_cur = pill == Some(ActivityPill::Call)
+                && selected_key.is_some_and(|k| k.eq_ignore_ascii_case(&call.activity.key));
             out.push(LiveActivityEntry {
-                pick: ActivityPick::Call,
+                pick: ActivityPick::Call(call.activity.key.clone()),
                 label: call.info.app.clone(),
                 sub: call.info.detail.clone(),
                 icon_key: call.activity.icon_key.clone(),
-                active: pill == Some(ActivityPill::Call),
+                active: is_cur,
             });
         }
         if let Some(rec) = self.active_recording() {
@@ -3655,6 +3713,57 @@ mod tests {
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
     }
+    #[test]
+    fn simultaneous_calls_stay_independent_and_switch_cleanly() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let now = Instant::now();
+        let mk = |key: &str, name: &str, kind: os::privacy::ActivityKind, ckind: lumo_core::live::CallKind, secs: u64| LiveCall {
+            info: lumo_core::live::CallInfo {
+                key: key.into(),
+                app: name.into(),
+                detail: "Connected".into(),
+                kind: ckind,
+                color: lumo_core::color::rgb(0x2ed573),
+                camera: false,
+            },
+            activity: os::privacy::Activity {
+                key: key.into(),
+                icon_key: key.into(),
+                pid: 0,
+                exe: String::new(),
+                aumid: String::new(),
+                name: name.into(),
+                kind,
+                camera: false,
+                screen: false,
+            },
+            started: now - Duration::from_secs(secs),
+            dismissed: false,
+            demo_until: None,
+        };
+        st.live_calls = vec![
+            mk("xbox-party", "Xbox Party", os::privacy::ActivityKind::Party, lumo_core::live::CallKind::Party, 125),
+            mk("discord-call", "Discord", os::privacy::ActivityKind::VoiceCall, lumo_core::live::CallKind::VoiceCall, 42),
+        ];
+        st.sync_focused_call();
+        assert_eq!(st.active_calls().len(), 2);
+        let acts = st.live_activities();
+        assert_eq!(acts.len(), 2);
+        assert_eq!(acts[0].pick, ActivityPick::Call("xbox-party".into()));
+        assert_eq!(acts[1].pick, ActivityPick::Call("discord-call".into()));
+        assert!(acts[0].active && !acts[1].active);
+        assert_eq!(st.active_call().unwrap().activity.key, "xbox-party");
+
+        // Switch focus to Discord without disturbing Xbox Party's independent timer.
+        st.active_call_key = Some("discord-call".into());
+        st.sync_focused_call();
+        let acts = st.live_activities();
+        assert!(!acts[0].active && acts[1].active);
+        assert_eq!(st.active_call().unwrap().activity.key, "discord-call");
+        assert!(st.active_calls()[0].elapsed_secs(now) >= 120);
+        assert!(st.active_calls()[1].elapsed_secs(now) < 60);
+    }
+
     #[test]
     fn toast_remaining_clamps_cleanly() {
         let note = os::notify::Note { id: 1, app: "Mail".into(), aumid: "Mail".into(), title: "Hi".into(), body: "Body".into(), at: 1, face: None, link: None };

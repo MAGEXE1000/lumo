@@ -1,9 +1,12 @@
 package com.lumo.drop
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
@@ -17,6 +20,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +43,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -45,7 +51,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,16 +62,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -79,7 +85,12 @@ sealed interface ConnectionState {
 }
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_OPEN_SCANNER = "com.lumo.drop.EXTRA_OPEN_SCANNER"
+    }
+
     private var pendingDeepLink by mutableStateOf<Pair<Long, QrPairingInfo>?>(null)
+    private var openScannerRequest by mutableStateOf(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,13 +98,15 @@ class MainActivity : ComponentActivity() {
 
         // Ensure Direct Share shortcut stays pushed if already paired
         PrefsStore.load(this)?.let { PrefsStore.pushDirectShareShortcut(this, it) }
-        handleDeepLink(intent)
+        handleIncomingIntent(intent)
 
         setContent {
             LumoTheme {
                 MainScreen(
                     pendingDeepLink = pendingDeepLink,
-                    onDeepLinkConsumed = { pendingDeepLink = null }
+                    onDeepLinkConsumed = { pendingDeepLink = null },
+                    openScannerRequest = openScannerRequest,
+                    onOpenScannerConsumed = { openScannerRequest = 0L }
                 )
             }
         }
@@ -102,10 +115,13 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleDeepLink(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleDeepLink(intent: Intent?) {
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SCANNER, false) == true) {
+            openScannerRequest = System.nanoTime()
+        }
         if (intent?.action != Intent.ACTION_VIEW) return
         val data = intent.dataString ?: return
         val info = Protocol.parsePairDeepLink(data) ?: return
@@ -116,14 +132,18 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MainScreen(
     pendingDeepLink: Pair<Long, QrPairingInfo>? = null,
-    onDeepLinkConsumed: () -> Unit = {}
+    onDeepLinkConsumed: () -> Unit = {},
+    openScannerRequest: Long = 0L,
+    onOpenScannerConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val transferState by TransferManager.state.collectAsState()
 
     var pairedPc by remember { mutableStateOf(PrefsStore.load(context)) }
+    var requireQrScan by remember { mutableStateOf(PrefsStore.requiresQrScan(context)) }
     var connectionState by remember { mutableStateOf<ConnectionState>(ConnectionState.Checking) }
     var showScanner by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
@@ -132,8 +152,25 @@ private fun MainScreen(
     var statusNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
     var autoSearching by remember { mutableStateOf(false) }
 
-    fun runConnectionCheck(pc: PairedPc) {
-        connectionState = ConnectionState.Checking
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* optional — transfers still run cleanly without notification permission */ }
+
+    LaunchedEffect(pairedPc?.pcId) {
+        if (pairedPc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    fun runConnectionCheck(pc: PairedPc, silent: Boolean = false) {
+        if (!silent) {
+            connectionState = ConnectionState.Checking
+        }
         scope.launch {
             val result = withContext(Dispatchers.IO) { LumoClient.discoverFast(pc) }
             result.onSuccess { hit ->
@@ -150,27 +187,45 @@ private fun MainScreen(
                     viaUdp = hit.viaUdp
                 )
             }.onFailure { err ->
-                connectionState = ConnectionState.Offline(
-                    err.message ?: "PC offline or unreachable"
-                )
+                if (err is UnpairedException) {
+                    PrefsStore.clear(context, requireQrScan = true)
+                    pairedPc = null
+                    requireQrScan = true
+                    statusNotice = "Unpaired on PC — Scan QR code to pair again" to true
+                } else {
+                    connectionState = ConnectionState.Offline(
+                        err.message ?: "PC offline or unreachable"
+                    )
+                }
             }
         }
     }
 
     fun performPair(info: QrPairingInfo) {
+        if (isPairing) return
         showScanner = false
         showManualDialog = false
         isPairing = true
         statusNotice = null
         scope.launch {
-            val res = withContext(Dispatchers.IO) { LumoClient.pair(info) }
-            isPairing = false
+            val res = try {
+                withContext(Dispatchers.IO) { LumoClient.pair(info) }
+            } finally {
+                isPairing = false
+            }
             res.onSuccess { pc ->
                 PrefsStore.save(context, pc)
                 pairedPc = pc
+                requireQrScan = false
+                connectionState = ConnectionState.Ready(
+                    host = info.host,
+                    port = pc.port,
+                    latencyMs = 1L,
+                    viaUdp = false
+                )
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 statusNotice = "Paired with ${pc.pcName} — Tap Share anywhere!" to false
-                runConnectionCheck(pc)
+                runConnectionCheck(pc, silent = true)
             }.onFailure { err ->
                 statusNotice = (err.message ?: "Pairing failed") to true
             }
@@ -181,7 +236,6 @@ private fun MainScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            // Persist temporary read permission across translucent activity launch
             uris.forEach { uri ->
                 runCatching {
                     context.grantUriPermission(
@@ -201,6 +255,16 @@ private fun MainScreen(
         }
     }
 
+    LaunchedEffect(openScannerRequest) {
+        if (openScannerRequest > 0L) {
+            onOpenScannerConsumed()
+            pairedPc = PrefsStore.load(context)
+            requireQrScan = PrefsStore.requiresQrScan(context)
+            statusNotice = null
+            showScanner = true
+        }
+    }
+
     LaunchedEffect(pendingDeepLink?.first) {
         val link = pendingDeepLink ?: return@LaunchedEffect
         onDeepLinkConsumed()
@@ -211,43 +275,46 @@ private fun MainScreen(
         pairedPc?.let { runConnectionCheck(it) }
     }
 
-    // Zero-second-scan auto-pair loop: while unpaired and resumed, broadcast LUMO_DISCOVER:*
-    // every ~1.2s and auto-pair as soon as a PC with the QR setup card open replies with its PIN.
-    LaunchedEffect(pairedPc, showScanner, showManualDialog, isPairing, pendingDeepLink, lifecycleOwner) {
-        if (pairedPc != null || showScanner || showManualDialog || isPairing || pendingDeepLink != null) {
+    // Re-verify silently on ON_RESUME so unpairing on PC syncs immediately with zero Ready flicker
+    DisposableEffect(lifecycleOwner, pairedPc?.pcId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val latest = PrefsStore.load(context)
+                requireQrScan = PrefsStore.requiresQrScan(context)
+                if (latest == null && pairedPc != null) {
+                    pairedPc = null
+                    statusNotice = "Unpaired on PC — Scan QR code to pair again" to true
+                } else if (latest != null) {
+                    pairedPc = latest
+                    runConnectionCheck(latest, silent = true)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Zero-second-scan auto-pair loop: ONLY runs on first-time setup (`!requireQrScan`).
+    // After unpairing on PC or phone, requireQrScan == true forces a fresh QR scan!
+    LaunchedEffect(pairedPc, requireQrScan, showScanner, showManualDialog, isPairing, pendingDeepLink, lifecycleOwner) {
+        if (pairedPc != null || requireQrScan || showScanner || showManualDialog || isPairing || pendingDeepLink != null) {
             autoSearching = false
             return@LaunchedEffect
         }
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             autoSearching = true
             try {
-                while (isActive && pairedPc == null && !showScanner && !showManualDialog && !isPairing) {
+                while (isActive && pairedPc == null && !requireQrScan && !showScanner && !showManualDialog && !isPairing) {
                     val found = withContext(Dispatchers.IO) {
-                        LumoClient.discoverPairingPc(timeoutMs = 1200L)
+                        LumoClient.discoverPairingPc(timeoutMs = 1000L)
                     }
                     val pin = found?.pin
                     if (found != null && !pin.isNullOrBlank()) {
                         autoSearching = false
-                        isPairing = true
-                        statusNotice = null
-                        val res = withContext(Dispatchers.IO) {
-                            LumoClient.pair(QrPairingInfo(found.host, found.port, pin))
-                        }
-                        isPairing = false
-                        res.onSuccess { pc ->
-                            PrefsStore.save(context, pc)
-                            pairedPc = pc
-                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                            statusNotice = "Paired with ${pc.pcName} — Tap Share anywhere!" to false
-                            runConnectionCheck(pc)
-                            return@repeatOnLifecycle
-                        }.onFailure { err ->
-                            statusNotice = (err.message ?: "Auto-pairing failed") to true
-                            delay(1500L)
-                            autoSearching = true
-                        }
+                        performPair(QrPairingInfo(found.host, found.port, pin))
+                        return@repeatOnLifecycle
                     } else {
-                        delay(350L)
+                        delay(200L)
                     }
                 }
             } finally {
@@ -256,14 +323,11 @@ private fun MainScreen(
         }
     }
 
+    // Pure AMOLED black background — zero blue gradients
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color(0xFF0E1118), LumoColors.Bg, LumoColors.Bg)
-                )
-            )
+            .background(LumoColors.Bg)
     ) {
         AnimatedContent(
             targetState = pairedPc,
@@ -288,7 +352,17 @@ private fun MainScreen(
                 PairedView(
                     pc = pc,
                     connectionState = connectionState,
+                    activeTransfer = transferState.takeIf { it.isActive },
                     notice = statusNotice,
+                    onOpenActiveTransfer = {
+                        context.startActivity(
+                            Intent(context, ShareReceiverActivity::class.java).apply {
+                                putExtra(ShareReceiverActivity.EXTRA_ATTACH_ONLY, true)
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    },
+                    onCancelActiveTransfer = { TransferManager.cancelActive() },
                     onTestConnection = {
                         statusNotice = null
                         runConnectionCheck(pc)
@@ -346,23 +420,29 @@ private fun MainScreen(
             containerColor = LumoColors.Card,
             titleContentColor = LumoColors.TextPrimary,
             textContentColor = LumoColors.TextSecondary,
-            title = { Text("Unpair ${pairedPc?.pcName ?: "PC"}?", fontWeight = FontWeight.SemiBold) },
-            text = { Text("You can re-pair anytime by scanning the QR code in Lumo's File Shelf.") },
+            title = { Text("Unpair ${pairedPc?.pcName ?: "PC"}?", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Text(
+                    "You can re-pair anytime by scanning the QR code in Lumo's File Shelf.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showUnpairConfirm = false
-                        PrefsStore.clear(context)
+                        PrefsStore.clear(context, requireQrScan = true)
                         pairedPc = null
+                        requireQrScan = true
                         statusNotice = null
                     }
                 ) {
-                    Text("Unpair", color = LumoColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Unpair", color = LumoColors.Danger, style = MaterialTheme.typography.labelLarge)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showUnpairConfirm = false }) {
-                    Text("Cancel", color = LumoColors.TextSecondary)
+                    Text("Cancel", color = LumoColors.TextSecondary, style = MaterialTheme.typography.labelLarge)
                 }
             }
         )
@@ -389,23 +469,21 @@ private fun UnpairedView(
         Spacer(Modifier.height(48.dp))
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            LumoLogoMark(modifier = Modifier.size(96.dp))
-            Spacer(Modifier.height(28.dp))
+            LumoLogoMark(modifier = Modifier.size(92.dp))
+            Spacer(Modifier.height(26.dp))
             Text(
                 text = "Lumo Drop",
                 color = LumoColors.TextPrimary,
-                fontSize = 32.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.6).sp
+                style = MaterialTheme.typography.displaySmall
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = "Pair once, share from anywhere",
                 color = LumoColors.TextSecondary,
-                fontSize = 16.sp,
+                style = MaterialTheme.typography.bodyLarge,
                 textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(26.dp))
 
             if (isPairing) {
                 LumoBentoCard(
@@ -419,10 +497,9 @@ private fun UnpairedView(
                         Text(
                             text = "Pairing with your PC…",
                             color = LumoColors.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
+                            style = MaterialTheme.typography.titleSmall
                         )
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(14.dp))
                         LumoWavyProgressBar(
                             progress = 0f,
                             indeterminate = true,
@@ -434,19 +511,18 @@ private fun UnpairedView(
                 if (autoSearching) {
                     LumoBentoCard(
                         modifier = Modifier.fillMaxWidth(),
-                        borderColor = LumoColors.BorderAccent.copy(alpha = 0.5f)
+                        borderColor = LumoColors.Border
                     ) {
                         Column(
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
                                 text = "Finding your PC on Wi-Fi…",
                                 color = LumoColors.TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium
+                                style = MaterialTheme.typography.titleSmall
                             )
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(12.dp))
                             LumoWavyProgressBar(
                                 progress = 0f,
                                 indeterminate = true,
@@ -473,34 +549,39 @@ private fun UnpairedView(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val scanSrc = remember { MutableInteractionSource() }
             Button(
                 onClick = onScanQr,
                 enabled = !isPairing,
+                interactionSource = scanSrc,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp),
+                    .height(56.dp)
+                    .tactilePress(scanSrc),
                 shape = RoundedCornerShape(18.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = LumoColors.Accent,
-                    contentColor = Color(0xFF041019),
+                    contentColor = LumoColors.OnAccent,
                     disabledContainerColor = LumoColors.Accent.copy(alpha = 0.4f)
                 )
             ) {
-                QrCodeIcon(color = Color(0xFF041019), modifier = Modifier.size(20.dp))
+                QrCodeIcon(color = LumoColors.OnAccent, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = "Scan Lumo QR",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
+                    style = MaterialTheme.typography.titleMedium
                 )
             }
 
+            val manualSrc = remember { MutableInteractionSource() }
             OutlinedButton(
                 onClick = onEnterManually,
                 enabled = !isPairing,
+                interactionSource = manualSrc,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp),
+                    .height(52.dp)
+                    .tactilePress(manualSrc),
                 shape = RoundedCornerShape(18.dp),
                 border = BorderStroke(1.dp, LumoColors.Border),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -512,8 +593,7 @@ private fun UnpairedView(
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = "Enter manually",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium
+                    style = MaterialTheme.typography.bodyLarge
                 )
             }
 
@@ -521,7 +601,7 @@ private fun UnpairedView(
             Text(
                 text = "Local Wi-Fi only · Zero cloud · Zero tracking",
                 color = LumoColors.TextMuted,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.labelMedium,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -533,7 +613,10 @@ private fun UnpairedView(
 private fun PairedView(
     pc: PairedPc,
     connectionState: ConnectionState,
+    activeTransfer: TransferUiState?,
     notice: Pair<String, Boolean>?,
+    onOpenActiveTransfer: () -> Unit,
+    onCancelActiveTransfer: () -> Unit,
     onTestConnection: () -> Unit,
     onSendFile: () -> Unit,
     onSendClipboard: () -> Unit,
@@ -561,9 +644,9 @@ private fun PairedView(
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Minimal header
+        // Minimal AMOLED header
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -573,24 +656,23 @@ private fun PairedView(
                 Text(
                     text = "Lumo Drop",
                     color = LumoColors.TextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
+                    style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
                     text = "Connected companion",
                     color = LumoColors.TextSecondary,
-                    fontSize = 12.sp
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
 
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(2.dp))
 
         // Live paired PC bento card
         LumoBentoCard(
             modifier = Modifier.fillMaxWidth(),
             borderColor = if (connectionState is ConnectionState.Ready) {
-                LumoColors.Success.copy(alpha = 0.28f)
+                LumoColors.Success.copy(alpha = 0.25f)
             } else {
                 LumoColors.Border
             }
@@ -632,23 +714,21 @@ private fun PairedView(
                                 Text(
                                     text = pc.pcName,
                                     color = LumoColors.TextPrimary,
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = "· $statusText",
                                     color = dotColor,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
+                                    style = MaterialTheme.typography.labelMedium
                                 )
                             }
-                            Spacer(Modifier.height(3.dp))
+                            Spacer(Modifier.height(2.dp))
                             Text(
                                 text = endpointText,
                                 color = LumoColors.TextSecondary,
-                                fontSize = 13.sp
+                                style = MaterialTheme.typography.bodySmall
                             )
                         }
                     }
@@ -661,8 +741,7 @@ private fun PairedView(
                             Text(
                                 text = "${connectionState.latencyMs} ms",
                                 color = LumoColors.Success,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
@@ -684,8 +763,70 @@ private fun PairedView(
                     Text(
                         text = connectionState.reason,
                         color = LumoColors.Danger,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        }
+
+        // Compact live background transfer strip (tap to reopen sheet / cancel)
+        activeTransfer?.let { tx ->
+            LumoBentoCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenActiveTransfer),
+                containerColor = LumoColors.CardElevated,
+                borderColor = LumoColors.BorderAccent,
+                cornerRadius = 18.dp
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tx.title,
+                                color = LumoColors.TextPrimary,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    append(tx.subtitle)
+                                    tx.speedLabel?.let { append(" · ").append(it) }
+                                    tx.percentLabel?.let { append(" · ").append(it) }
+                                },
+                                color = LumoColors.TextSecondary,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        TextButton(
+                            onClick = onCancelActiveTransfer,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = LumoColors.Danger,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    LumoWavyProgressBar(
+                        progress = tx.progress,
+                        indeterminate = tx.indeterminate,
+                        isSuccess = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(12.dp)
                     )
                 }
             }
@@ -695,7 +836,7 @@ private fun PairedView(
             NoticePill(msg = msg, isError = isError)
         }
 
-        // Primary actions bento row
+        // Primary actions bento row (pure AMOLED monochrome cards)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -703,7 +844,6 @@ private fun PairedView(
             ActionTile(
                 label = "Send file",
                 subtitle = "Photos, docs, any size",
-                accent = LumoColors.Accent,
                 modifier = Modifier.weight(1f),
                 onClick = onSendFile,
                 icon = { FileUploadIcon(color = LumoColors.Accent, modifier = Modifier.size(22.dp)) }
@@ -711,10 +851,9 @@ private fun PairedView(
             ActionTile(
                 label = "Send clipboard",
                 subtitle = "Text & links",
-                accent = LumoColors.Success,
                 modifier = Modifier.weight(1f),
                 onClick = onSendClipboard,
-                icon = { ClipboardIcon(color = LumoColors.Success, modifier = Modifier.size(22.dp)) }
+                icon = { ClipboardIcon(color = LumoColors.Accent, modifier = Modifier.size(22.dp)) }
             )
         }
 
@@ -723,11 +862,14 @@ private fun PairedView(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val testSrc = remember { MutableInteractionSource() }
             OutlinedButton(
                 onClick = onTestConnection,
+                interactionSource = testSrc,
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp),
+                    .height(48.dp)
+                    .tactilePress(testSrc),
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, LumoColors.Border),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -738,12 +880,16 @@ private fun PairedView(
             ) {
                 PulseIcon(color = LumoColors.Accent, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Test connection", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text("Test connection", style = MaterialTheme.typography.labelLarge)
             }
 
+            val unpairSrc = remember { MutableInteractionSource() }
             OutlinedButton(
                 onClick = onUnpair,
-                modifier = Modifier.height(48.dp),
+                interactionSource = unpairSrc,
+                modifier = Modifier
+                    .height(48.dp)
+                    .tactilePress(unpairSrc),
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, LumoColors.Danger.copy(alpha = 0.35f)),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -752,7 +898,7 @@ private fun PairedView(
                 ),
                 contentPadding = PaddingValues(horizontal = 18.dp)
             ) {
-                Text("Unpair", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text("Unpair", style = MaterialTheme.typography.labelLarge)
             }
         }
 
@@ -769,15 +915,12 @@ private fun PairedView(
                 Text(
                     text = "You're all set — tap Share in any app to send straight to your PC.",
                     color = LumoColors.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 20.sp
+                    style = MaterialTheme.typography.titleSmall
                 )
                 Text(
                     text = "Tip: Add the \"Send to PC\" Quick Settings tile to beam your clipboard in one tap.",
                     color = LumoColors.TextSecondary,
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
@@ -788,14 +931,15 @@ private fun PairedView(
 private fun ActionTile(
     label: String,
     subtitle: String,
-    accent: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     icon: @Composable () -> Unit
 ) {
+    val src = remember { MutableInteractionSource() }
     Surface(
         onClick = onClick,
-        modifier = modifier,
+        interactionSource = src,
+        modifier = modifier.tactilePress(src),
         shape = RoundedCornerShape(22.dp),
         color = LumoColors.Card,
         border = BorderStroke(1.dp, LumoColors.Border)
@@ -806,7 +950,7 @@ private fun ActionTile(
         ) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = accent.copy(alpha = 0.14f),
+                color = LumoColors.AccentTint,
                 modifier = Modifier.size(42.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) { icon() }
@@ -815,13 +959,12 @@ private fun ActionTile(
                 Text(
                     text = label,
                     color = LumoColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
+                    style = MaterialTheme.typography.titleSmall
                 )
                 Text(
                     text = subtitle,
                     color = LumoColors.TextSecondary,
-                    fontSize = 12.sp
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
@@ -841,8 +984,7 @@ private fun NoticePill(msg: String, isError: Boolean) {
         Text(
             text = msg,
             color = fg,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
+            style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
         )
     }
@@ -871,13 +1013,13 @@ private fun ManualPairDialog(
         onDismissRequest = onDismiss,
         containerColor = LumoColors.Card,
         titleContentColor = LumoColors.TextPrimary,
-        title = { Text("Enter pairing details", fontWeight = FontWeight.SemiBold) },
+        title = { Text("Enter pairing details", style = MaterialTheme.typography.titleLarge) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                     text = "Copy the IP address and session PIN shown under the QR code in Lumo.",
                     color = LumoColors.TextSecondary,
-                    fontSize = 13.sp
+                    style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
                     value = ipPort,
@@ -900,7 +1042,7 @@ private fun ManualPairDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 errorText?.let {
-                    Text(it, color = LumoColors.Danger, fontSize = 12.sp)
+                    Text(it, color = LumoColors.Danger, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
@@ -917,15 +1059,15 @@ private fun ManualPairDialog(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = LumoColors.Accent,
-                    contentColor = Color(0xFF041019)
+                    contentColor = LumoColors.OnAccent
                 )
             ) {
-                Text("Pair", fontWeight = FontWeight.SemiBold)
+                Text("Pair", style = MaterialTheme.typography.labelLarge)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel", color = LumoColors.TextSecondary)
+                Text("Cancel", color = LumoColors.TextSecondary, style = MaterialTheme.typography.labelLarge)
             }
         }
     )

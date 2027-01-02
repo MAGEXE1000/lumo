@@ -251,13 +251,14 @@ pub fn tasks_sample(
     sampler: Arc<Mutex<Option<os::taskmgr::TaskMgrSampler>>>,
     include_services: bool,
     need_ports: bool,
+    include_net: bool,
 ) {
     let link = link.clone();
     thread("tasks-sample", move || {
         let snap = {
             let Ok(mut guard) = sampler.lock() else { return };
             let s = guard.get_or_insert_with(os::taskmgr::TaskMgrSampler::new);
-            s.sample(include_services, need_ports)
+            s.sample(include_services, need_ports, include_net)
         };
         link.send(Msg::TasksSnapshot(snap));
     });

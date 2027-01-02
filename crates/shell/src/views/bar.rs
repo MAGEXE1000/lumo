@@ -419,11 +419,17 @@ fn activity_island(f: &mut Flow, st: &State) {
             }
             let body_end = f.x;
             if let Some(ui) = &mut f.ui {
+                let acts = st.live_activities();
                 let body_r = rect(body_start + 3.0, 3.0, (body_end - body_start - 4.0).max(20.0), f.h - 6.0);
                 let s = ui.spot(body_r, &call.info.app, (f.h - 6.0) / 2.0, Act::Toggle(What::Call));
                 s.glow = None;
                 s.alt = Act::Open(What::Menu(Menu::Bar));
-                s.tip = Some(call.info.app.clone());
+                s.tip = Some(if acts.len() >= 2 {
+                    let idx = st.active_activity_index().min(acts.len() - 1) + 1;
+                    format!("{} · {idx}/{} · Scroll to switch", call.info.app, acts.len())
+                } else {
+                    call.info.app.clone()
+                });
             }
             // Direct inline 1-click Mic mute button (always kept in both full & compact Call pill!).
             f.add(btn, |ui, r| {
@@ -581,20 +587,20 @@ fn activity_island(f: &mut Flow, st: &State) {
             }
         }
     }
-    // Subtle micro pagination dots (`• ◦`) along bottom center whenever >= 2 live activities can be cycled.
+    // Crisp pagination dots (`• ◦`) along bottom center whenever >= 2 live activities can be cycled.
     let acts = st.live_activities();
     if acts.len() >= 2 && f.x >= 44.0 {
         let active_idx = st.active_activity_index().min(acts.len() - 1);
         let n = acts.len().min(4);
         let shown_active = active_idx % n;
-        let total_w = (n as f32 - 1.0) * 6.5 + 3.5;
+        let total_w = (n as f32 - 1.0) * 6.5 + 4.0;
         let cx0 = (f.x - total_w) * 0.5;
         let dy = f.h - 3.6;
         if let Some(ui) = &mut f.ui {
             for idx in 0..n {
                 let on = idx == shown_active;
-                let col = if on { c.text.alpha(0.92) } else { c.text.alpha(0.28) };
-                ui.p.circle(cx0 + idx as f32 * 6.5 + 1.75, dy, if on { 1.9 } else { 1.45 }, col);
+                let col = if on { c.text.alpha(0.95) } else { c.text.alpha(0.38) };
+                ui.p.circle(cx0 + idx as f32 * 6.5 + 2.0, dy, if on { 2.0 } else { 1.5 }, col);
             }
         }
     }
