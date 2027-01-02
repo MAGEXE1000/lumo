@@ -28,19 +28,37 @@ enum SpriteKind {
     MoonLight,
 }
 
+/// Pure CPU premultiplied BGRA sprite `(w, h, bgra)` — zero COM/D2D pointers kept in TLS so
+/// thread teardown on process exit never fast-fails (`0xC000000D`).
+type CachedSprite = (u32, u32, Vec<u8>);
+
 thread_local! {
-    static CACHE: RefCell<HashMap<SpriteKind, Rc<Bitmap>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<SpriteKind, CachedSprite>> = RefCell::new(HashMap::new());
+}
+
+fn rgba_to_bgra(w: u32, h: u32, rgba: &[u8]) -> CachedSprite {
+    debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for p in rgba.as_chunks::<4>().0 {
+        let a = p[3] as u16;
+        let r = ((p[0] as u16 * a + 127) / 255) as u8;
+        let g = ((p[1] as u16 * a + 127) / 255) as u8;
+        let b = ((p[2] as u16 * a + 127) / 255) as u8;
+        bgra.extend_from_slice(&[b, g, r, p[3]]);
+    }
+    (w, h, bgra)
 }
 
 fn sprite(kind: SpriteKind) -> Rc<Bitmap> {
-    CACHE.with(|c| {
-        if let Some(b) = c.borrow().get(&kind) {
-            return b.clone();
+    let (w, h, bgra) = CACHE.with(|c| {
+        if let Some(s) = c.borrow().get(&kind) {
+            return s.clone();
         }
-        let b = build_sprite(kind);
-        c.borrow_mut().insert(kind, b.clone());
-        b
-    })
+        let s = build_sprite(kind);
+        c.borrow_mut().insert(kind, s.clone());
+        s
+    });
+    Bitmap::new(w, h, bgra)
 }
 
 /// Release cached volumetric weather sprites if memory trim is requested while Weather is closed.
@@ -196,7 +214,7 @@ fn cloud_height(u: f32, v: f32, seed: u32, towering: bool) -> f32 {
     (d * base_cut + (billow - 0.5) * 0.14 * d.clamp(0.0, 1.0)).max(0.0)
 }
 
-fn build_cloud(t: CloudTheme) -> Rc<Bitmap> {
+fn build_cloud(t: CloudTheme) -> CachedSprite {
     let (w, h) = (t.w, t.h);
     let mut field = vec![0.0f32; (w * h) as usize];
     let inv_w = 1.0 / (w as f32 - 1.0);
@@ -276,10 +294,10 @@ fn build_cloud(t: CloudTheme) -> Rc<Bitmap> {
             rgba[o + 3] = to_u8(alpha);
         }
     }
-    Bitmap::from_rgba(w, h, &rgba)
+    rgba_to_bgra(w, h, &rgba)
 }
 
-fn build_sun() -> Rc<Bitmap> {
+fn build_sun() -> CachedSprite {
     let s = 160u32;
     let mut rgba = vec![0u8; (s * s * 4) as usize];
     let c = (s as f32 - 1.0) * 0.5;
@@ -316,10 +334,10 @@ fn build_sun() -> Rc<Bitmap> {
             rgba[o + 3] = to_u8(a);
         }
     }
-    Bitmap::from_rgba(s, s, &rgba)
+    rgba_to_bgra(s, s, &rgba)
 }
 
-fn build_moon(dark_theme: bool) -> Rc<Bitmap> {
+fn build_moon(dark_theme: bool) -> CachedSprite {
     let s = 160u32;
     let mut rgba = vec![0u8; (s * s * 4) as usize];
     let c = (s as f32 - 1.0) * 0.5;
@@ -373,10 +391,10 @@ fn build_moon(dark_theme: bool) -> Rc<Bitmap> {
             rgba[o + 3] = to_u8(a);
         }
     }
-    Bitmap::from_rgba(s, s, &rgba)
+    rgba_to_bgra(s, s, &rgba)
 }
 
-fn build_sprite(kind: SpriteKind) -> Rc<Bitmap> {
+fn build_sprite(kind: SpriteKind) -> CachedSprite {
     match kind {
         SpriteKind::CloudSunlit => build_cloud(CloudTheme {
             w: 240,

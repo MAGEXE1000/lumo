@@ -397,11 +397,7 @@ pub fn body(ui: &mut Ui) {
 
         let mut bar = a.cut_top(38.0);
         a.cut_top(6.0);
-        let back = bar.cut_left(32.0).center(30.0, 30.0);
-        ui.p.circle(back.cx(), back.cy(), 15.0, c.card);
-        ui.p.icon(g::LEFT, back, 15.0, c.text);
-        ui.spot(back, tr("Back"), 15.0, Act::GroupOpen(None));
-        bar.cut_left(10.0);
+        ui.back_button(&mut bar, Act::GroupOpen(None));
 
         if st.start_editing {
             let del_w = ui.p.measure(tr("Delete"), 12.0, 700).ceil() + 24.0;

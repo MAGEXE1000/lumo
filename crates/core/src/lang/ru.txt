@@ -1392,3 +1392,6 @@ Scan with your phone = Сканируйте телефоном
 Open your phone camera and point at the QR code = Откройте камеру телефона и наведите на QR-код
 Copy link = Копировать ссылку
 file received|files received = файл получен|файла получено|файлов получено
+Paired with = Подключено:
+Always ready = Всегда готов
+Unpair = Отвязать

@@ -168,6 +168,8 @@ pub fn draw(ui: &mut Ui) {
     ui.spot(ref_r, tr("Refresh"), 15.0, Act::AiRefreshNow).tip = Some(tr("Refresh").into());
     head.cut_right(8.0);
 
+    ui.back_button(&mut head, Act::PanelBack);
+
     let title_s = tr("AI");
     let title_w = ui.p.measure(title_s, 18.0, 800).ceil() + 6.0;
     ui.enter_heading("ai:hdr:title", title_s, head.cut_left(title_w), 18.0, 800, c.text, Align::Left);

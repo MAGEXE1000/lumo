@@ -1393,3 +1393,6 @@ Scan with your phone = Olvasd be a telefonoddal
 Open your phone camera and point at the QR code = Nyisd meg a kamera alkalmazást és irányítsd a QR-kódra
 Copy link = Hivatkozás másolása
 file received|files received = fájl fogadva
+Paired with = Párosítva:
+Always ready = Mindig kész
+Unpair = Leválasztás

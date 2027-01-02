@@ -1395,3 +1395,6 @@ Scan with your phone = Telefonunuzla tarayın
 Open your phone camera and point at the QR code = Telefon kamerasını açıp QR koda doğrultun
 Copy link = Bağlantıyı kopyala
 file received|files received = dosya alındı
+Paired with = Eşleştirildi:
+Always ready = Her zaman hazır
+Unpair = Eşleşmeyi kaldır

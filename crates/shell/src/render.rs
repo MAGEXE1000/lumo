@@ -226,6 +226,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 ext: "pdf".into(),
                 added_at: now,
             });
+            st.cfg.drop.always_ready = true;
+            st.cfg.drop.paired = vec![lumo_core::config::PairedPhone {
+                id: "0123456789abcdef".into(),
+                name: "Pixel 9 Pro".into(),
+                token: "0123456789abcdef0123456789abcdef".into(),
+                added_at: 1_767_225_600,
+            }];
             let url = "http://192.168.1.42:48321/?t=a9f3c2".to_string();
             st.drop = DropState {
                 active: true,
@@ -236,6 +243,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 port: 48321,
                 incoming: (name == "shelf-drop-receiving")
                     .then(|| ("IMG_20270101_1842.jpg".into(), 6_400_000, 10_000_000)),
+                batch: (name == "shelf-drop-receiving").then_some((2, 4)),
                 received_count: 2,
                 error: None,
             };

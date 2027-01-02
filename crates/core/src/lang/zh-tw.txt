@@ -1395,3 +1395,6 @@ Scan with your phone = 用手機掃描
 Open your phone camera and point at the QR code = 開啟手機相機對準 QR 碼
 Copy link = 複製連結
 file received|files received = 已接收 {} 個檔案
+Paired with = 已配對
+Always ready = 隨時就緒
+Unpair = 取消配對

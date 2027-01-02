@@ -65,17 +65,17 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Memory => (388.0, (PAD * 2.0 + 36.0 + 10.0 + 38.0 + 10.0 + memory_body_height(st).min(486.0)).min(max)),
-            Island::Cpu => (348.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 40.0),
-            Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
-            Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
+            Island::Cpu => (348.0, PAD * 2.0 + 40.0 + 92.0 + 34.0 + TOP as f32 * 40.0),
+            Island::Network => (340.0, PAD * 2.0 + 40.0 + 150.0 + 66.0),
+            Island::Disk => (330.0, PAD * 2.0 + 44.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => {
                 let entries = ai_entries(st);
                 let h = if entries.is_empty() { 210.0 } else { ai_entries_height(&entries, utc(st)) - 10.0 };
-                (404.0, (PAD * 2.0 + 34.0 + h).min(max).min(620.0))
+                (404.0, (PAD * 2.0 + 44.0 + h).min(max).min(620.0))
             }
-            Island::Github => (400.0, 260.0),
-            Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
-            Island::Wallpaper => (440.0, 460.0f32.min(max)),
+            Island::Github => (400.0, 270.0),
+            Island::ScreenTime => (350.0, PAD * 2.0 + 44.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
+            Island::Wallpaper => (440.0, 470.0f32.min(max)),
             Island::Apps => {
                 let n = partition_app_entries(st, ctx.monitor, ctx.apps).1.len();
                 if n == 0 {
@@ -91,8 +91,9 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
 }
 
 fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
-    let mut h = a.cut_top(24.0);
+    let mut h = a.cut_top(34.0);
     a.cut_top(6.0);
+    ui.back_button(&mut h, Act::PanelBack);
     if !right.is_empty() {
         let w = ui.p.measure(right, 12.5, 400) + 4.0;
         ui.enter_text_line("widget:hdr:right", right, h.cut_right(w), 12.5, 400, ui.c.dim, lumo_compose::Align::Right, 1);
@@ -124,11 +125,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             let mut h = a.cut_top(36.0);
             a.cut_top(10.0);
-            let back = h.cut_left(34.0).center(34.0, 34.0);
-            ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-            ui.p.icon(g::LEFT, back, 16.5, c.text);
-            ui.spot(back, tr("Back"), 17.0, Act::Open(What::Home));
-            h.cut_left(10.0);
+            ui.back_button(&mut h, Act::PanelBack);
             let right = format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total));
             let rw = ui.p.measure(&right, 12.5, 600) + 6.0;
             let tm_r = h.cut_right(30.0).center(28.0, 28.0);
@@ -368,13 +365,7 @@ fn weather(ui: &mut Ui, _a: Rect) {
     let mut a = full.inset(20.0, 18.0);
     let Some(w) = &st.weather else {
         let mut head = a.cut_top(34.0);
-        if st.can_go_back() {
-            let back = head.cut_left(30.0).center(28.0, 28.0);
-            ui.p.circle(back.cx(), back.cy(), 14.0, chip_bg);
-            ui.p.icon(g::LEFT, back, 14.0, c.text);
-            ui.spot(back, tr("Back"), 14.0, Act::PanelBack);
-            head.cut_left(8.0);
-        }
+        ui.back_button_tinted(&mut head, chip_bg, c.text, Act::PanelBack);
         let ref_r = head.cut_right(32.0).center(30.0, 30.0);
         ui.p.circle(ref_r.cx(), ref_r.cy(), 15.0, chip_bg);
         ui.p.icon(g::REFRESH, ref_r, 14.5, c.text);
@@ -396,14 +387,8 @@ fn weather(ui: &mut Ui, _a: Rect) {
         .unwrap_or("Local");
 
     // Top bar: Back pill + City name on left, `•••` menu pill on right.
-    let mut top = a.cut_top(30.0);
-    if st.can_go_back() {
-        let back = top.cut_left(28.0).center(26.0, 26.0);
-        ui.p.circle(back.cx(), back.cy(), 13.0, chip_bg);
-        ui.p.icon(g::LEFT, back, 13.0, c.text);
-        ui.spot(back, tr("Back"), 13.0, Act::PanelBack);
-        top.cut_left(8.0);
-    }
+    let mut top = a.cut_top(34.0);
+    ui.back_button_tinted(&mut top, chip_bg, c.text, Act::PanelBack);
     let more_r = top.cut_right(30.0).center(28.0, 28.0);
     ui.p.circle(more_r.cx(), more_r.cy(), 14.0, if st.weather_menu { chip_on } else { chip_bg });
     ui.p.icon(g::MORE, more_r, 14.5, c.text);
@@ -682,13 +667,18 @@ fn draw_ai_badge(ui: &Ui, h: &mut Rect, id: &str, maker: &str, working: bool) {
 
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
-    let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
-    let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
-    let w = ui.p.measure(tr("AI limits"), 15.0, 700) + 9.0;
-    ui.text(what, rect(a.x + w, a.y + 1.0, (a.w - w - 34.0).max(20.0), 24.0), 12.5, 400, ui.c.faint);
-    title(ui, &mut a, tr("AI limits"), "");
+    let mut h = a.cut_top(34.0);
+    a.cut_top(10.0);
+    ui.back_button(&mut h, Act::PanelBack);
+    let gear = h.cut_right(30.0).center(30.0, 30.0);
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
-    a.cut_top(4.0);
+    h.cut_right(6.0);
+    let tw = ui.p.measure(tr("AI limits"), 15.0, 700).ceil() + 8.0;
+    ui.enter_heading("widget:hdr:title", tr("AI limits"), h.cut_left(tw.min(h.w)), 15.0, 700, ui.c.text, lumo_compose::Align::Left);
+    let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
+    if h.w >= 40.0 {
+        ui.text(what, h, 12.5, 400, ui.c.faint);
+    }
     let entries = ai_entries(st);
     if entries.is_empty() {
         let foot = a.cut_bottom(36.0);
@@ -822,8 +812,9 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let today = st.today();
     let day = today.add(st.screen_day);
-    let mut h = a.cut_top(34.0);
+    let mut h = a.cut_top(36.0);
     a.cut_top(6.0);
+    ui.back_button(&mut h, Act::PanelBack);
     if st.screen_day < 0 {
         ui.icon_button(h.cut_right(30.0).center(28.0, 28.0), g::RIGHT, tr("Next day"), Act::ScreenDay(st.screen_day + 1));
     } else {

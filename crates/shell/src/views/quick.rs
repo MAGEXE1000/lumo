@@ -174,11 +174,7 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     let mut h = a.cut_top(38.0);
     ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
-    let back = h.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, ui.c.card);
-    ui.p.icon(g::LEFT, back, 16.5, ui.c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Quick(Quick::Main))).tip = Some(tr("Back").into());
-    h.cut_left(10.0);
+    ui.back_button(&mut h, Act::PanelBack);
     if let Some((on, act)) = switch {
         ui.toggle(h.cut_right(50.0), 0.0, 13.0, on, title, act);
         h.cut_right(8.0);
@@ -1308,11 +1304,7 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     let mut h = a.cut_top(38.0);
     ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
-    let back = h.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Quick(Quick::Main))).tip = Some(tr("Back").into());
-    h.cut_left(10.0);
+    ui.back_button(&mut h, Act::PanelBack);
     if let Some(w_on) = st.net.wifi {
         ui.toggle(h.cut_right(50.0), 0.0, 13.0, w_on, "Wi-Fi", Act::Wifi(!w_on));
         h.cut_right(8.0);

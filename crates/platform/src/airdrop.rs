@@ -1,25 +1,37 @@
-//! High-speed local Wi-Fi Phone Drop (Android ↔ PC) server.
+//! High-speed local Wi-Fi Native Lumo Drop (Android ↔ PC) server.
 //!
-//! Zero external crates, zero cloud, zero background CPU/RAM when off:
-//! - Listens on `0.0.0.0:48321` (fallback to OS ephemeral port) only while active.
-//! - Generates a 6-hex-char session token `pin` embedded in the QR URL.
-//! - Serves a sleek dark-glass mobile PWA (`manifest.json` included so Android Chrome
-//!   offers "Add to Home screen" for 1-tap reuse!).
+//! Zero external crates, zero cloud, **0.0% idle CPU**:
+//! - Blocking `TcpListener::accept()` on `0.0.0.0:48321` (fallback to OS ephemeral port).
+//!   Woken cleanly on `stop()` via a loopback TCP connect.
+//! - Blocking `UdpSocket::recv_from()` discovery responder on `0.0.0.0:48322`.
+//!   Replies directly with `LUMO_HERE:<pc_id>:<tcp_port>:<pc_name>` on matching
+//!   `LUMO_DISCOVER:<pc_id>` (or `LUMO_DISCOVER:*` while QR pairing is open).
+//!   Woken cleanly on `stop()` via a loopback UDP datagram.
+//! - Dual-use QR code URL (`http://<lan_ip>:<tcp_port>/?t=<session_pin>`) works for both
+//!   one-time Native Android pairing (`POST /api/pair`) and the mobile PWA fallback (`GET /`).
 //! - Streams uploads & downloads in **64 KB chunks** directly to/from disk
 //!   (`%USERPROFILE%\Downloads\Lumo Drop\`) with zero full-file RAM buffering.
+
+pub use lumo_core::config::PairedPhone;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_PORT: u16 = 48321;
+pub const DEFAULT_PORT: u16 = 48321;
+pub const UDP_DISCOVERY_PORT: u16 = 48322;
 const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
+const MAX_PAIR_BODY_BYTES: usize = 1024;
+const WAKE_UDP_PAYLOAD: &[u8] = b"LUMO_WAKE";
+const DISCOVER_PREFIX: &str = "LUMO_DISCOVER:";
+
+static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// A file currently exposed from Lumo's File Shelf for 1-tap download on the phone.
 #[derive(Clone, Debug)]
@@ -33,9 +45,99 @@ pub struct SharedFile {
 /// Real-time events emitted by `DropServer` back to the UI thread.
 #[derive(Clone, Debug)]
 pub enum DropEvent {
-    Incoming { name: String, done: u64, total: u64 },
+    Incoming { name: String, done: u64, total: u64, batch: Option<(u32, u32)> },
     Received { path: PathBuf, name: String, size: u64 },
     TextReceived(String),
+    Paired(PairedPhone),
+}
+
+/// Options used to configure a `DropServer` instance (also used by headless unit tests).
+#[derive(Clone, Debug)]
+pub struct DropServerOptions {
+    pub pc_id: String,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub paired_tokens: Vec<String>,
+    pub qr_open: bool,
+    pub require_lan_ip: bool,
+}
+
+impl Default for DropServerOptions {
+    fn default() -> Self {
+        Self {
+            pc_id: String::new(),
+            tcp_port: DEFAULT_PORT,
+            udp_port: UDP_DISCOVERY_PORT,
+            paired_tokens: Vec::new(),
+            qr_open: true,
+            require_lan_ip: true,
+        }
+    }
+}
+
+struct SharedState {
+    pc_id: String,
+    pc_name: String,
+    tcp_port: u16,
+    udp_port: u16,
+    running: AtomicBool,
+    qr_open: AtomicBool,
+    session_pin: Mutex<String>,
+    paired_tokens: Mutex<Vec<String>>,
+    shelf: Mutex<Vec<SharedFile>>,
+}
+
+impl SharedState {
+    fn active_pin(&self) -> String {
+        self.session_pin.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn qr_is_open(&self) -> bool {
+        self.qr_open.load(Ordering::Relaxed)
+    }
+
+    fn is_paired_token(&self, candidate: &str) -> bool {
+        let c = candidate.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let Ok(guard) = self.paired_tokens.lock() else { return false };
+        guard.iter().any(|tok| eq_secret_ci(tok, c))
+    }
+
+    fn add_paired_token(&self, token: &str) {
+        let t = token.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.paired_tokens.lock() {
+            if !guard.iter().any(|existing| eq_secret_ci(existing, &t)) {
+                guard.push(t);
+            }
+        }
+    }
+
+    fn is_session_pin_valid(&self, candidate: &str) -> bool {
+        if !self.qr_is_open() {
+            return false;
+        }
+        let pin = self.active_pin();
+        !pin.is_empty() && eq_secret_ci(&pin, candidate.trim())
+    }
+
+    fn is_transfer_authorized(&self, header_token: Option<&str>, query_token: Option<&str>) -> bool {
+        if let Some(tok) = header_token {
+            if self.is_paired_token(tok) {
+                return true;
+            }
+        }
+        if let Some(tok) = query_token {
+            if self.is_paired_token(tok) || self.is_session_pin_valid(tok) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub struct DropServer {
@@ -43,85 +145,219 @@ pub struct DropServer {
     pub pin: String,
     pub lan_ip: String,
     pub port: u16,
-    running: Arc<AtomicBool>,
-    shelf: Arc<Mutex<Vec<SharedFile>>>,
-    thread: Option<JoinHandle<()>>,
+    pub udp_port: u16,
+    pub pc_id: String,
+    pub pc_name: String,
+    shared: Arc<SharedState>,
+    tcp_thread: Option<JoinHandle<()>>,
+    udp_thread: Option<JoinHandle<()>>,
 }
 
 impl DropServer {
-    /// Start the local Wi-Fi Phone Drop server on a dedicated background thread.
-    pub fn start(on_event: Arc<dyn Fn(DropEvent) + Send + Sync>) -> Result<DropServer, String> {
-        let lan_ip = detect_lan_ipv4().ok_or_else(|| "No active Wi-Fi or local network detected".to_string())?;
-        let listener = TcpListener::bind(("0.0.0.0", DEFAULT_PORT))
-            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
-            .map_err(|e| format!("Could not start local server: {e}"))?;
+    /// Start the production local Wi-Fi Native Lumo Drop server (TCP `48321`, UDP `48322`).
+    pub fn start(
+        pc_id: String,
+        paired_tokens: Vec<String>,
+        qr_open: bool,
+        on_event: Arc<dyn Fn(DropEvent) + Send + Sync>,
+    ) -> Result<DropServer, String> {
+        Self::start_with_options(
+            DropServerOptions {
+                pc_id,
+                tcp_port: DEFAULT_PORT,
+                udp_port: UDP_DISCOVERY_PORT,
+                paired_tokens,
+                qr_open,
+                require_lan_ip: qr_open,
+            },
+            on_event,
+        )
+    }
+
+    /// Start the server with explicit port / LAN options (used by production and unit tests).
+    pub fn start_with_options(
+        opts: DropServerOptions,
+        on_event: Arc<dyn Fn(DropEvent) + Send + Sync>,
+    ) -> Result<DropServer, String> {
+        let detected = detect_lan_ipv4();
+        let lan_ip = match detected {
+            Some(ip) => ip.to_string(),
+            None if opts.require_lan_ip => {
+                return Err("No active Wi-Fi or local network detected".to_string());
+            }
+            None => "127.0.0.1".to_string(),
+        };
+
+        let listener = if opts.tcp_port == 0 {
+            TcpListener::bind(("0.0.0.0", 0))
+        } else {
+            TcpListener::bind(("0.0.0.0", opts.tcp_port))
+                .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
+        }
+        .map_err(|e| format!("Could not start local server: {e}"))?;
         let port = listener
             .local_addr()
             .map_err(|e| format!("Could not read local port: {e}"))?
             .port();
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("Socket setup failed: {e}"))?;
 
+        // Bind blocking UDP discovery responder (0.0% idle CPU).
+        let udp_sock = if opts.udp_port == 0 {
+            UdpSocket::bind(("0.0.0.0", 0)).ok()
+        } else {
+            UdpSocket::bind(("0.0.0.0", opts.udp_port)).ok()
+        };
+        let bound_udp_port = udp_sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
+
+        let pc_id = if opts.pc_id.len() == 16 && opts.pc_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            opts.pc_id.to_ascii_lowercase()
+        } else {
+            make_hex(8)
+        };
+        let pc_name = pc_hostname();
         let pin = make_pin();
         let url = format!("http://{lan_ip}:{port}/?t={pin}");
-        let running = Arc::new(AtomicBool::new(true));
-        let shelf: Arc<Mutex<Vec<SharedFile>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let r_flag = running.clone();
-        let r_pin = pin.clone();
-        let r_shelf = shelf.clone();
-        let thread = thread::Builder::new()
-            .name("lumo-drop".into())
+        let clean_tokens: Vec<String> = opts
+            .paired_tokens
+            .into_iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let shared = Arc::new(SharedState {
+            pc_id: pc_id.clone(),
+            pc_name: pc_name.clone(),
+            tcp_port: port,
+            udp_port: bound_udp_port,
+            running: AtomicBool::new(true),
+            qr_open: AtomicBool::new(opts.qr_open),
+            session_pin: Mutex::new(pin.clone()),
+            paired_tokens: Mutex::new(clean_tokens),
+            shelf: Mutex::new(Vec::new()),
+        });
+
+        let tcp_shared = shared.clone();
+        let tcp_cb = on_event.clone();
+        let tcp_thread = thread::Builder::new()
+            .name("lumo-drop-tcp".into())
             .spawn(move || {
-                while r_flag.load(Ordering::Relaxed) {
+                while tcp_shared.running.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let pin = r_pin.clone();
-                            let shelf = r_shelf.clone();
-                            let cb = on_event.clone();
+                            if !tcp_shared.running.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let st = tcp_shared.clone();
+                            let cb = tcp_cb.clone();
                             let _ = thread::Builder::new().name("lumo-drop-conn".into()).spawn(move || {
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                                 let _ = stream.set_nodelay(true);
-                                let _ = handle_conn(stream, &pin, &shelf, &cb);
+                                let _ = handle_conn(stream, &st, &cb);
                             });
                         }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(60));
-                        }
-                        Err(_) => {
-                            if !r_flag.load(Ordering::Relaxed) {
+                        Err(e) => {
+                            if !tcp_shared.running.load(Ordering::Relaxed) {
                                 break;
                             }
-                            thread::sleep(Duration::from_millis(120));
+                            if e.kind() != std::io::ErrorKind::Interrupted {
+                                thread::sleep(Duration::from_millis(50));
+                            }
                         }
                     }
                 }
             })
-            .map_err(|e| format!("Could not spawn drop thread: {e}"))?;
+            .map_err(|e| format!("Could not spawn drop TCP thread: {e}"))?;
+
+        let udp_thread = udp_sock.and_then(|sock| {
+            let udp_shared = shared.clone();
+            thread::Builder::new()
+                .name("lumo-drop-udp".into())
+                .spawn(move || run_udp_discovery(sock, &udp_shared))
+                .ok()
+        });
 
         Ok(DropServer {
             url,
             pin,
-            lan_ip: lan_ip.to_string(),
+            lan_ip,
             port,
-            running,
-            shelf,
-            thread: Some(thread),
+            udp_port: bound_udp_port,
+            pc_id,
+            pc_name,
+            shared,
+            tcp_thread: Some(tcp_thread),
+            udp_thread,
         })
+    }
+
+    /// Open or close the temporary QR pairing & Web PWA session without restarting sockets.
+    /// When opening, refreshes LAN IPv4 and generates a fresh 6-hex `session_pin`.
+    /// Returns `Err` if opening and no active LAN IPv4 can be detected.
+    pub fn set_qr_open(&mut self, open: bool) -> Result<(), String> {
+        if open {
+            let ip = detect_lan_ipv4()
+                .ok_or_else(|| "No active Wi-Fi or local network detected".to_string())?;
+            let new_pin = make_pin();
+            self.lan_ip = ip.to_string();
+            self.pin = new_pin.clone();
+            self.url = format!("http://{}:{}/?t={}", self.lan_ip, self.port, self.pin);
+            if let Ok(mut g) = self.shared.session_pin.lock() {
+                *g = new_pin;
+            }
+            self.shared.qr_open.store(true, Ordering::Release);
+        } else {
+            self.shared.qr_open.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn is_qr_open(&self) -> bool {
+        self.shared.qr_is_open()
+    }
+
+    /// Replace the live set of authorized paired-phone tokens immediately.
+    pub fn set_paired_tokens(&self, tokens: Vec<String>) {
+        if let Ok(mut g) = self.shared.paired_tokens.lock() {
+            *g = tokens
+                .into_iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
     }
 
     /// Synchronize the current File Shelf entries so the phone can download them immediately.
     pub fn sync_shelf(&self, files: Vec<SharedFile>) {
-        if let Ok(mut guard) = self.shelf.lock() {
+        if let Ok(mut guard) = self.shared.shelf.lock() {
             *guard = files;
         }
     }
 
+    /// Gracefully stop both blocking TCP and UDP listener threads with immediate loopback wake.
     pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
+        if !self.shared.running.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        // Wake blocking TcpListener::accept().
+        let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+
+        // Wake blocking UdpSocket::recv_from().
+        if self.udp_port > 0 {
+            if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                let _ = sock.send_to(WAKE_UDP_PAYLOAD, (Ipv4Addr::LOCALHOST, self.udp_port));
+            }
+        }
+
+        if let Some(t) = self.tcp_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.udp_thread.take() {
             let _ = t.join();
         }
     }
@@ -131,6 +367,72 @@ impl Drop for DropServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn run_udp_discovery(sock: UdpSocket, shared: &SharedState) {
+    let safe_name = sanitize_udp_field(&shared.pc_name);
+    let reply = format!("LUMO_HERE:{}:{}:{safe_name}", shared.pc_id, shared.tcp_port);
+    let reply_bytes = reply.as_bytes();
+    let mut buf = [0u8; 512];
+
+    while shared.running.load(Ordering::Relaxed) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if !shared.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let raw = &buf[..n];
+                if raw == WAKE_UDP_PAYLOAD {
+                    continue;
+                }
+                let Ok(msg) = std::str::from_utf8(raw) else { continue };
+                let Some(target) = msg.trim().strip_prefix(DISCOVER_PREFIX) else { continue };
+                let target = target.trim();
+                let matches_id = eq_secret_ci(target, &shared.pc_id);
+                let matches_wild = target == "*" && shared.qr_is_open();
+                if matches_id || matches_wild {
+                    let _ = sock.send_to(reply_bytes, src);
+                }
+            }
+            Err(e) => {
+                if !shared.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                // On Windows, ICMP port-unreachable can raise ConnectionReset (10054) on UDP sockets.
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_udp_field(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .filter(|c| !c.is_control() && *c != ':')
+        .take(64)
+        .collect();
+    let trimmed = out.trim();
+    if trimmed.is_empty() { "Lumo PC".into() } else { trimmed.to_string() }
+}
+
+/// Windows computer hostname (fallback `"Lumo PC"`).
+pub fn pc_hostname() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Lumo PC".to_string()
 }
 
 /// Destination directory: `%USERPROFILE%\Downloads\Lumo Drop`.
@@ -159,14 +461,64 @@ pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
+fn random_bytes(out: &mut [u8]) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        let status = unsafe { BCryptGenRandom(None, out, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status.is_ok() {
+            return;
+        }
+    }
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let ctr = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut s = (nanos as u64) ^ ((nanos >> 64) as u64).rotate_left(19) ^ pid.rotate_left(31) ^ ctr.rotate_left(7);
+    for chunk in out.chunks_mut(8) {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let b = z.to_le_bytes();
+        let n = chunk.len();
+        chunk.copy_from_slice(&b[..n]);
+    }
+}
+
+fn make_hex(byte_len: usize) -> String {
+    let mut bytes = vec![0u8; byte_len];
+    random_bytes(&mut bytes);
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn make_pin() -> String {
-    let nanos = SystemTime::now()
+    make_hex(3)
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let mixed = nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    format!("{:06x}", (mixed ^ (mixed >> 24)) & 0x00FF_FFFF)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn eq_secret_ci(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
 }
 
 /// Extract a query parameter value from a URL path like `/api/upload?t=abc&name=foo%20bar.png`.
@@ -175,19 +527,19 @@ pub fn query_param(raw_path: &str, key: &str) -> Option<String> {
     for pair in q.split('&') {
         let (k, v) = pair.split_once('=')?;
         if k == key {
-            return Some(percent_decode(v));
+            return Some(percent_decode_ex(v, true));
         }
     }
     None
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode_ex(s: &str, plus_as_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -219,6 +571,14 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Parse optional `X-Lumo-Batch: <index>/<count>` header.
+fn parse_batch_header(raw: &str) -> Option<(u32, u32)> {
+    let (a, b) = raw.trim().split_once('/')?;
+    let idx = a.trim().parse::<u32>().ok()?;
+    let count = b.trim().parse::<u32>().ok()?;
+    (idx > 0 && count > 0 && idx <= count).then_some((idx, count))
+}
+
 /// Sanitize a filename received from a remote device (strips directory traversal & Win32 illegal chars).
 pub fn sanitize_filename(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
@@ -234,10 +594,24 @@ pub fn sanitize_filename(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
     if trimmed.is_empty() {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        format!("drop-{ts}.bin")
+        format!("drop-{}.bin", unix_now_secs())
     } else if trimmed.len() > 180 {
         trimmed.chars().take(180).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_device_name(raw: &str) -> String {
+    let decoded = percent_decode_ex(raw, false);
+    let cleaned: String = decoded
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Android Phone".to_string()
     } else {
         trimmed.to_string()
     }
@@ -264,14 +638,18 @@ fn unique_dest_path(dir: &Path, clean_name: &str) -> PathBuf {
     dir.join(clean_name)
 }
 
-fn token_ok(raw_path: &str, expected: &str) -> bool {
-    query_param(raw_path, "t").is_some_and(|t| t == expected)
+#[derive(Default)]
+struct ReqHeaders {
+    content_length: u64,
+    expect_continue: bool,
+    x_lumo_token: Option<String>,
+    x_device_name: Option<String>,
+    x_lumo_batch: Option<(u32, u32)>,
 }
 
 fn handle_conn(
     stream: TcpStream,
-    pin: &str,
-    shelf: &Arc<Mutex<Vec<SharedFile>>>,
+    shared: &SharedState,
     on_event: &Arc<dyn Fn(DropEvent) + Send + Sync>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::with_capacity(CHUNK_SIZE, stream.try_clone()?);
@@ -284,7 +662,7 @@ fn handle_conn(
     let raw_target = parts.next().unwrap_or("");
     let route = raw_target.split('?').next().unwrap_or(raw_target);
 
-    let mut content_length: u64 = 0;
+    let mut hdrs = ReqHeaders::default();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -295,27 +673,115 @@ fn handle_conn(
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
+            let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<u64>().unwrap_or(0);
+                hdrs.content_length = v.parse::<u64>().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue") {
+                hdrs.expect_continue = true;
+            } else if k.eq_ignore_ascii_case("x-lumo-token") {
+                if !v.is_empty() {
+                    hdrs.x_lumo_token = Some(v.to_string());
+                }
+            } else if k.eq_ignore_ascii_case("x-device-name") {
+                if !v.is_empty() {
+                    hdrs.x_device_name = Some(v.to_string());
+                }
+            } else if k.eq_ignore_ascii_case("x-lumo-batch") {
+                hdrs.x_lumo_batch = parse_batch_header(v);
             }
         }
     }
 
+    let query_token = query_param(raw_target, "t");
     let mut writer = stream;
-    if !token_ok(raw_target, pin) {
+
+    // 1. One-time pairing: requires active QR session AND matching session_pin.
+    if method == "POST" && route == "/api/pair" {
+        let valid_pin = query_token
+            .as_deref()
+            .is_some_and(|t| shared.is_session_pin_valid(t));
+        if !valid_pin {
+            return send_response(&mut writer, "403 Forbidden", "text/plain; charset=utf-8", b"Pairing closed or invalid PIN");
+        }
+        let body = if hdrs.content_length > 0 {
+            let cap = (hdrs.content_length as usize).min(MAX_PAIR_BODY_BYTES);
+            let mut buf = vec![0u8; cap];
+            let _ = reader.read_exact(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        } else {
+            String::new()
+        };
+        let raw_name = hdrs
+            .x_device_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let b = body.trim();
+                (!b.is_empty()).then_some(b)
+            })
+            .unwrap_or("Android Phone");
+        let name = sanitize_device_name(raw_name);
+        let phone = PairedPhone {
+            id: make_hex(8),
+            name,
+            token: make_hex(16),
+            added_at: unix_now_secs(),
+        };
+        // Activate token immediately so follow-up requests succeed before the UI thread processes the event.
+        shared.add_paired_token(&phone.token);
+        on_event(DropEvent::Paired(phone.clone()));
+
+        let resp = serde_json::json!({
+            "ok": true,
+            "pc_id": shared.pc_id,
+            "pc_name": shared.pc_name,
+            "token": phone.token,
+            "port": shared.tcp_port,
+            "udp_port": if shared.udp_port > 0 { shared.udp_port } else { UDP_DISCOVERY_PORT },
+        })
+        .to_string();
+        return send_response(&mut writer, "200 OK", "application/json", resp.as_bytes());
+    }
+
+    // 2. Web PWA routes: require QR session open AND matching session_pin.
+    if method == "GET" && (route == "/" || route == "/manifest.json") {
+        let valid_pin = query_token
+            .as_deref()
+            .is_some_and(|t| shared.is_session_pin_valid(t));
+        if !valid_pin {
+            return send_response(&mut writer, "403 Forbidden", "text/plain; charset=utf-8", b"Invalid or expired session token");
+        }
+        let pin = shared.active_pin();
+        return if route == "/" {
+            let html = mobile_html(&pin);
+            send_response(&mut writer, "200 OK", "text/html; charset=utf-8", html.as_bytes())
+        } else {
+            let m = manifest_json(&pin);
+            send_response(&mut writer, "200 OK", "application/manifest+json; charset=utf-8", m.as_bytes())
+        };
+    }
+
+    // 3. All transfer/API routes require paired token (header or query) OR session_pin while qr_open.
+    if !shared.is_transfer_authorized(hdrs.x_lumo_token.as_deref(), query_token.as_deref()) {
         return send_response(&mut writer, "403 Forbidden", "text/plain; charset=utf-8", b"Invalid or expired session token");
     }
 
     match (method, route) {
-        ("GET", "/") => {
-            let html = mobile_html(pin);
-            send_response(&mut writer, "200 OK", "text/html; charset=utf-8", html.as_bytes())
-        }
-        ("GET", "/manifest.json") => {
-            let m = manifest_json(pin);
-            send_response(&mut writer, "200 OK", "application/manifest+json; charset=utf-8", m.as_bytes())
+        ("GET", "/api/ping") => {
+            let json = serde_json::json!({
+                "ok": true,
+                "pc_id": shared.pc_id,
+                "pc_name": shared.pc_name,
+                "port": shared.tcp_port,
+            })
+            .to_string();
+            send_response(&mut writer, "200 OK", "application/json", json.as_bytes())
         }
         ("PUT", "/api/upload") => {
+            if hdrs.expect_continue {
+                writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                writer.flush()?;
+            }
             let raw_name = query_param(raw_target, "name").unwrap_or_else(|| "file.bin".into());
             let clean_name = sanitize_filename(&raw_name);
             let dir = drop_folder();
@@ -330,13 +796,18 @@ fn handle_conn(
             let mut file = File::create(&dest)?;
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut done: u64 = 0;
-            let total = content_length;
+            let total = hdrs.content_length;
             let mut last_pct: u64 = 0;
             let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-            on_event(DropEvent::Incoming { name: final_name.clone(), done: 0, total });
+            on_event(DropEvent::Incoming {
+                name: final_name.clone(),
+                done: 0,
+                total,
+                batch: hdrs.x_lumo_batch,
+            });
 
-            let mut remaining = content_length;
+            let mut remaining = hdrs.content_length;
             while remaining > 0 {
                 let want = (remaining as usize).min(buf.len());
                 let n = reader.read(&mut buf[..want])?;
@@ -350,25 +821,36 @@ fn handle_conn(
                 if pct >= last_pct + 4 || last_emit.elapsed() >= Duration::from_millis(120) {
                     last_pct = pct;
                     last_emit = Instant::now();
-                    on_event(DropEvent::Incoming { name: final_name.clone(), done, total });
+                    on_event(DropEvent::Incoming {
+                        name: final_name.clone(),
+                        done,
+                        total,
+                        batch: hdrs.x_lumo_batch,
+                    });
                 }
             }
             file.flush()?;
             drop(file);
 
-            on_event(DropEvent::Received { path: dest, name: final_name, size: done });
-            let ok = serde_json::json!({ "ok": true, "bytes": done }).to_string();
+            on_event(DropEvent::Received { path: dest, name: final_name.clone(), size: done });
+            let ok = serde_json::json!({ "ok": true, "name": final_name, "size": done }).to_string();
             send_response(&mut writer, "200 OK", "application/json", ok.as_bytes())
         }
         ("POST", "/api/text") => {
-            let cap = (content_length as usize).min(MAX_TEXT_BYTES);
+            if hdrs.expect_continue {
+                writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                writer.flush()?;
+            }
+            let cap = (hdrs.content_length as usize).min(MAX_TEXT_BYTES);
             let mut body = vec![0u8; cap];
-            reader.read_exact(&mut body).or_else(|_| -> std::io::Result<()> {
-                let mut rest = Vec::new();
-                reader.take(MAX_TEXT_BYTES as u64).read_to_end(&mut rest)?;
-                body = rest;
-                Ok(())
-            })?;
+            if cap > 0 {
+                reader.read_exact(&mut body).or_else(|_| -> std::io::Result<()> {
+                    let mut rest = Vec::new();
+                    reader.take(MAX_TEXT_BYTES as u64).read_to_end(&mut rest)?;
+                    body = rest;
+                    Ok(())
+                })?;
+            }
             let text = String::from_utf8_lossy(&body).trim().to_string();
             if !text.is_empty() {
                 on_event(DropEvent::TextReceived(text));
@@ -385,8 +867,9 @@ fn handle_conn(
             let json = serde_json::json!({ "text": text }).to_string();
             send_response(&mut writer, "200 OK", "application/json; charset=utf-8", json.as_bytes())
         }
-        ("GET", "/api/shelf") => {
-            let list: Vec<_> = shelf
+        ("GET", "/api/shelf") | ("GET", "/api/files") => {
+            let list: Vec<_> = shared
+                .shelf
                 .lock()
                 .map(|g| {
                     g.iter()
@@ -397,33 +880,45 @@ fn handle_conn(
             let json = serde_json::Value::Array(list).to_string();
             send_response(&mut writer, "200 OK", "application/json; charset=utf-8", json.as_bytes())
         }
+        ("GET", "/api/download") => {
+            let id = query_param(raw_target, "id").and_then(|s| s.parse::<u64>().ok());
+            serve_shelf_file(&mut writer, shared, id)
+        }
+        ("GET", p) if p.starts_with("/api/download/") => {
+            let id = p.trim_start_matches("/api/download/").parse::<u64>().ok();
+            serve_shelf_file(&mut writer, shared, id)
+        }
         ("GET", p) if p.starts_with("/api/shelf/") => {
             let id = p.trim_start_matches("/api/shelf/").parse::<u64>().ok();
-            let found = id.and_then(|id| shelf.lock().ok()?.iter().find(|f| f.id == id).cloned());
-            let Some(sf) = found else {
-                return send_response(&mut writer, "404 Not Found", "text/plain", b"File not found");
-            };
-            let Ok(mut f) = File::open(&sf.path) else {
-                return send_response(&mut writer, "404 Not Found", "text/plain", b"Could not open file");
-            };
-            let size = f.metadata().map(|m| m.len()).unwrap_or(sf.size);
-            let safe = sf.name.replace(['"', '\r', '\n'], "_");
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"{safe}\"\r\nConnection: close\r\n\r\n"
-            );
-            writer.write_all(hdr.as_bytes())?;
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                writer.write_all(&buf[..n])?;
-            }
-            writer.flush()
+            serve_shelf_file(&mut writer, shared, id)
         }
         _ => send_response(&mut writer, "404 Not Found", "text/plain", b"Not found"),
     }
+}
+
+fn serve_shelf_file(writer: &mut TcpStream, shared: &SharedState, id: Option<u64>) -> std::io::Result<()> {
+    let found = id.and_then(|id| shared.shelf.lock().ok()?.iter().find(|f| f.id == id).cloned());
+    let Some(sf) = found else {
+        return send_response(writer, "404 Not Found", "text/plain", b"File not found");
+    };
+    let Ok(mut f) = File::open(&sf.path) else {
+        return send_response(writer, "404 Not Found", "text/plain", b"Could not open file");
+    };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(sf.size);
+    let safe = sf.name.replace(['"', '\r', '\n'], "_");
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"{safe}\"\r\nConnection: close\r\n\r\n"
+    );
+    writer.write_all(hdr.as_bytes())?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()
 }
 
 fn send_response(writer: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
@@ -573,6 +1068,35 @@ loadShelf();
 mod tests {
     use super::*;
 
+    fn http_req(port: u16, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() || method == "POST" || method == "PUT" {
+            raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        raw.push_str("\r\n");
+        s.write_all(raw.as_bytes()).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+        s.flush().unwrap();
+
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, resp_body.to_string())
+    }
+
     #[test]
     fn sanitizes_traversal_and_invalid_windows_names() {
         assert_eq!(sanitize_filename("../../evil/secret.png"), "secret.png");
@@ -581,12 +1105,150 @@ mod tests {
     }
 
     #[test]
-    fn parses_query_params_and_validates_tokens() {
+    fn parses_query_params_and_headers() {
         let p = "/api/upload?t=a9f3c2&name=my%20photo+1.jpg";
         assert_eq!(query_param(p, "t").as_deref(), Some("a9f3c2"));
         assert_eq!(query_param(p, "name").as_deref(), Some("my photo 1.jpg"));
-        assert!(token_ok(p, "a9f3c2"));
-        assert!(!token_ok(p, "wrong"));
-        assert!(!token_ok("/api/upload", "a9f3c2"));
+        assert_eq!(sanitize_device_name("Galaxy%20S24+"), "Galaxy S24+");
+        assert_eq!(parse_batch_header("2/5"), Some((2, 5)));
+        assert_eq!(parse_batch_header("6/5"), None);
+    }
+
+    #[test]
+    fn pairing_auth_ping_and_udp_discovery_round_trip() {
+        let events: Arc<Mutex<Vec<DropEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = events.clone();
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "0123456789abcdef".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: Vec::new(),
+                qr_open: true,
+                require_lan_ip: false,
+            },
+            Arc::new(move |ev| {
+                ev_sink.lock().unwrap().push(ev);
+            }),
+        )
+        .expect("start server");
+
+        let port = srv.port;
+        let udp_port = srv.udp_port;
+        let pin = srv.pin.clone();
+        assert!(udp_port > 0);
+
+        // 1. Unauthenticated ping and wrong-pin pair fail.
+        assert_eq!(http_req(port, "GET", "/api/ping", &[], b"").0, 403);
+        assert_eq!(http_req(port, "POST", "/api/pair?t=wrong0", &[], b"").0, 403);
+
+        // 2. Pair with valid session_pin and X-Device-Name header preserving `+`.
+        let (code, body) = http_req(
+            port,
+            "POST",
+            &format!("/api/pair?t={pin}"),
+            &[("X-Device-Name", "Galaxy%20S24+")],
+            b"",
+        );
+        assert_eq!(code, 200);
+        let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["pc_id"], "0123456789abcdef");
+        assert_eq!(j["port"], port);
+        assert_eq!(j["udp_port"], udp_port);
+        let token = j["token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 32);
+
+        // Verify Paired event was emitted.
+        {
+            let evs = events.lock().unwrap();
+            assert!(evs.iter().any(|e| matches!(e, DropEvent::Paired(p) if p.name == "Galaxy S24+" && p.token == token)));
+        }
+
+        // 3. Ping succeeds with X-Lumo-Token, ?t=<token>, or ?t=<pin> while qr_open=true.
+        for (target, hdrs) in [
+            ("/api/ping", vec![("X-Lumo-Token", token.as_str())]),
+            (&format!("/api/ping?t={token}"), vec![]),
+            (&format!("/api/ping?t={pin}"), vec![]),
+        ] {
+            let (st, b) = http_req(port, "GET", target, &hdrs, b"");
+            assert_eq!(st, 200, "target={target}");
+            let pj: serde_json::Value = serde_json::from_str(&b).unwrap();
+            assert_eq!(pj["ok"], true);
+            assert_eq!(pj["pc_id"], "0123456789abcdef");
+            assert_eq!(pj["port"], port);
+        }
+        assert_eq!(http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", "deadbeef")], b"").0, 403);
+
+        // 4. UDP discovery replies to pc_id and '*' while qr_open=true.
+        let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cli.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut buf = [0u8; 256];
+        cli.send_to(b"LUMO_DISCOVER:0123456789abcdef", ("127.0.0.1", udp_port)).unwrap();
+        let (n, _) = cli.recv_from(&mut buf).unwrap();
+        let reply = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(reply.starts_with(&format!("LUMO_HERE:0123456789abcdef:{port}:")));
+
+        cli.send_to(b"LUMO_DISCOVER:*", ("127.0.0.1", udp_port)).unwrap();
+        let (n, _) = cli.recv_from(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("LUMO_HERE:0123456789abcdef:"));
+
+        // 5. Close QR pairing -> session_pin & web routes & wildcard discovery rejected, paired token STILL works!
+        srv.set_qr_open(false).unwrap();
+        assert_eq!(http_req(port, "GET", &format!("/?t={pin}"), &[], b"").0, 403);
+        assert_eq!(http_req(port, "GET", &format!("/api/ping?t={pin}"), &[], b"").0, 403);
+        assert_eq!(http_req(port, "POST", &format!("/api/pair?t={pin}"), &[], b"").0, 403);
+        assert_eq!(http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", token.as_str())], b"").0, 200);
+        assert_eq!(http_req(port, "GET", "/api/files", &[("X-Lumo-Token", token.as_str())], b"").0, 200);
+        assert_eq!(http_req(port, "POST", "/api/text", &[("X-Lumo-Token", token.as_str())], b"hello lumo").0, 200);
+
+        // Wildcard UDP must stay silent when qr_open=false.
+        cli.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+        cli.send_to(b"LUMO_DISCOVER:*", ("127.0.0.1", udp_port)).unwrap();
+        assert!(cli.recv_from(&mut buf).is_err());
+
+        // Specific pc_id UDP still answers when qr_open=false.
+        cli.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        cli.send_to(b"LUMO_DISCOVER:0123456789abcdef", ("127.0.0.1", udp_port)).unwrap();
+        let (n, _) = cli.recv_from(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("LUMO_HERE:0123456789abcdef:"));
+
+        // Revoking paired tokens blocks immediately.
+        srv.set_paired_tokens(Vec::new());
+        assert_eq!(http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", token.as_str())], b"").0, 403);
+
+        // Clean immediate stop of both blocking threads.
+        let t0 = Instant::now();
+        srv.stop();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pair_accepts_body_device_name_and_fallback() {
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "fedcba9876543210".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: Vec::new(),
+                qr_open: true,
+                require_lan_ip: false,
+            },
+            Arc::new(|_| {}),
+        )
+        .expect("start server");
+
+        let (code, body) = http_req(
+            srv.port,
+            "POST",
+            &format!("/api/pair?t={}", srv.pin),
+            &[],
+            b"Pixel 9 Pro",
+        );
+        assert_eq!(code, 200);
+        let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["pc_id"], "fedcba9876543210");
+        srv.stop();
     }
 }

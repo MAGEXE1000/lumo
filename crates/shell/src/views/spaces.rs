@@ -122,11 +122,7 @@ pub fn draw_spaces(ui: &mut Ui) {
 
     let mut head = a.cut_top(36.0);
     a.cut_top(12.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Tools));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     if st.active_space_ref().is_some() {
         let lbl = tr("End space");
@@ -306,11 +302,7 @@ pub fn draw_edit_space(ui: &mut Ui) {
     // Header: < Edit space
     let mut head = a.cut_top(36.0);
     a.cut_top(12.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Spaces));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
     ui.enter_heading("editspace:hdr:title", tr("Edit space"), head, 18.5, 700, c.text, Align::Left);
 
     // Fixed footer: Delete (when editing an existing space) + primary Save button.
@@ -583,11 +575,7 @@ pub fn draw_habits(ui: &mut Ui) {
     ui.out.entrance = Some(Entrance::card(0));
     let mut head = a.cut_top(36.0);
     a.cut_top(12.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Tools));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     let today = st.today();
     let done_today = st.habits.iter().filter(|h| h.done_on(today)).count();

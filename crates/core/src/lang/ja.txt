@@ -1395,3 +1395,6 @@ Scan with your phone = スマートフォンでスキャン
 Open your phone camera and point at the QR code = カメラを開いて QR コードに向けてください
 Copy link = リンクをコピー
 file received|files received = {} 件のファイルを受信
+Paired with = ペアリング完了:
+Always ready = 常時待機
+Unpair = 解除

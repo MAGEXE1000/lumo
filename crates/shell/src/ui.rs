@@ -786,6 +786,26 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.icon(glyph, r, 15.5, self.c.dim);
         self.spot(r, label, r.h / 2.0, act)
     }
+    /// Unified prominent `34×34` circular top-left Back button for sub-panels.
+    pub fn back_button(&mut self, head: &mut Rect, act: Act) {
+        let back = head.cut_left(36.0).center(34.0, 34.0);
+        self.p.fill(back, 17.0, self.c.card);
+        self.p.stroke(back, 17.0, 1.0, self.c.line);
+        self.p.icon(g::LEFT, back, 17.5, self.c.text);
+        let label = lumo_core::i18n::tr("Back");
+        self.spot(back, label, 17.0, act).tip = Some(label.into());
+        head.cut_left(8.0);
+    }
+    /// Unified prominent `34×34` circular top-left Back button for tinted headers (e.g. Weather).
+    pub fn back_button_tinted(&mut self, head: &mut Rect, bg: Color, fg: Color, act: Act) {
+        let back = head.cut_left(36.0).center(34.0, 34.0);
+        self.p.fill(back, 17.0, bg);
+        self.p.stroke(back, 17.0, 1.0, fg.alpha(fg.a * 0.22));
+        self.p.icon(g::LEFT, back, 17.5, fg);
+        let label = lumo_core::i18n::tr("Back");
+        self.spot(back, label, 17.0, act).tip = Some(label.into());
+        head.cut_left(8.0);
+    }
     pub fn button(&mut self, r: Rect, glyph: Option<char>, label: &str, kind: Kind, act: Act) -> &mut Spot {
         let (bg, fg, weight) = match kind {
             Kind::Primary => (self.c.accent, self.c.on_accent, 700),

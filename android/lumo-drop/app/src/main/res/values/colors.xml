@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lumo_bg">#0B0C10</color>
+    <color name="lumo_card">#14161D</color>
+    <color name="lumo_border">#232734</color>
+    <color name="lumo_accent">#38BDF8</color>
+    <color name="lumo_accent_deep">#0284C7</color>
+    <color name="lumo_success">#34D399</color>
+    <color name="lumo_text_primary">#F3F4F6</color>
+    <color name="lumo_text_secondary">#9CA3AF</color>
+</resources>

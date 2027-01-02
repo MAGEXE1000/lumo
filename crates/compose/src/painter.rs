@@ -606,11 +606,12 @@ impl<'a> Painter<'a> {
         }
 
         let v = value.clamp(0.0, 1.0);
-        let active_end = x0 + span * v;
+        let fill_x = a.x + a.w * v;
+        let active_end = (fill_x - half_s).max(x0);
         let gap = if v > 0.004 && v < 0.996 { 6.0 + half_s } else { 0.0 };
 
         // Remaining straight rounded track + subtle M3 Expressive end-stop dot.
-        let track_start = if v > 0.004 { (active_end + gap).min(x1) } else { x0 };
+        let track_start = if v > 0.004 { (fill_x + gap).min(x1) } else { x0 };
         if x1 - track_start > 1.0 {
             self.line((track_start, cy), (x1, cy), track_s, track_col);
         }
@@ -618,12 +619,17 @@ impl<'a> Painter<'a> {
             self.circle(x1, cy, track_s * 0.5, active_col.alpha((active_col.a * 0.90).clamp(0.0, 1.0)));
         }
 
-        // Active sinusoidal wave (flattens cleanly when v == 0 or v == 1).
-        let active_len = (active_end - x0).max(0.0);
-        if active_len <= 0.5 {
+        // Active sinusoidal wave (flattens cleanly when v == 0 or v == 1; tiny progress draws a rounded droplet).
+        if fill_x - a.x <= 1.0 {
             return;
         }
+        let active_len = (active_end - x0).max(0.0);
         let amp = if v >= 0.996 { 0.0 } else { max_amp * (v / 0.06).min(1.0) };
+        if active_len <= 0.5 {
+            let y = cy + amp * (-phase_rad).sin();
+            self.circle(x0, y, half_s, active_col);
+            return;
+        }
         if amp < 0.15 {
             self.line((x0, cy), (active_end, cy), stroke, active_col);
             return;

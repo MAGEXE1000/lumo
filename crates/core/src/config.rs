@@ -1645,6 +1645,113 @@ pub struct KeysConfig {
     pub commands: CustomShortcuts,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairedPhone {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    pub added_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropCfg {
+    /// Stable 16-hex identifier for this PC used in UDP discovery and pairing.
+    pub pc_id: String,
+    /// Keep the 0%-CPU blocking receiver alive in the background when paired phones exist.
+    pub always_ready: bool,
+    /// Phones authorized to transfer files/text with `X-Lumo-Token`.
+    pub paired: Vec<PairedPhone>,
+}
+
+impl DropCfg {
+    pub fn should_auto_start(&self) -> bool {
+        self.always_ready && !self.paired.is_empty()
+    }
+
+    pub fn ensure_pc_id(&mut self) -> &str {
+        if !is_hex_len(&self.pc_id, 16) {
+            self.pc_id = generate_pc_id();
+        }
+        &self.pc_id
+    }
+
+    pub fn paired_tokens(&self) -> Vec<String> {
+        self.paired.iter().map(|p| p.token.clone()).filter(|t| !t.is_empty()).collect()
+    }
+
+    pub fn upsert_paired(&mut self, mut phone: PairedPhone) {
+        phone.id = phone.id.trim().to_string();
+        phone.name = phone.name.trim().to_string();
+        phone.token = phone.token.trim().to_string();
+        if phone.token.is_empty() {
+            return;
+        }
+        if phone.name.is_empty() {
+            phone.name = "Android Phone".into();
+        }
+        if let Some(existing) = self
+            .paired
+            .iter_mut()
+            .find(|p| (!phone.id.is_empty() && p.id == phone.id) || p.token.eq_ignore_ascii_case(&phone.token))
+        {
+            *existing = phone;
+        } else {
+            self.paired.push(phone);
+        }
+    }
+
+    pub fn remove_paired(&mut self, id: &str) -> bool {
+        let before = self.paired.len();
+        self.paired.retain(|p| p.id != id);
+        self.paired.len() != before
+    }
+
+    pub fn repair(&mut self) {
+        self.pc_id = self.pc_id.trim().to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        self.paired.retain_mut(|p| {
+            p.id = p.id.trim().to_string();
+            p.name = p.name.trim().to_string();
+            p.token = p.token.trim().to_ascii_lowercase();
+            if p.token.is_empty() {
+                return false;
+            }
+            if p.name.is_empty() {
+                p.name = "Android Phone".into();
+            }
+            if p.id.is_empty() {
+                p.id = p.token.chars().take(16).collect();
+            }
+            seen.insert(p.token.clone())
+        });
+    }
+}
+
+fn is_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn generate_pc_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (nanos as u64) ^ ((nanos >> 64) as u64).rotate_left(17) ^ pid.rotate_left(31);
+    for b in host.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    let stack_hint = (&h as *const u64) as usize as u64;
+    h ^= stack_hint;
+    h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    format!("{h:016x}")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1664,6 +1771,7 @@ pub struct Config {
     pub voice: VoiceMixerConfig,
     pub keys: KeysConfig,
     pub cursors: CursorConfig,
+    pub drop: DropCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2471,6 +2579,7 @@ impl Config {
             voice: section(&t, "voice"),
             keys: section(&t, "keys"),
             cursors: section(&t, "cursors"),
+            drop: section(&t, "drop"),
         };
         c.repair();
         c
@@ -2523,6 +2632,7 @@ impl Config {
         });
         self.voice.repair();
         self.keys.commands.repair();
+        self.drop.repair();
         if !matches!(self.look.accent.as_str(), "" | "windows" | "wallpaper") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
@@ -3228,5 +3338,60 @@ apps = [" code.exe ", "CODE.EXE", "", "wt.exe"]
         assert_eq!(repaired.bar.bar_groups[0].id, "group-1");
         assert_eq!(repaired.bar.bar_groups[0].name, "Group 1");
         assert_eq!(repaired.bar.bar_groups[0].apps, vec!["code.exe", "wt.exe"]);
+    }
+
+    #[test]
+    fn drop_cfg_defaults_round_trips_and_repairs() {
+        // Old configs without [drop] load cleanly.
+        let old = Config::parse("[bar]\nheight = 40\n");
+        assert!(old.drop.pc_id.is_empty());
+        assert!(!old.drop.always_ready);
+        assert!(old.drop.paired.is_empty());
+        assert!(!old.drop.should_auto_start());
+
+        let mut c = Config::default();
+        let id1 = c.drop.ensure_pc_id().to_string();
+        assert_eq!(id1.len(), 16);
+        assert!(id1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(c.drop.ensure_pc_id(), id1);
+
+        c.drop.always_ready = true;
+        c.drop.upsert_paired(PairedPhone {
+            id: "0123456789abcdef".into(),
+            name: "Pixel 9 Pro".into(),
+            token: "0123456789abcdef0123456789abcdef".into(),
+            added_at: 1_700_000_000,
+        });
+        assert!(c.drop.should_auto_start());
+        let rt = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(rt.drop, c.drop);
+
+        let repaired = Config::parse(
+            r#"
+[drop]
+pc_id = "  AABBCCDDEEFF0011  "
+always_ready = true
+[[drop.paired]]
+id = ""
+name = " "
+token = "  ABCDEF0123456789ABCDEF0123456789 "
+added_at = 42
+[[drop.paired]]
+id = "dup"
+name = "Duplicate"
+token = "abcdef0123456789abcdef0123456789"
+added_at = 43
+[[drop.paired]]
+id = "empty"
+name = "NoToken"
+token = "   "
+added_at = 44
+"#,
+        );
+        assert_eq!(repaired.drop.pc_id, "aabbccddeeff0011");
+        assert_eq!(repaired.drop.paired.len(), 1);
+        assert_eq!(repaired.drop.paired[0].name, "Android Phone");
+        assert_eq!(repaired.drop.paired[0].id, "abcdef0123456789");
+        assert_eq!(repaired.drop.paired[0].token, "abcdef0123456789abcdef0123456789");
     }
 }

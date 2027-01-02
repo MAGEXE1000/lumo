@@ -110,18 +110,12 @@ fn draw_mixer_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     let live_on = st.cfg.voice.enabled;
     let fx_on = st.cfg.voice.fx_enabled && any_fx_active(&st.cfg.voice.dsp);
 
-    // Header: optional `<` Back + calm `g::VOICE_MIXER` + bold `Voice Mixer` + tight balanced `FX` pill + Power toggle.
-    let mut head = a.cut_top(34.0);
+    // Header: always-visible `<` Back + calm `g::VOICE_MIXER` + bold `Voice Mixer` + tight balanced `FX` pill + Power toggle.
+    let mut head = a.cut_top(36.0);
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
-    if st.can_go_back() {
-        let back = head.cut_left(32.0).center(30.0, 30.0);
-        ui.p.circle(back.cx(), back.cy(), 15.0, c.card);
-        ui.p.icon(g::LEFT, back, 15.0, c.text);
-        ui.spot(back, tr("Back"), 15.0, Act::PanelBack).tip = Some(tr("Back").into());
-        head.cut_left(8.0);
-    }
+    ui.back_button(&mut head, Act::PanelBack);
 
     ui.p.icon(g::VOICE_MIXER, head.cut_left(22.0), 18.0, if live_on { c.text } else { c.dim });
     head.cut_left(8.0);
@@ -171,15 +165,11 @@ fn draw_fx_chrome(ui: &mut Ui, a: &mut Rect, c: lumo_core::color::Palette) {
     let fx_master = st.cfg.voice.fx_enabled;
 
     // Header: `<` Back (returns to Mixer) + bold "Voice FX" + active preset chip + Master FX bypass toggle.
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
 
-    let back = head.cut_left(32.0).center(30.0, 30.0);
-    ui.p.circle(back.cx(), back.cy(), 15.0, c.card);
-    ui.p.icon(g::LEFT, back, 15.0, c.text);
-    ui.spot(back, tr("Back"), 15.0, Act::PanelBack).tip = Some(tr("Back").into());
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     let pwr_r = head.cut_right(44.0).center(42.0, 24.0);
     ui.p.toggle_switch(pwr_r, fx_master, &c, true);

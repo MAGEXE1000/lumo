@@ -1392,3 +1392,6 @@ Scan with your phone = Scansiona con il telefono
 Open your phone camera and point at the QR code = Apri la fotocamera del telefono e inquadra il codice QR
 Copy link = Copia link
 file received|files received = file ricevuto|file ricevuti
+Paired with = Associato a
+Always ready = Sempre pronto
+Unpair = Dissocia

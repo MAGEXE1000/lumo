@@ -1396,3 +1396,6 @@ Scan with your phone = Quét bằng điện thoại
 Open your phone camera and point at the QR code = Mở camera điện thoại và hướng vào mã QR
 Copy link = Sao chép liên kết
 file received|files received = tệp đã nhận
+Paired with = Đã ghép nối với
+Always ready = Luôn sẵn sàng
+Unpair = Hủy ghép nối

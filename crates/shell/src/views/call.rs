@@ -18,7 +18,7 @@ const VOICE_GREEN: Color = rgb(0x2ed573);
 fn body_content_height(st: &State, recording: bool) -> f32 {
     let switcher_h = if st.live_activities().len() >= 2 { 34.0 + 10.0 } else { 0.0 };
     let top_card = if recording { 184.0 } else { 214.0 };
-    let head_and_card = switcher_h + 30.0 + 10.0 + top_card + 12.0;
+    let head_and_card = switcher_h + 34.0 + 10.0 + top_card + 12.0;
     let voice_h = if recording { 0.0 } else { 54.0 + 12.0 };
     let inputs = st.sound.input_devices.len().max(1) as f32 * DEV_ROW + 4.0;
     if recording {
@@ -96,7 +96,10 @@ fn draw_call_header_and_card(ui: &mut Ui, a: &mut Rect, live: &LiveCall, rec: bo
         a.cut_top(10.0);
     }
 
-    let head = a.cut_top(30.0);
+    let mut head = a.cut_top(34.0);
+    if st.can_go_back() {
+        ui.back_button(&mut head, Act::PanelBack);
+    }
     ui.text(if rec { tr("Recording") } else { tr("Call") }, head, 19.0, 700, c.text);
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);

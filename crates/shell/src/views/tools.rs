@@ -27,11 +27,7 @@ pub fn draw_calc(ui: &mut Ui) {
     ui.out.entrance = Some(Entrance::card(0));
     let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Tools));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     if st.calc_mode == CalcMode::Convert {
         let swap_r = head.cut_right(34.0).center(34.0, 34.0);
@@ -135,11 +131,7 @@ pub fn draw_convert(ui: &mut Ui) {
     ui.out.entrance = Some(Entrance::card(0));
     let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Tools));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     let swap_r = head.cut_right(34.0).center(34.0, 34.0);
     ui.p.circle(swap_r.cx(), swap_r.cy(), 17.0, c.card);
@@ -308,12 +300,7 @@ pub fn draw_disk(ui: &mut Ui) {
     let mut head = a.cut_top(36.0);
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 16.5, c.text);
-    let back_act = if st.can_go_back() { Act::PanelBack } else { Act::Open(What::Home) };
-    ui.spot(back, tr("Back"), 17.0, back_act).tip = Some(tr("Back").into());
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     let ref_r = head.cut_right(34.0).center(34.0, 34.0);
     ui.p.circle(ref_r.cx(), ref_r.cy(), 17.0, c.card);

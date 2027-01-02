@@ -80,6 +80,7 @@ pub fn draw(ui: &mut Ui) {
     pr.cut_left(6.0);
     ui.text(pin_lbl, pr, 12.8, 700, c.text);
     ui.spot(pin_r, pin_lbl, 15.0, Act::Open(What::Quick(Quick::Tray)));
+    ui.back_button(&mut head, Act::PanelBack);
     ui.enter_heading("bg:hdr:title", tr("In background"), head, 17.5, 700, c.text, lumo_compose::Align::Left);
     ui.section_break(a.y + 6.0);
     a.cut_top(12.0);

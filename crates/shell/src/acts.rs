@@ -2383,7 +2383,7 @@ impl App {
                 }
             }
             Act::OpenDrop => {
-                if self.drop_server.is_none() {
+                if !self.st.drop.active {
                     self.start_drop();
                 }
                 if !self.is_open(&What::Shelf, at.monitor) {
@@ -2391,6 +2391,25 @@ impl App {
                 }
             }
             Act::DropToggle => self.toggle_drop(),
+            Act::DropToggleAlwaysReady => {
+                self.set(|c| {
+                    c.drop.always_ready = !c.drop.always_ready;
+                });
+                if self.st.cfg.drop.should_auto_start() && self.drop_server.is_none() {
+                    self.start_drop_background();
+                } else {
+                    self.stop_drop_if_idle();
+                }
+                self.dirty |= topic::VIEW | topic::PILL;
+            }
+            Act::DropUnpair(id) => {
+                self.set(|c| {
+                    c.drop.remove_paired(&id);
+                });
+                self.sync_drop_tokens();
+                self.stop_drop_if_idle();
+                self.dirty |= topic::VIEW | topic::PILL;
+            }
             Act::DropCopyUrl => {
                 if !self.st.drop.url.is_empty() {
                     let _ = lumo_platform::clipboard::write(0, &lumo_platform::clipboard::Clip::Text(self.st.drop.url.clone()));
@@ -2925,6 +2944,41 @@ impl App {
                         self.st.panel_anchor = None;
                     }
                     self.open_with_history(prev, Some(at.monitor), None, false);
+                } else if let Some(cur) = self.panel().cloned() {
+                    let home_sub = matches!(
+                        cur,
+                        What::Shelf
+                            | What::Clips
+                            | What::Mail
+                            | What::Weather
+                            | What::Disk
+                            | What::Tools
+                            | What::Calc
+                            | What::Convert
+                            | What::Spaces
+                            | What::EditSpace
+                            | What::Habits
+                            | What::Notes
+                            | What::Vault
+                            | What::Accounts
+                            | What::Ai
+                            | What::Voice
+                            | What::Music
+                            | What::Widget(_)
+                            | What::Call
+                            | What::Update
+                            | What::Changelog
+                            | What::Uninstall
+                    );
+                    if home_sub {
+                        self.st.panel_anchor = None;
+                        self.open_with_history(What::Home, Some(at.monitor), None, false);
+                    } else if matches!(cur, What::Quick(q) if q != Quick::Main) || cur == What::Background {
+                        self.st.panel_anchor = None;
+                        self.open_with_history(What::Quick(Quick::Main), Some(at.monitor), None, false);
+                    } else {
+                        self.close(true);
+                    }
                 } else {
                     self.close(true);
                 }

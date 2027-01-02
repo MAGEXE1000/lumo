@@ -204,11 +204,9 @@ pub fn draw(ui: &mut Ui) {
     }
 
     if let Some(drawer) = st.home_drawer {
-        let mut bar = a.cut_top(34.0);
+        let mut bar = a.cut_top(36.0);
         a.cut_top(8.0);
-        let back = bar.cut_left(30.0).center(28.0, 28.0);
-        ui.icon_button(back, g::BACK, tr("Back"), Act::HomeDrawer(None));
-        bar.cut_left(8.0);
+        ui.back_button(&mut bar, Act::HomeDrawer(None));
         let label = match drawer {
             Tab::Notes => tr("Notifications"),
             Tab::Stash => tr("Stash"),
@@ -1226,10 +1224,8 @@ fn draw_music_original(ui: &mut Ui) {
     }
 
     let Some(t) = &st.track else {
-        let back = a.cut_top(32.0).cut_left(32.0);
-        ui.p.circle(back.cx(), back.cy(), 16.0, c.card);
-        ui.p.icon(g::LEFT, back, 15.0, c.text);
-        ui.spot(back, tr("Back"), 16.0, Act::Open(What::Home));
+        let mut head = a.cut_top(36.0);
+        ui.back_button(&mut head, Act::PanelBack);
         ui.empty(a, g::SPEAKER, tr("Nothing is playing"), "");
         return;
     };
@@ -1249,11 +1245,12 @@ fn draw_music_original(ui: &mut Ui) {
     ui.p.stroke(art, 18.0, 1.0, if c.dark { Color::WHITE.alpha(0.10) } else { c.line });
     ui.spot(art, tr("Lyrics"), 18.0, Act::ToggleLyrics).glow = None;
 
-    // Subtle floating Back circle tucked cleanly inside top-left corner of the card.
-    let back = rect(art.x + 8.0, art.y + 8.0, 30.0, 30.0);
-    ui.p.circle(back.cx(), back.cy(), 15.0, Color::BLACK.alpha(0.42));
-    ui.p.icon(g::LEFT, back, 14.0, Color::WHITE);
-    ui.spot(back, tr("Back"), 15.0, Act::Open(What::Home)).tip = Some(tr("Back").into());
+    // Prominent 34×34 Back circle tucked cleanly inside top-left corner of the card.
+    let back = rect(art.x + 10.0, art.y + 10.0, 34.0, 34.0);
+    ui.p.fill(back, 17.0, Color::BLACK.alpha(0.46));
+    ui.p.stroke(back, 17.0, 1.0, Color::WHITE.alpha(0.24));
+    ui.p.icon(g::LEFT, back, 17.5, Color::WHITE);
+    ui.spot(back, tr("Back"), 17.0, Act::PanelBack).tip = Some(tr("Back").into());
 
     a.cut_top(14.0);
     let title_s = fit_text_one_line(ui, &t.title, a.w, 17.5, 700);
@@ -1284,8 +1281,9 @@ fn draw_music_lyrics(ui: &mut Ui) {
         return;
     };
 
-    // Compact 44×44 cover chip header.
+    // Compact 44×44 cover chip header with prominent top-left Back button.
     let mut head = a.cut_top(46.0);
+    ui.back_button(&mut head, Act::ToggleLyrics);
     let cover = head.cut_left(44.0).center(44.0, 44.0);
     match &st.cover {
         Some(k) => ui.p.image(&k.1, cover, 10.0, 1.0),
@@ -1436,13 +1434,9 @@ fn draw_music_pebbles(ui: &mut Ui) {
     if draw_activity_switcher(ui, &mut a) {
         a.cut_top(10.0);
     }
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 15.0, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Home));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
     let lyr = head.cut_right(32.0).center(30.0, 30.0);
     ui.icon_button(lyr, g::LYRICS, tr("Lyrics"), Act::ToggleLyrics).tip = Some(tr("Lyrics").into());
     head.cut_right(6.0);
@@ -1520,11 +1514,8 @@ fn draw_music_poster(ui: &mut Ui) {
     if draw_activity_switcher(ui, &mut a) {
         a.cut_top(10.0);
     }
-    let mut head = a.cut_top(34.0);
-    let back = head.cut_left(34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, fg.alpha(0.16));
-    ui.p.icon(g::LEFT, back, 15.0, fg);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Home));
+    let mut head = a.cut_top(36.0);
+    ui.back_button_tinted(&mut head, fg.alpha(0.16), fg, Act::PanelBack);
     let lyr = head.cut_right(34.0);
     ui.p.circle(lyr.cx(), lyr.cy(), 17.0, fg.alpha(0.16));
     ui.p.icon(g::LYRICS, lyr, 15.5, fg);
@@ -1579,13 +1570,9 @@ fn draw_music_ink(ui: &mut Ui) {
     if draw_activity_switcher(ui, &mut a) {
         a.cut_top(10.0);
     }
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     a.cut_top(12.0);
-    let back = head.cut_left(32.0).center(30.0, 30.0);
-    ui.p.circle(back.cx(), back.cy(), 15.0, c.card);
-    ui.p.icon(g::LEFT, back, 14.0, c.text);
-    ui.spot(back, tr("Back"), 15.0, Act::Open(What::Home));
-    head.cut_left(8.0);
+    ui.back_button(&mut head, Act::PanelBack);
     let lyr = head.cut_right(30.0).center(28.0, 28.0);
     ui.icon_button(lyr, g::LYRICS, tr("Lyrics"), Act::ToggleLyrics).tip = Some(tr("Lyrics").into());
     head.cut_right(6.0);
@@ -1633,13 +1620,9 @@ fn draw_music_tinted(ui: &mut Ui) {
     if draw_activity_switcher(ui, &mut a) {
         a.cut_top(10.0);
     }
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::LEFT, back, 15.0, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(What::Home));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
     let lyr = head.cut_right(32.0).center(30.0, 30.0);
     ui.icon_button(lyr, g::LYRICS, tr("Lyrics"), Act::ToggleLyrics).tip = Some(tr("Lyrics").into());
     head.cut_right(6.0);
@@ -1717,12 +1700,8 @@ fn draw_music_vinyl(ui: &mut Ui) {
     }
     ui.p.stroke(sleeve, 12.0, 1.0, c.line);
 
-    let mut head = a.cut_top(28.0);
-    let back = head.cut_right(28.0).center(26.0, 26.0);
-    ui.p.circle(back.cx(), back.cy(), 13.0, c.card);
-    ui.p.icon(g::LEFT, back, 13.0, c.text);
-    ui.spot(back, tr("Back"), 13.0, Act::Open(What::Home));
-    head.cut_right(6.0);
+    let mut head = a.cut_top(36.0);
+    ui.back_button(&mut head, Act::PanelBack);
     let lyr = head.cut_right(28.0).center(26.0, 26.0);
     ui.icon_button(lyr, g::LYRICS, tr("Lyrics"), Act::ToggleLyrics).tip = Some(tr("Lyrics").into());
     ui.text(&t.title, a.cut_top(26.0), 17.5, 700, c.text);
@@ -1782,12 +1761,8 @@ fn draw_music_mini(ui: &mut Ui) {
     ui.text(artist, rect(row.x, row.y + 30.0, row.w, 18.0), 12.0, 500, c.dim);
 
     a.cut_top(10.0);
-    let mut foot = a.cut_top(30.0);
-    let back = foot.cut_left(30.0).center(28.0, 28.0);
-    ui.p.circle(back.cx(), back.cy(), 14.0, c.card);
-    ui.p.icon(g::LEFT, back, 13.0, c.text);
-    ui.spot(back, tr("Back"), 14.0, Act::Open(What::Home));
-    foot.cut_left(6.0);
+    let mut foot = a.cut_top(34.0);
+    ui.back_button(&mut foot, Act::PanelBack);
     let lyr = foot.cut_left(30.0).center(28.0, 28.0);
     ui.icon_button(lyr, g::LYRICS, tr("Lyrics"), Act::ToggleLyrics).tip = Some(tr("Lyrics").into());
     foot.cut_left(8.0);
@@ -1808,14 +1783,10 @@ pub fn draw_tools(ui: &mut Ui) {
     ui.out.entrance = Some(Entrance::card(0));
 
     // Header: circular `<` back button + bold "Tools".
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     ui.section_break(a.y + 5.0);
     a.cut_top(10.0);
-    let back = head.cut_left(32.0).center(32.0, 32.0);
-    ui.p.circle(back.cx(), back.cy(), 16.0, c.card);
-    ui.p.icon(g::LEFT, back, 15.5, c.text);
-    ui.spot(back, tr("Back"), 16.0, Act::Open(What::Home));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
     ui.enter_heading("tools:hdr:title", tr("Tools"), head, 18.0, 800, c.text, Align::Left);
 
     // Row 1: Calm Focus card (`25:00 ready` + amber ring).
@@ -2030,10 +2001,9 @@ pub fn draw_notes(ui: &mut Ui) {
 
     ui.out.entrance = Some(Entrance::card(0));
     // Header: < Notes + Yellow/Accent New button + Copy + Delete.
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    ui.icon_button(head.cut_left(30.0).center(28.0, 28.0), g::BACK, tr("Back"), Act::Open(What::Tools));
-    head.cut_left(6.0);
+    ui.back_button(&mut head, Act::PanelBack);
     let add_r = head.cut_right(30.0).center(28.0, 28.0);
     ui.p.circle(add_r.cx(), add_r.cy(), 14.0, c.warn);
     ui.p.icon(g::ADD, add_r, 13.0, ink_on(c.warn));

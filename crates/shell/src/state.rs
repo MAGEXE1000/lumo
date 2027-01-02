@@ -1195,6 +1195,10 @@ pub enum Act {
     DropCopyUrl,
     /// Open `%USERPROFILE%\Downloads\Lumo Drop` in Explorer.
     DropOpenFolder,
+    /// Toggle background 0%-CPU listening for paired phones when the QR card is closed.
+    DropToggleAlwaysReady,
+    /// Revoke and remove a paired phone by ID.
+    DropUnpair(String),
     /// Open the native Coda Voice Mixer (`What::Voice`) in-place on the current island (or Pill/Activity).
     OpenVoice,
     /// Start or stop the lazy-allocated Coda Voice Mixer audio engine.
@@ -1861,6 +1865,7 @@ pub struct DropState {
     pub lan_ip: String,
     pub port: u16,
     pub incoming: Option<(String, u64, u64)>,
+    pub batch: Option<(u32, u32)>,
     pub received_count: usize,
     pub error: Option<String>,
     pub qr: Option<lumo_core::qr::QrCode>,

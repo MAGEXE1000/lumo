@@ -14,6 +14,8 @@ const PAD: f32 = 16.0;
 const HEAD_H: f32 = 36.0;
 const DROP_BANNER_H: f32 = 42.0;
 const DROP_CARD_H: f32 = 146.0;
+const DROP_ERR_H: f32 = 76.0;
+const DROP_PAIRED_ROW_H: f32 = 34.0;
 const STATUS_BANNER_H: f32 = 34.0;
 const ROW_H: f32 = 58.0;
 const IMG_ROW_H: f32 = 88.0;
@@ -37,9 +39,23 @@ fn items_total_height(st: &State) -> f32 {
     sum + ROW_GAP * st.shelf.len().saturating_sub(1) as f32 + 4.0
 }
 
+fn drop_card_height(st: &State) -> f32 {
+    if !st.drop.active && st.drop.error.is_none() {
+        return 0.0;
+    }
+    let base = if st.drop.active { DROP_CARD_H } else { DROP_ERR_H };
+    let has_footer = !st.cfg.drop.paired.is_empty() || st.drop.active;
+    if !has_footer {
+        return base;
+    }
+    let extra_rows = st.cfg.drop.paired.len().saturating_sub(1).div_ceil(2) as f32;
+    base + 8.0 + DROP_PAIRED_ROW_H + extra_rows * 28.0
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let banner = if st.drag_over_shelf { DROP_BANNER_H + 10.0 } else { 0.0 };
-    let drop_card = if st.drop.active || st.drop.error.is_some() { DROP_CARD_H + 10.0 } else { 0.0 };
+    let dch = drop_card_height(st);
+    let drop_card = if dch > 0.0 { dch + 10.0 } else { 0.0 };
     let status_h = if st.shelf_busy.is_some() || st.active_shelf_result().is_some() {
         STATUS_BANNER_H + 10.0
     } else {
@@ -64,13 +80,7 @@ pub fn draw(ui: &mut Ui) {
     ui.section_break(a.y + 6.0);
     a.cut_top(12.0);
 
-    if st.can_go_back() {
-        let back = head.cut_left(32.0).center(30.0, 30.0);
-        ui.p.circle(back.cx(), back.cy(), 15.0, c.card);
-        ui.p.icon(g::LEFT, back, 15.0, c.text);
-        ui.spot(back, tr("Back"), 15.0, Act::PanelBack).tip = Some(tr("Back").into());
-        head.cut_left(8.0);
-    }
+    ui.back_button(&mut head, Act::PanelBack);
 
     let icon_badge = head.cut_left(32.0).center(32.0, 32.0);
     ui.p.fill(icon_badge, 10.0, c.accent.alpha(if c.dark { 0.20 } else { 0.14 }));
@@ -120,8 +130,9 @@ pub fn draw(ui: &mut Ui) {
         ui.center(&cnt, pill, 11.0, 700, c.accent);
     }
 
-    if st.drop.active || st.drop.error.is_some() {
-        let dc = a.cut_top(DROP_CARD_H);
+    let dch = drop_card_height(st);
+    if dch > 0.0 {
+        let dc = a.cut_top(dch);
         ui.section_break(a.y + 5.0);
         a.cut_top(10.0);
         draw_drop_card(ui, dc);
@@ -210,12 +221,32 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
 
     if let Some(ref err) = st.drop.error {
         let mut r = card.inset(16.0, 14.0);
+        if !st.cfg.drop.paired.is_empty() {
+            let mut fr = r.cut_bottom(DROP_PAIRED_ROW_H);
+            r.cut_bottom(8.0);
+            draw_drop_footer(ui, &mut fr);
+        }
         ui.text(tr("Phone Drop unavailable"), r.cut_top(24.0), 14.5, 700, c.text);
         ui.p.text(err, r, TextStyle { size: 12.2, weight: 500, align: Align::Left, color: c.bad, wrap: true });
         return;
     }
 
-    let mut inner = card.inset(12.0, 12.0);
+    let mut full = card.inset(12.0, 12.0);
+    let footer_h = if !st.cfg.drop.paired.is_empty() || st.drop.active {
+        let extra_rows = st.cfg.drop.paired.len().saturating_sub(1).div_ceil(2) as f32;
+        DROP_PAIRED_ROW_H + extra_rows * 28.0
+    } else {
+        0.0
+    };
+    let footer_rect = if footer_h > 0.0 {
+        let fr = full.cut_bottom(footer_h);
+        full.cut_bottom(8.0);
+        Some(fr)
+    } else {
+        None
+    };
+
+    let mut inner = full;
     let qr_side = inner.h.min(122.0);
     let qr_box = inner.cut_left(qr_side).center(qr_side, qr_side);
     ui.p.fill(qr_box, 12.0, Color::WHITE);
@@ -245,10 +276,15 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
     if let Some((ref name, done, total)) = st.drop.incoming {
         inner.cut_top(6.0);
         let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { -1.0 };
-        let pct = if total > 0 { format!("{}%", (frac * 100.0).round() as u32) } else { "…".into() };
+        let pct = match (total > 0, st.drop.batch) {
+            (true, Some((idx, cnt))) => format!("{idx}/{cnt} · {}%", (frac * 100.0).round() as u32),
+            (true, None) => format!("{}%", (frac * 100.0).round() as u32),
+            (false, Some((idx, cnt))) => format!("{idx}/{cnt} · …"),
+            (false, None) => "…".into(),
+        };
         let mut lr = inner.cut_top(18.0);
-        let pw = ui.p.measure(&pct, 12.0, 700).ceil() + 4.0;
-        ui.right(&pct, lr.cut_right(pw), 12.0, 700, c.accent);
+        let pw = ui.p.measure(&pct, 11.4, 700).ceil() + 6.0;
+        ui.right(&pct, lr.cut_right(pw), 11.4, 700, c.accent);
         ui.text(&fit_single_line(ui, name, lr.w, 12.0, 600), lr, 12.0, 600, c.dim);
         inner.cut_top(4.0);
         ui.wavy_progress("shelf:drop:wave", inner.cut_top(15.0), frac, c.accent, c.track, true);
@@ -282,6 +318,73 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
     ai.cut_right(6.0);
     ui.text(&fit_single_line(ui, &addr, ai.w, 11.4, 600), ai, 11.4, 600, c.text);
     ui.spot(bot, tr("Copy link"), 10.0, Act::DropCopyUrl).tip = Some(st.drop.url.clone());
+
+    if let Some(mut fr) = footer_rect {
+        draw_drop_footer(ui, &mut fr);
+    }
+}
+
+fn draw_drop_footer(ui: &mut Ui, fr: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
+    ui.p.fill(rect(fr.x, fr.y, fr.w, 1.0), 0.0, c.line.alpha(0.65));
+    fr.cut_top(8.0);
+    let mut row = fr.cut_top(24.0);
+
+    // Right-aligned crisp "Always ready" toggle pill.
+    let ar_on = st.cfg.drop.always_ready;
+    let ar_lbl = tr("Always ready");
+    let ar_tw = ui.p.measure(ar_lbl, 10.8, 700).ceil();
+    let ar_w = (ar_tw + 30.0).clamp(90.0, 138.0);
+    let ar_r = row.cut_right(ar_w);
+    ui.p.fill(ar_r, 12.0, if ar_on { c.good.alpha(if c.dark { 0.20 } else { 0.14 }) } else { c.well });
+    ui.p.stroke(ar_r, 12.0, 1.0, if ar_on { c.good.alpha(0.55) } else { c.line });
+    let mut ari = ar_r.inset(8.0, 0.0);
+    let dot_r = ari.cut_left(10.0);
+    ui.p.circle(dot_r.cx() - 1.0, dot_r.cy(), 3.2, if ar_on { c.good } else { c.faint });
+    ari.cut_left(4.0);
+    ui.text(&fit_single_line(ui, ar_lbl, ari.w + 2.0, 10.8, 700), ari, 10.8, 700, if ar_on { c.good } else { c.dim });
+    let ar_spot = ui.spot(ar_r, ar_lbl, 12.0, Act::DropToggleAlwaysReady);
+    ar_spot.role = Role::Toggle(ar_on);
+    ar_spot.tip = Some(ar_lbl.into());
+
+    row.cut_right(8.0);
+
+    // Left-side paired phone chip(s) with 1-click unpair × button; row 2+ spans full footer width.
+    if st.cfg.drop.paired.is_empty() {
+        ui.text(&fit_single_line(ui, tr("No paired devices"), row.w, 10.8, 500), row, 10.8, 500, c.faint);
+        return;
+    }
+    let mut cur_y = row.y;
+    let mut cur_x = row.x;
+    let mut max_x = row.right();
+    for phone in &st.cfg.drop.paired {
+        let line_w = max_x - fr.x;
+        let name_budget = (line_w - 56.0).clamp(48.0, 156.0);
+        let disp = fit_single_line(ui, &phone.name, name_budget, 10.8, 600);
+        let chip_w = (ui.p.measure(&disp, 10.8, 600).ceil() + 56.0).clamp(74.0, line_w.max(74.0));
+        if cur_x > fr.x && cur_x + chip_w > max_x {
+            cur_x = fr.x;
+            cur_y += 28.0;
+            max_x = fr.right();
+        }
+        if cur_y + 24.0 > fr.bottom() + 2.0 {
+            break;
+        }
+        let chip = rect(cur_x, cur_y, chip_w.min(max_x - cur_x), 24.0);
+        ui.p.fill(chip, 12.0, c.well);
+        ui.p.stroke(chip, 12.0, 1.0, c.line);
+        let mut ci = chip.inset(7.0, 0.0);
+        let close_r = ci.cut_right(16.0).center(16.0, 16.0);
+        ci.cut_right(3.0);
+        ui.p.icon(g::MOBILE, ci.cut_left(12.0), 11.5, c.accent);
+        ci.cut_left(4.0);
+        ui.text(&disp, ci, 10.8, 600, c.text);
+        ui.p.circle(close_r.cx(), close_r.cy(), 8.0, c.raised);
+        ui.p.icon(g::CLOSE, close_r, 9.0, c.dim);
+        ui.spot(close_r, tr("Unpair"), 8.0, Act::DropUnpair(phone.id.clone())).tip =
+            Some(format!("{} {}", tr("Unpair"), phone.name));
+        cur_x += chip.w + 6.0;
+    }
 }
 
 fn draw_empty_drop_zone(ui: &mut Ui, r: Rect) {
@@ -582,12 +685,34 @@ mod tests {
             added_at: now,
         });
         st.drag_over_shelf = true;
+        st.cfg.drop.always_ready = true;
+        st.cfg.drop.paired.push(lumo_core::config::PairedPhone {
+            id: "0123456789abcdef".into(),
+            name: "Pixel 9 Pro".into(),
+            token: "0123456789abcdef0123456789abcdef".into(),
+            added_at: 1_767_225_600,
+        });
+        let url = "http://192.168.1.42:48321/?t=a9f3c2".to_string();
+        st.drop = DropState {
+            active: true,
+            qr: lumo_core::qr::QrCode::encode(url.as_bytes()),
+            url,
+            pin: "a9f3c2".into(),
+            lan_ip: "192.168.1.42".into(),
+            port: 48321,
+            incoming: Some(("photo.jpg".into(), 50, 100)),
+            batch: Some((2, 4)),
+            received_count: 1,
+            error: None,
+        };
         let (pw, ph) = size(&st, ctx);
         assert!(pw <= ctx.w && ph <= ctx.h);
         gfx.offscreen(pw.ceil() as u32, ph.ceil() as u32, 1.0, |p| {
             p.inner(rect(0.0, 0.0, pw, ph), |p| {
                 let mut ui = Ui::new(p, &st, ctx);
                 draw(&mut ui);
+                assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::DropToggleAlwaysReady)));
+                assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::DropUnpair(id) if id == "0123456789abcdef")));
                 assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfDragAll)));
                 assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfZipAll)));
                 assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ShelfClear)));

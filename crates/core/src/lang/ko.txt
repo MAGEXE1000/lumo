@@ -1394,3 +1394,6 @@ Scan with your phone = 휴대전화로 스캔
 Open your phone camera and point at the QR code = 휴대전화 카메라를 열고 QR 코드를 비추세요
 Copy link = 링크 복사
 file received|files received = 파일 {}개 수신됨
+Paired with = 페어링됨:
+Always ready = 항상 대기
+Unpair = 연결 해제

@@ -594,6 +594,9 @@ impl App {
         if !run.hands_off && a.st.cfg.alerts.live_transfers {
             a.start_transfer_watcher();
         }
+        if !run.hands_off && a.st.cfg.drop.should_auto_start() {
+            a.start_drop_background();
+        }
         if !run.hands_off && a.st.cfg.alerts.bt_battery_alerts {
             a.after(Tick::BtBattery, 4_000);
         }
@@ -764,14 +767,77 @@ impl App {
         srv.sync_shelf(files);
     }
 
-    pub(crate) fn start_drop(&mut self) {
+    fn ensure_drop_pc_id(&mut self) -> String {
+        let before = self.st.cfg.drop.pc_id.clone();
+        let pc_id = self.st.cfg.drop.ensure_pc_id().to_string();
+        if before != pc_id {
+            self.unsaved.config = true;
+            self.after(Tick::Save, 400);
+        }
+        pc_id
+    }
+
+    pub(crate) fn sync_drop_tokens(&self) {
+        if let Some(ref srv) = self.drop_server {
+            srv.set_paired_tokens(self.st.cfg.drop.paired_tokens());
+        }
+    }
+
+    pub(crate) fn start_drop_background(&mut self) {
         if self.drop_server.is_some() {
             return;
         }
+        let pc_id = self.ensure_drop_pc_id();
+        let tokens = self.st.cfg.drop.paired_tokens();
         let link = self.link.clone();
         let cb: std::sync::Arc<dyn Fn(os::airdrop::DropEvent) + Send + Sync> =
             std::sync::Arc::new(move |ev| link.send(Msg::Drop(ev)));
-        match os::airdrop::DropServer::start(cb) {
+        if let Ok(srv) = os::airdrop::DropServer::start(pc_id, tokens, false, cb) {
+            self.st.drop.lan_ip = srv.lan_ip.clone();
+            self.st.drop.port = srv.port;
+            self.drop_server = Some(srv);
+            self.sync_drop_shelf();
+        }
+    }
+
+    pub(crate) fn stop_drop_if_idle(&mut self) {
+        if !self.st.drop.active && !self.st.cfg.drop.should_auto_start() {
+            if let Some(mut srv) = self.drop_server.take() {
+                srv.stop();
+            }
+        }
+    }
+
+    pub(crate) fn start_drop(&mut self) {
+        let pc_id = self.ensure_drop_pc_id();
+        if let Some(ref mut srv) = self.drop_server {
+            match srv.set_qr_open(true) {
+                Ok(()) => {
+                    let qr = lumo_core::qr::QrCode::encode(srv.url.as_bytes());
+                    self.st.drop.active = true;
+                    self.st.drop.url = srv.url.clone();
+                    self.st.drop.pin = srv.pin.clone();
+                    self.st.drop.lan_ip = srv.lan_ip.clone();
+                    self.st.drop.port = srv.port;
+                    self.st.drop.error = None;
+                    self.st.drop.incoming = None;
+                    self.st.drop.batch = None;
+                    self.st.drop.qr = qr;
+                    self.sync_drop_shelf();
+                }
+                Err(e) => {
+                    self.st.drop.active = false;
+                    self.st.drop.error = Some(e);
+                }
+            }
+            self.dirty |= topic::VIEW | topic::PILL;
+            return;
+        }
+        let tokens = self.st.cfg.drop.paired_tokens();
+        let link = self.link.clone();
+        let cb: std::sync::Arc<dyn Fn(os::airdrop::DropEvent) + Send + Sync> =
+            std::sync::Arc::new(move |ev| link.send(Msg::Drop(ev)));
+        match os::airdrop::DropServer::start(pc_id, tokens, true, cb) {
             Ok(srv) => {
                 let qr = lumo_core::qr::QrCode::encode(srv.url.as_bytes());
                 self.st.drop.active = true;
@@ -781,6 +847,7 @@ impl App {
                 self.st.drop.port = srv.port;
                 self.st.drop.error = None;
                 self.st.drop.incoming = None;
+                self.st.drop.batch = None;
                 self.st.drop.qr = qr;
                 self.drop_server = Some(srv);
                 self.sync_drop_shelf();
@@ -794,12 +861,19 @@ impl App {
     }
 
     pub(crate) fn toggle_drop(&mut self) {
-        if let Some(mut srv) = self.drop_server.take() {
-            srv.stop();
+        if self.st.drop.active {
             self.st.drop.active = false;
             self.st.drop.incoming = None;
+            self.st.drop.batch = None;
             self.st.drop.error = None;
             self.st.drop.qr = None;
+            if self.st.cfg.drop.should_auto_start() {
+                if let Some(ref mut srv) = self.drop_server {
+                    let _ = srv.set_qr_open(false);
+                }
+            } else if let Some(mut srv) = self.drop_server.take() {
+                srv.stop();
+            }
             self.dirty |= topic::VIEW | topic::PILL;
         } else {
             self.start_drop();
@@ -2485,12 +2559,14 @@ impl App {
             },
             Msg::BundleImported(None) => {}
             Msg::Drop(ev) => match ev {
-                os::airdrop::DropEvent::Incoming { name, done, total } => {
+                os::airdrop::DropEvent::Incoming { name, done, total, batch } => {
                     self.st.drop.incoming = Some((name, done, total));
+                    self.st.drop.batch = batch;
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::Received { path, name, .. } => {
                     self.st.drop.incoming = None;
+                    self.st.drop.batch = None;
                     self.st.drop.received_count += 1;
                     self.st.shelf_add_paths(vec![path], Instant::now());
                     self.sync_drop_shelf();
@@ -2506,6 +2582,21 @@ impl App {
                     let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text));
                     self.st.shelf_result = Some((
                         tr("Text copied from phone").into(),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
+                    self.revealed = Some(self.st.main);
+                    self.dirty |= topic::VIEW | topic::PILL;
+                }
+                os::airdrop::DropEvent::Paired(phone) => {
+                    let phone_name = phone.name.clone();
+                    self.set(move |c| {
+                        c.drop.upsert_paired(phone);
+                        c.drop.always_ready = true;
+                    });
+                    self.sync_drop_tokens();
+                    self.st.shelf_result = Some((
+                        format!("{} {phone_name}", tr("Paired with")),
                         Instant::now() + Duration::from_secs(4),
                     ));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
@@ -3261,7 +3352,23 @@ impl App {
                 let is_same_island_sub = is_anchored_sub
                     || matches!(
                         what,
-                        What::Tools | What::Calc | What::Convert | What::Disk | What::Spaces | What::EditSpace | What::Habits | What::Notes | What::Clips | What::Mail | What::Weather
+                        What::Tools
+                            | What::Calc
+                            | What::Convert
+                            | What::Disk
+                            | What::Spaces
+                            | What::EditSpace
+                            | What::Habits
+                            | What::Notes
+                            | What::Clips
+                            | What::Mail
+                            | What::Weather
+                            | What::Ai
+                            | What::Widget(_)
+                            | What::Music
+                            | What::Call
+                            | What::Update
+                            | What::Uninstall
                     );
                 if let Some(owner) = prev_owner.filter(|_| is_same_island_sub) {
                     if is_anchored_sub {

@@ -42,6 +42,9 @@ pub fn draw(ui: &mut Ui) {
 
     let total_len = st.clips.len();
 
+    // Always-visible prominent top-left Back button.
+    ui.back_button(&mut top, Act::PanelBack);
+
     // Selection Box multi-select toggle (matching Mail's exact UX).
     let sel_btn = top.cut_left(TOP);
     top.cut_left(10.0);

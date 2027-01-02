@@ -1131,6 +1131,9 @@ pub struct WavyBar {
     props: CompositionPropertySet,
     wave_clip: ContainerVisual,
     clip: InsetClip,
+    caps_vis: ShapeVisual,
+    start_cap_shape: CompositionSpriteShape,
+    end_cap_shape: CompositionSpriteShape,
     wave_tile: Layer,
     wave_flat: ShapeVisual,
     wave_flat_shape: CompositionSpriteShape,
@@ -1189,9 +1192,27 @@ impl WavyBar {
         let c = self.clip.Compositor()?;
         self.clip.StopAnimation(h!("LeftInset"))?;
         self.clip.StopAnimation(h!("RightInset"))?;
-        put(&self.clip, h!("LeftInset"), 0.0)?;
-        let right = c.CreateExpressionAnimationWithExpression(h!("Max(0, p.w - Clamp(p.w * p.v, 0, p.w))"))?;
+        self.props.StopAnimation(h!("il"))?;
+        self.props.StopAnimation(h!("ir"))?;
+        put(&self.props, h!("il"), 0.0)?;
+        put(&self.props, h!("ir"), 0.0)?;
+        let left = c.CreateExpressionAnimationWithExpression(h!("p.r"))?;
+        left.SetReferenceParameter(h!("p"), &self.props)?;
+        let right = c.CreateExpressionAnimationWithExpression(h!("Max(p.r, p.w - Max(p.r, p.w * p.v - p.r))"))?;
         right.SetReferenceParameter(h!("p"), &self.props)?;
+        self.clip.StartAnimation(h!("LeftInset"), &left)?;
+        self.clip.StartAnimation(h!("RightInset"), &right)
+    }
+
+    fn bind_indeterminate_clip(&self) -> Result<()> {
+        let c = self.clip.Compositor()?;
+        self.clip.StopAnimation(h!("LeftInset"))?;
+        self.clip.StopAnimation(h!("RightInset"))?;
+        let left = c.CreateExpressionAnimationWithExpression(h!("Min(p.w - p.r, p.il + p.r)"))?;
+        left.SetReferenceParameter(h!("p"), &self.props)?;
+        let right = c.CreateExpressionAnimationWithExpression(h!("Max(p.r, p.w - Max(p.il + p.r, p.ir - p.r))"))?;
+        right.SetReferenceParameter(h!("p"), &self.props)?;
+        self.clip.StartAnimation(h!("LeftInset"), &left)?;
         self.clip.StartAnimation(h!("RightInset"), &right)
     }
 
@@ -1224,32 +1245,33 @@ impl WavyBar {
             return Ok(());
         }
         let w = self.width.get();
-        let c = self.clip.Compositor()?;
+        let c = self.props.Compositor()?;
         let dur = span(Duration::from_millis(1450));
-        // Classic Material 3 Expressive asymmetric sweep: head accelerates ahead while tail catches
-        // up, producing a living traveling wavy capsule across the full track at 0% CPU.
+        // Classic Material 3 Expressive asymmetric sweep: head (`ir`) accelerates ahead while tail
+        // (`il`) catches up, producing a living traveling wavy capsule with rounded caps at 0% CPU.
         let head_ease = c.CreateCubicBezierEasingFunction(v2(0.20, 0.0), v2(0.38, 0.90))?;
         let tail_ease = c.CreateCubicBezierEasingFunction(v2(0.45, 0.0), v2(0.20, 1.0))?;
 
-        let right = c.CreateScalarKeyFrameAnimation()?;
-        right.InsertKeyFrame(0.0, w)?;
-        right.InsertKeyFrameWithEasingFunction(0.55, 0.0, &head_ease)?;
-        right.InsertKeyFrame(1.0, 0.0)?;
-        right.SetDuration(dur)?;
-        right.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        let ir = c.CreateScalarKeyFrameAnimation()?;
+        ir.InsertKeyFrame(0.0, 0.0)?;
+        ir.InsertKeyFrameWithEasingFunction(0.55, w, &head_ease)?;
+        ir.InsertKeyFrame(1.0, w)?;
+        ir.SetDuration(dur)?;
+        ir.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
 
-        let left = c.CreateScalarKeyFrameAnimation()?;
-        left.InsertKeyFrame(0.0, 0.0)?;
-        left.InsertKeyFrame(0.22, 0.0)?;
-        left.InsertKeyFrameWithEasingFunction(0.92, w, &tail_ease)?;
-        left.InsertKeyFrame(1.0, w)?;
-        left.SetDuration(dur)?;
-        left.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        let il = c.CreateScalarKeyFrameAnimation()?;
+        il.InsertKeyFrame(0.0, 0.0)?;
+        il.InsertKeyFrame(0.22, 0.0)?;
+        il.InsertKeyFrameWithEasingFunction(0.92, w, &tail_ease)?;
+        il.InsertKeyFrame(1.0, w)?;
+        il.SetDuration(dur)?;
+        il.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
 
-        self.clip.StartAnimation(h!("RightInset"), &right)?;
-        self.clip.StartAnimation(h!("LeftInset"), &left)?;
         // Show full subtle background track behind the traveling wavy capsule (`indet = 1.0`).
-        put(&self.props, h!("indet"), 1.0)
+        put(&self.props, h!("indet"), 1.0)?;
+        self.bind_indeterminate_clip()?;
+        self.props.StartAnimation(h!("ir"), &ir)?;
+        self.props.StartAnimation(h!("il"), &il)
     }
 
     fn stop_indeterminate_sweep(&self) -> Result<()> {
@@ -1268,6 +1290,7 @@ impl WavyBar {
             if moving {
                 self.wave_flat.SetIsVisible(false)?;
                 self.wave_clip.SetIsVisible(true)?;
+                self.caps_vis.SetIsVisible(true)?;
                 self.start_wave_flow()?;
                 self.start_indeterminate_sweep()
             } else {
@@ -1276,13 +1299,15 @@ impl WavyBar {
                 // Calm resting bar when indeterminate is paused or reduced motion is active.
                 put(&self.props, h!("indet"), 1.0)?;
                 self.wave_flat.SetIsVisible(false)?;
-                self.wave_clip.SetIsVisible(false)
+                self.wave_clip.SetIsVisible(false)?;
+                self.caps_vis.SetIsVisible(false)
             }
         } else {
             self.stop_indeterminate_sweep()?;
             let should_wave = moving && v > 0.004 && v < 0.996;
             self.wave_flat.SetIsVisible(!should_wave)?;
             self.wave_clip.SetIsVisible(should_wave)?;
+            self.caps_vis.SetIsVisible(should_wave)?;
             if should_wave {
                 self.start_wave_flow()
             } else {
@@ -1306,7 +1331,8 @@ impl WavyBar {
         let y_off = r.y - (h - r.h) * 0.5;
         let indet = value < 0.0;
         let v = if indet { 0.0 } else { value.clamp(0.0, 1.0) };
-        let (_, stroke, track_s, _, gap) = Self::metrics(h, k);
+        let (wl, stroke, track_s, amp, gap) = Self::metrics(h, k);
+        let r_cap = stroke * 0.5;
 
         let visual = c.CreateContainerVisual()?;
         visual.SetOffset(v3(r.x, y_off))?;
@@ -1319,6 +1345,11 @@ impl WavyBar {
         props.InsertScalar(h!("s"), stroke)?;
         props.InsertScalar(h!("ts"), track_s)?;
         props.InsertScalar(h!("gap"), gap)?;
+        props.InsertScalar(h!("wl"), wl)?;
+        props.InsertScalar(h!("amp"), amp)?;
+        props.InsertScalar(h!("r"), r_cap)?;
+        props.InsertScalar(h!("il"), 0.0)?;
+        props.InsertScalar(h!("ir"), 0.0)?;
         props.InsertScalar(h!("indet"), if indet { 1.0 } else { 0.0 })?;
 
         let expr = |e: &str| -> Result<ExpressionAnimation> {
@@ -1372,14 +1403,56 @@ impl WavyBar {
 
         let wave_tile = gfx.layer()?;
         let _ = Self::paint_wave_tile(&wave_tile, w, h, k, active_col)?;
+        put(&wave_tile.visual, h!("Offset.X"), 0.0)?;
         wave_clip.Children()?.InsertAtTop(&wave_tile.visual)?;
         visual.Children()?.InsertAtTop(&wave_clip)?;
+
+        // Rounded start & end caps locked strictly to `wave_tile.visual.Offset.X` via `Sin(...)`
+        // so clipped sine wave tails are always crisp rounded capsules, never flat vertical chops.
+        let caps_vis = c.CreateShapeVisual()?;
+        caps_vis.SetSize(v2(w, h))?;
+        caps_vis.SetIsVisible(false)?;
+        let active_brush = c.CreateColorBrushWithColor(ui_color(active_col))?;
+        let cap_expr = |e: &str| -> Result<ExpressionAnimation> {
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            ex.SetReferenceParameter(h!("p"), &props)?;
+            ex.SetReferenceParameter(h!("tile"), &wave_tile.visual)?;
+            Ok(ex)
+        };
+        let cap_rad = "((p.indet > 0.5) ? (p.ir - p.il > 1.5) : (p.w * p.v > 1.0)) ? Vector2(p.r, p.r) : Vector2(0, 0)";
+        let sx = "(p.indet > 0.5) ? Min(p.w - p.r, p.il + p.r) : p.r";
+        let ex = "(p.indet > 0.5) ? Min(p.w - p.r, Max(p.il + p.r, p.ir - p.r)) : Max(p.r, Min(p.w - p.r, p.w * p.v - p.r))";
+
+        let start_cap_geo = c.CreateEllipseGeometry()?;
+        start_cap_geo.StartAnimation(
+            h!("Center"),
+            &cap_expr(&format!("Vector2({sx}, p.h * 0.5 + p.amp * Sin((({sx} - tile.Offset.X) / p.wl) * 6.2831853))"))?,
+        )?;
+        start_cap_geo.StartAnimation(h!("Radius"), &expr(cap_rad)?)?;
+        let start_cap_shape = c.CreateSpriteShapeWithGeometry(&start_cap_geo)?;
+        start_cap_shape.SetFillBrush(&active_brush)?;
+
+        let end_cap_geo = c.CreateEllipseGeometry()?;
+        end_cap_geo.StartAnimation(
+            h!("Center"),
+            &cap_expr(&format!("Vector2({ex}, p.h * 0.5 + p.amp * Sin((({ex} - tile.Offset.X) / p.wl) * 6.2831853))"))?,
+        )?;
+        end_cap_geo.StartAnimation(h!("Radius"), &expr(cap_rad)?)?;
+        let end_cap_shape = c.CreateSpriteShapeWithGeometry(&end_cap_geo)?;
+        end_cap_shape.SetFillBrush(&active_brush)?;
+
+        caps_vis.Shapes()?.Append(&start_cap_shape)?;
+        caps_vis.Shapes()?.Append(&end_cap_shape)?;
+        visual.Children()?.InsertAtTop(&caps_vis)?;
 
         let bar = WavyBar {
             visual,
             props,
             wave_clip,
             clip,
+            caps_vis,
+            start_cap_shape,
+            end_cap_shape,
             wave_tile,
             wave_flat,
             wave_flat_shape,
@@ -1415,9 +1488,12 @@ impl WavyBar {
     /// Update active & track colours (re-paints the tiny wave tile only if `active_col` changed).
     pub fn color(&self, gfx: &Gfx, active_col: Color, track_col: Color) -> Result<()> {
         let c = &gfx.compositor;
+        let active_brush = c.CreateColorBrushWithColor(ui_color(active_col))?;
         self.track_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(track_col))?)?;
         self.dot_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(active_col.alpha(active_col.a * 0.9)))?)?;
-        self.wave_flat_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(active_col))?)?;
+        self.wave_flat_shape.SetFillBrush(&active_brush)?;
+        self.start_cap_shape.SetFillBrush(&active_brush)?;
+        self.end_cap_shape.SetFillBrush(&active_brush)?;
         if self.active_col.replace(active_col) != active_col {
             let _ = Self::paint_wave_tile(&self.wave_tile, self.width.get(), self.height.get(), self.scale_dpi.get(), active_col)?;
         }
@@ -1432,7 +1508,8 @@ impl WavyBar {
         let min_h = (13.0 * k).ceil();
         let h = r.h.max(min_h);
         let y_off = r.y - (h - r.h) * 0.5;
-        let (_, stroke, track_s, _, gap) = Self::metrics(h, k);
+        let (wl, stroke, track_s, amp, gap) = Self::metrics(h, k);
+        let r_cap = stroke * 0.5;
         let need_repaint = (self.width.get() - w).abs() > 8.0 || (self.height.get() - h).abs() > 0.5 || (self.scale_dpi.get() - k).abs() > 0.01;
         let width_changed = (self.width.get() - w).abs() > 1.0;
         self.width.set(w);
@@ -1443,11 +1520,15 @@ impl WavyBar {
         self.track_vis.SetSize(v2(w, h))?;
         self.wave_flat.SetSize(v2(w, h))?;
         self.wave_clip.SetSize(v2(w, h))?;
+        self.caps_vis.SetSize(v2(w, h))?;
         self.props.InsertScalar(h!("w"), w)?;
         self.props.InsertScalar(h!("h"), h)?;
         self.props.InsertScalar(h!("s"), stroke)?;
         self.props.InsertScalar(h!("ts"), track_s)?;
         self.props.InsertScalar(h!("gap"), gap)?;
+        self.props.InsertScalar(h!("wl"), wl)?;
+        self.props.InsertScalar(h!("amp"), amp)?;
+        self.props.InsertScalar(h!("r"), r_cap)?;
         if need_repaint {
             let _ = Self::paint_wave_tile(&self.wave_tile, w, h, k, self.active_col.get())?;
             if self.wave_running.get() {
@@ -1501,6 +1582,8 @@ impl WavyBar {
         let _ = self.wave_tile.visual.StopAnimation(h!("Offset.X"));
         let _ = self.clip.StopAnimation(h!("LeftInset"));
         let _ = self.clip.StopAnimation(h!("RightInset"));
+        let _ = self.props.StopAnimation(h!("il"));
+        let _ = self.props.StopAnimation(h!("ir"));
         self.moving.set(false);
         self.wave_running.set(false);
         self.indet_running.set(false);
@@ -2746,10 +2829,11 @@ mod tests {
         assert!(!moon.is_on());
         moon.release();
 
-        // Material 3 Expressive GPU wavy progress bar (determinate + indeterminate, bold geometry,
-        // uninterrupted forward flow, stops cleanly when paused/complete, releases tile).
+        // Material 3 Expressive GPU wavy progress bar (determinate + indeterminate + 10% compact
+        // pill rounded caps, uninterrupted forward flow, stops cleanly when paused/complete, releases tile).
         let wb = WavyBar::new(&gfx, rect(12.0, 20.0, 220.0, 14.0), 1.5, 0.55, pal.accent, pal.track).unwrap();
         assert!(!wb.is_moving() && !wb.is_indeterminate());
+        wb.set(0.10, None).unwrap();
         wb.set_active(true).unwrap();
         assert!(wb.is_moving());
         wb.set(0.72, m.slider_glide()).unwrap();
@@ -2762,13 +2846,22 @@ mod tests {
         // True M3 Expressive indeterminate traveling wave mode (`value < 0.0` or `set_indeterminate`).
         wb.set(-1.0, None).unwrap();
         assert!(wb.is_indeterminate() && wb.is_moving());
+        wb.set_indeterminate(true).unwrap();
+        wb.set_rect(rect(12.0, 24.0, 260.0, 16.0), 1.5).unwrap();
         wb.set_indeterminate(false).unwrap();
         assert!(!wb.is_indeterminate() && wb.is_moving());
-        wb.set_rect(rect(12.0, 24.0, 260.0, 16.0), 1.5).unwrap();
         wb.color(&gfx, pal.good, pal.track).unwrap();
         wb.set_active(false).unwrap();
         assert!(!wb.is_moving());
         wb.release();
+
+        // Compact pill at 10% progress (rounded start/end caps join into a clean droplet).
+        let wb_small = WavyBar::new(&gfx, rect(0.0, 0.0, 48.0, 14.0), 1.0, 0.10, pal.accent, pal.track).unwrap();
+        wb_small.set_active(true).unwrap();
+        wb_small.set(0.10, None).unwrap();
+        wb_small.set_indeterminate(true).unwrap();
+        wb_small.set_rect(rect(0.0, 0.0, 96.0, 16.0), 1.25).unwrap();
+        wb_small.release();
 
         // Uninstall success green check celebration pop.
         play::success_check_pop(&v1, m.bounce()).unwrap();

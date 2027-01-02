@@ -1395,3 +1395,6 @@ Scan with your phone = 用手机扫描
 Open your phone camera and point at the QR code = 打开手机相机对准二维码
 Copy link = 复制链接
 file received|files received = 已接收 {} 个文件
+Paired with = 已配对
+Always ready = 随时就绪
+Unpair = 取消配对

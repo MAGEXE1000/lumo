@@ -1393,3 +1393,6 @@ Scan with your phone = Naskenujte telefonem
 Open your phone camera and point at the QR code = Otevřete fotoaparát telefonu a zamiřte na QR kód
 Copy link = Kopírovat odkaz
 file received|files received = přijatý soubor|přijaté soubory|přijatých souborů
+Paired with = Spárováno s
+Always ready = Vždy připraveno
+Unpair = Zrušit párování

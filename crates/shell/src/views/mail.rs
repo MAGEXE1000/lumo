@@ -34,14 +34,6 @@ fn avatar_color(seed: &str) -> Color {
     AVATAR_PALETTE[(h as usize) % AVATAR_PALETTE.len()]
 }
 
-fn back_target(st: &State) -> What {
-    if st.mail_owner == lumo_core::config::Island::Clock {
-        What::Notifications
-    } else {
-        What::Home
-    }
-}
-
 fn provider_brand(p: Provider) -> MailBrand {
     match p {
         Provider::Gmail => MailBrand::Gmail,
@@ -290,15 +282,11 @@ fn draw_hero(ui: &Ui, card: Rect, focus: Option<Provider>, title: &str, subtitle
 }
 
 fn draw_empty(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
+    let c = ui.c;
     let blue = c.accent;
     let mut head = a.cut_top(36.0);
     a.cut_top(14.0);
-    let back = head.cut_left(36.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::BACK, back, 17.0, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(back_target(st)));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
     ui.enter_heading("mail:hdr:empty", tr("Mail"), head, 18.0, 700, c.text, Align::Left);
 
     draw_hero(
@@ -338,11 +326,7 @@ fn draw_setup(ui: &mut Ui, mut a: Rect, accounts: &[lumo_platform::mail::Account
 
     let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    let back = head.cut_left(36.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::BACK, back, 17.0, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::MailSetup(false));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::MailSetup(false));
 
     // Show auto-detected provider badge when typing an email address.
     if st.draft(Field::MailEmail).contains('@') {
@@ -500,11 +484,7 @@ fn draw_inbox(ui: &mut Ui, mut a: Rect, c: lumo_core::color::Palette) {
     let unread = st.mail.unread_count();
     let mut head = a.cut_top(36.0);
     a.cut_top(10.0);
-    let back = head.cut_left(34.0).center(34.0, 34.0);
-    ui.p.circle(back.cx(), back.cy(), 17.0, c.card);
-    ui.p.icon(g::BACK, back, 17.0, c.text);
-    ui.spot(back, tr("Back"), 17.0, Act::Open(back_target(st)));
-    head.cut_left(10.0);
+    ui.back_button(&mut head, Act::PanelBack);
 
     // Compact right header action circles: Accounts, Refresh, Select, Read all.
     let add_r = head.cut_right(32.0).center(32.0, 32.0);
@@ -705,13 +685,9 @@ fn draw_reader(ui: &mut Ui, mut a: Rect, uid: u32) {
     let rich = st.mail.open_rich.as_ref().filter(|(id, _)| *id == uid).map(|(_, r)| r);
 
     // Top header: Back | Mail | Mark read/unread | Star.
-    let mut head = a.cut_top(34.0);
+    let mut head = a.cut_top(36.0);
     a.cut_top(8.0);
-    let back = head.cut_left(34.0).center(32.0, 32.0);
-    ui.p.circle(back.cx(), back.cy(), 16.0, c.card);
-    ui.p.icon(g::BACK, back, 16.0, c.text);
-    ui.spot(back, tr("Back"), 16.0, Act::MailBack);
-    head.cut_left(8.0);
+    ui.back_button(&mut head, Act::MailBack);
 
     let star_r = head.cut_right(30.0).center(28.0, 28.0);
     ui.p.circle(star_r.cx(), star_r.cy(), 14.0, c.card);
