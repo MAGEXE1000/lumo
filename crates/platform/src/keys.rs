@@ -458,9 +458,26 @@ impl Machine {
             }
         }
 
-        // Bare PrintScreen (`VK_SNAPSHOT`, 0x2C) launches Lumo's native capture overlay when enabled.
-        if v == VK_SNAPSHOT && mod_mask == 0 && on.capture_shot && !on.switching {
-            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Capture) };
+        // Bare PrintScreen (`VK_SNAPSHOT`, 0x2C) launches/toggles Lumo's native capture overlay when enabled,
+        // and ALWAYS closes an open capture overlay even if `replace_win_shift_s` is disabled.
+        if v == VK_SNAPSHOT && mod_mask == 0 && !on.switching {
+            if crate::capture::is_capture_open() {
+                if down && !was {
+                    let _ = crate::capture::close_capture_overlay();
+                }
+                return Verdict { swallow: true, mask: false, key: None };
+            }
+            if on.capture_shot {
+                return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Capture) };
+            }
+        }
+        // Pressing F11 (which shares PrintScreen on many laptops) while the capture overlay is open
+        // smoothly closes the overlay even if another window took focus!
+        if v == VK_F11 && mod_mask == 0 && crate::capture::is_capture_open() {
+            if down && !was {
+                let _ = crate::capture::close_capture_overlay();
+            }
+            return Verdict { swallow: true, mask: false, key: None };
         }
 
         if on.volume && !self.win {

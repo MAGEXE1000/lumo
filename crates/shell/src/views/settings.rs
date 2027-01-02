@@ -18,9 +18,19 @@ use std::rc::Rc;
 
 pub const W: f32 = 940.0;
 pub const H: f32 = 644.0;
-const NAV: f32 = 224.0;
+pub const NAV: f32 = 224.0;
+const NAV_ROW_H: f32 = 35.0;
 const ROW_PAD: f32 = 16.0;
 const ROW_RADIUS: f32 = 15.0;
+
+/// Maximum vertical scroll offset for the left Personalize navigation rail at panel height `panel_h`.
+pub fn nav_max_scroll(panel_h: f32) -> f32 {
+    let nav_h = (panel_h - 28.0 - 40.0 - 4.0).max(0.0);
+    let groups = Page::PERSONALIZE_GROUPS.iter().filter(|(t, _)| !t.is_empty()).count() as f32;
+    let total_pages: usize = Page::PERSONALIZE_GROUPS.iter().map(|(_, ps)| ps.len()).sum();
+    let total_nav_h = groups * 28.0 + total_pages as f32 * NAV_ROW_H + 6.0;
+    (total_nav_h - nav_h).max(0.0)
+}
 
 fn page(p: Page) -> (char, &'static str, &'static str) {
     match p {
@@ -67,10 +77,11 @@ pub fn draw(ui: &mut Ui, p: Page) {
     ui.text(tr("Personalize"), top, 17.5, 800, c.text);
     nav.cut_top(4.0);
 
-    let row_h = 35.0;
+    let row_h = NAV_ROW_H;
+    let groups = Page::PERSONALIZE_GROUPS.iter().filter(|(t, _)| !t.is_empty()).count() as f32;
     let total_pages: usize = Page::PERSONALIZE_GROUPS.iter().map(|(_, ps)| ps.len()).sum();
-    let total_nav_h = 3.0 * 28.0 + total_pages as f32 * row_h + 6.0;
-    let max_scroll = (total_nav_h - nav.h).max(0.0);
+    let total_nav_h = groups * 28.0 + total_pages as f32 * row_h + 6.0;
+    let max_scroll = nav_max_scroll(rail.h);
     let scroll = ui.st.settings_tab_scroll.clamp(0.0, max_scroll);
     ui.p.clip(nav);
     let mut y = nav.y - scroll;
@@ -98,14 +109,18 @@ pub fn draw(ui: &mut Ui, p: Page) {
             let (gl, name, _) = page(x);
             if on {
                 ui.p.fill(r, 11.0, c.raised);
-                let pill = rect(r.x + 3.0, r.cy() - 9.0, 3.0, 18.0);
-                ui.out.sprites.push(Sprite {
-                    key: "settings:nav:active".into(),
-                    r: pill,
-                    draw: Drawn::Dot(c.accent),
-                    magnify: false,
-                    delay_ms: 0,
-                });
+                let pill_top = (r.cy() - 9.0).max(nav.y);
+                let pill_bot = (r.cy() + 9.0).min(nav.bottom());
+                if pill_bot - pill_top >= 4.0 {
+                    let pill = rect(r.x + 3.0, pill_top, 3.0, pill_bot - pill_top);
+                    ui.out.sprites.push(Sprite {
+                        key: "settings:nav:active".into(),
+                        r: pill,
+                        draw: Drawn::Dot(c.accent),
+                        magnify: false,
+                        delay_ms: 0,
+                    });
+                }
             }
             let hit_y = r.y.max(nav.y);
             let hit_b = r.bottom().min(nav.bottom());
@@ -2790,5 +2805,51 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[test]
+    fn settings_sidebar_scrolls_to_reveal_bottom_tabs() {
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let look = lumo_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let max_s = nav_max_scroll(H);
+        assert!(max_s > 0.0, "settings sidebar must have positive max scroll when tabs overflow H={H}");
+        let gfx = lumo_compose::Gfx::new().expect("gfx");
+        let mut st = State::new(Config::default(), look);
+        let ctx = Ctx { apps: 0, monitor: 0, w: W, h: H };
+
+        // At scroll = 0, top tab (General) is clickable inside left NAV column.
+        let mut has_general_top = false;
+        gfx.offscreen(W as u32, H as u32, 1.0, |p| {
+            p.inner(rect(0.0, 0.0, W, H), |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Page::General);
+                has_general_top = ui
+                    .out
+                    .spots
+                    .iter()
+                    .any(|s| matches!(s.act, Act::Open(What::Settings(Page::General))) && s.r.right() <= NAV);
+            });
+        })
+        .unwrap();
+        assert!(has_general_top, "General tab spot must be inside left NAV rail at scroll=0");
+
+        // At scroll = max_s, bottom tab (About) is clickable inside left NAV column.
+        st.settings_tab_scroll = max_s;
+        let mut has_about_bottom = false;
+        gfx.offscreen(W as u32, H as u32, 1.0, |p| {
+            p.inner(rect(0.0, 0.0, W, H), |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Page::About);
+                has_about_bottom = ui
+                    .out
+                    .spots
+                    .iter()
+                    .any(|s| matches!(s.act, Act::Open(What::Settings(Page::About))) && s.r.right() <= NAV);
+            });
+        })
+        .unwrap();
+        assert!(has_about_bottom, "About tab spot must become visible inside left NAV rail at max scroll");
     }
 }

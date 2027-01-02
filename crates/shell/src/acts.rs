@@ -783,7 +783,15 @@ impl App {
                 self.brightness_shown(next);
             }
             Act::SettingsTabScroll(delta) => {
-                self.st.settings_tab_scroll = (self.st.settings_tab_scroll + delta).max(0.0);
+                let panel_h = self
+                    .screens
+                    .iter()
+                    .find_map(|s| s.surface(Slot::Pop).filter(|sf| matches!(sf.what, What::Settings(_))).map(|sf| sf.rect.h))
+                    .unwrap_or(crate::views::settings::H);
+                let max_s = crate::views::settings::nav_max_scroll(panel_h);
+                let next = (self.st.settings_tab_scroll + delta).clamp(0.0, max_s);
+                self.st.settings_tab_scroll = next;
+                self.st.settings_tab_scroll_target = next;
                 self.dirty |= topic::VIEW;
             }
             Act::QuickPage(page) => {

@@ -1,12 +1,14 @@
 //! Native Windows screenshot capture, sleek Direct2D spring-animated selection & in-place
-//! annotation overlay (floating top mode bar + anchored 2-row bottom annotation/action dock),
-//! WIC PNG/JPEG saving, and pure-Rust pixel-sharp annotation rasterizer.
+//! annotation overlay (dual Action × Target floating top bar + anchored 2-row bottom annotation
+//! dock using crisp rounded vector icons), WIC PNG/JPEG saving, and pure-Rust pixel-sharp
+//! annotation rasterizer.
 use crate::image::{self, Pixels};
 use lumo_core::annotate::{Annotation, AnnotationDoc, AnnotationKind, AnnotationTool};
 use lumo_core::config::{CaptureMode, ShotQuality};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -26,7 +28,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -35,21 +39,57 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_F11, VK_RETURN,
+    VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, EnumWindows,
-    GetCursorInfo, GetCursorPos, GetIconInfo, GetWindowLongW, GetWindowRect, IsIconic,
-    IsWindowVisible, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, CURSORINFO,
-    CURSOR_SHOWING, DI_NORMAL, GWL_EXSTYLE, HICON, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_REMOVE, SW_SHOW,
-    WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetClassNameW, GetCursorInfo, GetCursorPos, GetIconInfo, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowDisplayAffinity,
+    ShowWindow, TranslateMessage, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GWL_EXSTYLE, HICON,
+    ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, MSG, PM_REMOVE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
+
+const WM_APP_CLOSE_CAPTURE: u32 = WM_APP + 77;
+static CAPTURE_OPEN: AtomicBool = AtomicBool::new(false);
+static CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// True while Lumo's capture overlay is currently open on screen.
+pub fn is_capture_open() -> bool {
+    CAPTURE_OPEN.load(Ordering::SeqCst)
+}
+
+/// Smoothly close the active capture overlay if one is open. Returns `true` if a live overlay
+/// existed and was signaled to close (so callers toggle it closed instead of stacking a second one).
+pub fn close_capture_overlay() -> bool {
+    if !CAPTURE_OPEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+    let raw = CAPTURE_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_CLOSE_CAPTURE, WPARAM(0), LPARAM(0));
+        }
+    }
+    true
+}
+
+/// Initial capture & audio toggle state passed into the capture overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordOverlayOpts {
+    pub audio_system: bool,
+    pub audio_mic: bool,
+    pub copy_clipboard: bool,
+}
 
 /// Action chosen by the user when completing a screenshot in the overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +110,9 @@ pub enum CaptureResult {
     StartRecord {
         mon_rect: (i32, i32, i32, i32),
         region: Option<(i32, i32, i32, i32)>,
+        target_hwnd: Option<isize>,
+        audio_system: bool,
+        audio_mic: bool,
     },
     Canceled,
 }
@@ -274,6 +317,19 @@ enum Stage {
     Annotating,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CaptureAction {
+    Screenshot,
+    Record,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CaptureTarget {
+    Region,
+    Window,
+    Full,
+}
+
 #[derive(Clone, Copy)]
 struct TopButtonDef {
     label: &'static str,
@@ -282,7 +338,10 @@ struct TopButtonDef {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TopBtnKind {
-    Mode(CaptureMode),
+    Action(CaptureAction),
+    Target(CaptureTarget),
+    ToggleSysAudio,
+    ToggleMicAudio,
     StartRec,
     Close,
 }
@@ -331,7 +390,7 @@ impl SpringVal {
     }
 }
 
-fn query_monitor_scale(mon_rect: (i32, i32, i32, i32)) -> f32 {
+pub(crate) fn query_monitor_scale(mon_rect: (i32, i32, i32, i32)) -> f32 {
     let rc = RECT {
         left: mon_rect.0,
         top: mon_rect.1,
@@ -439,28 +498,39 @@ struct OverlayState {
     mon_h: f32,
     k: f32,
     open_editor: bool,
+    copy_clipboard: bool,
     accent: (f32, f32, f32),
     frozen: Pixels,
     stage: Stage,
-    mode: CaptureMode,
-    windows: Vec<(f32, f32, f32, f32)>,
+    action: CaptureAction,
+    target: CaptureTarget,
+    rec_audio_system: bool,
+    rec_audio_mic: bool,
+    windows: Vec<(isize, (f32, f32, f32, f32))>,
     // Top bar spring & fade
     toolbar_y: SpringVal,
     toolbar_alpha: f32,
-    active_x: SpringVal,
-    active_w: SpringVal,
-    active_init: bool,
+    action_x: SpringVal,
+    action_w: SpringVal,
+    action_init: bool,
+    target_x: SpringVal,
+    target_w: SpringVal,
+    target_init: bool,
     hover_alpha: SpringVal,
     hover_last: Option<usize>,
     hint_alpha: f32,
     veil_alpha: f32,
     created_at: Instant,
+    closing_at: Option<Instant>,
     last_frame: Instant,
-    // Selection state
+    // Always-drag selection state (dragging works in EVERY mode!)
+    press_down: bool,
+    drag_moved: bool,
     dragging: bool,
     drag_start: (f32, f32),
     drag_cur: (f32, f32),
     sel_target: Option<(f32, f32, f32, f32)>,
+    sel_window_hwnd: Option<isize>,
     sel_l: SpringVal,
     sel_t: SpringVal,
     sel_r: SpringVal,
@@ -470,6 +540,8 @@ struct OverlayState {
     anno_entered: Option<Instant>,
     dock_lift: SpringVal,
     dock_alpha: f32,
+    anno_pill_x: SpringVal,
+    anno_pill_init: bool,
     anno_sel: (f32, f32, f32, f32),
     anno_tool: AnnotationTool,
     anno_color_idx: usize,
@@ -500,46 +572,66 @@ struct OverlayState {
 }
 
 impl OverlayState {
+    fn begin_close(&mut self) {
+        if self.closing_at.is_none() {
+            self.closing_at = Some(Instant::now());
+            self.pending_result = Some(CaptureResult::Canceled);
+        }
+    }
+
     fn top_buttons(&self) -> Vec<TopButtonDef> {
         let mut v = vec![
-            TopButtonDef { label: "Region", kind: TopBtnKind::Mode(CaptureMode::Region) },
-            TopButtonDef { label: "Window", kind: TopBtnKind::Mode(CaptureMode::Window) },
-            TopButtonDef { label: "Screen", kind: TopBtnKind::Mode(CaptureMode::Full) },
-            TopButtonDef { label: "Record", kind: TopBtnKind::Mode(CaptureMode::Record) },
+            TopButtonDef { label: "Shot", kind: TopBtnKind::Action(CaptureAction::Screenshot) },
+            TopButtonDef { label: "Record", kind: TopBtnKind::Action(CaptureAction::Record) },
+            TopButtonDef { label: "Region", kind: TopBtnKind::Target(CaptureTarget::Region) },
+            TopButtonDef { label: "Window", kind: TopBtnKind::Target(CaptureTarget::Window) },
+            TopButtonDef { label: "Screen", kind: TopBtnKind::Target(CaptureTarget::Full) },
         ];
-        if self.mode == CaptureMode::Record {
+        if self.action == CaptureAction::Record {
+            v.push(TopButtonDef { label: "", kind: TopBtnKind::ToggleSysAudio });
+            v.push(TopButtonDef { label: "", kind: TopBtnKind::ToggleMicAudio });
             v.push(TopButtonDef { label: "Start", kind: TopBtnKind::StartRec });
         }
         v.push(TopButtonDef { label: "", kind: TopBtnKind::Close });
         v
     }
 
-    /// Sleek compact-crisp top mode bar (`btn_h = 36*k`, `pad = 6*k`, `total_h = 48*k`).
+    /// Sleek Lumo dark-glass dual Action × Target top bar (`btn_h = 34*k`, `pad = 6*k`, `total_h = 46*k`).
     fn top_bar_layout(&self) -> (D2D_RECT_F, Vec<(D2D_RECT_F, TopButtonDef)>, Vec<f32>) {
         let k = self.k;
         let btns = self.top_buttons();
         let pad = 6.0 * k;
-        let gap = 4.0 * k;
+        let gap = 3.0 * k;
         let div_slot = 13.0 * k;
-        let btn_h = 36.0 * k;
+        let btn_h = 34.0 * k;
 
         let widths: Vec<f32> = btns
             .iter()
             .map(|b| match b.kind {
-                TopBtnKind::Mode(CaptureMode::Region) => 98.0 * k,
-                TopBtnKind::Mode(CaptureMode::Window) => 106.0 * k,
-                TopBtnKind::Mode(CaptureMode::Full) => 98.0 * k,
-                TopBtnKind::Mode(CaptureMode::Record) => 102.0 * k,
-                TopBtnKind::StartRec => 86.0 * k,
-                TopBtnKind::Close => 36.0 * k,
+                TopBtnKind::Action(CaptureAction::Screenshot) => 78.0 * k,
+                TopBtnKind::Action(CaptureAction::Record) => 92.0 * k,
+                TopBtnKind::Target(CaptureTarget::Region) => 88.0 * k,
+                TopBtnKind::Target(CaptureTarget::Window) => 96.0 * k,
+                TopBtnKind::Target(CaptureTarget::Full) => 88.0 * k,
+                TopBtnKind::ToggleSysAudio | TopBtnKind::ToggleMicAudio => 34.0 * k,
+                TopBtnKind::StartRec => 80.0 * k,
+                TopBtnKind::Close => 34.0 * k,
             })
             .collect();
+
+        let needs_div = |kind: TopBtnKind| {
+            matches!(
+                kind,
+                TopBtnKind::Target(CaptureTarget::Region)
+                    | TopBtnKind::ToggleSysAudio
+                    | TopBtnKind::Close
+            )
+        };
 
         let mut total_w = pad * 2.0;
         for (i, &w) in widths.iter().enumerate() {
             if i > 0 {
-                let kind = btns[i].kind;
-                if kind == TopBtnKind::Mode(CaptureMode::Record) || kind == TopBtnKind::Close {
+                if needs_div(btns[i].kind) {
                     total_w += div_slot;
                 } else {
                     total_w += gap;
@@ -548,17 +640,17 @@ impl OverlayState {
             total_w += w;
         }
 
-        let total_h = btn_h + pad * 2.0; // 48 * k
+        let total_h = btn_h + pad * 2.0; // 46 * k
         let left = (self.mon_w - total_w) * 0.5;
         let top = self.toolbar_y.x;
         let bar = D2D_RECT_F { left, top, right: left + total_w, bottom: top + total_h };
 
         let mut x = left + pad;
         let mut rects = Vec::with_capacity(btns.len());
-        let mut dividers = Vec::with_capacity(2);
+        let mut dividers = Vec::with_capacity(3);
         for (i, (b, w)) in btns.into_iter().zip(widths).enumerate() {
             if i > 0 {
-                if b.kind == TopBtnKind::Mode(CaptureMode::Record) || b.kind == TopBtnKind::Close {
+                if needs_div(b.kind) {
                     dividers.push(x + div_slot * 0.5);
                     x += div_slot;
                 } else {
@@ -795,7 +887,8 @@ impl OverlayState {
         let r = r.round().clamp(l + 8.0, self.mon_w);
         let b = b.round().clamp(t + 8.0, self.mon_h);
         if !self.open_editor {
-            self.finish_shot_immediately(l, t, r, b, ShotAction::Copy);
+            let act = if self.copy_clipboard { ShotAction::Copy } else { ShotAction::Save };
+            self.finish_shot_immediately(l, t, r, b, act);
             return;
         }
         self.anno_sel = (l, t, r, b);
@@ -839,19 +932,21 @@ impl OverlayState {
         self.finish_shot_immediately(l, t, r, b, action);
     }
 
-    fn window_under(&self, x: f32, y: f32) -> Option<(f32, f32, f32, f32)> {
+    fn window_under(&self, x: f32, y: f32) -> Option<(isize, (f32, f32, f32, f32))> {
         self.windows
             .iter()
             .copied()
-            .find(|&(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+            .find(|&(_, (l, t, r, b))| x >= l && x <= r && y >= t && y <= b)
     }
 
     fn hint_text(&self) -> &'static str {
-        match self.mode {
-            CaptureMode::Region => "Drag to select · Esc to cancel",
-            CaptureMode::Window => "Click a window · Esc to cancel",
-            CaptureMode::Full => "Click anywhere to capture screen",
-            CaptureMode::Record => "Drag region or press Enter to record",
+        match (self.action, self.target) {
+            (CaptureAction::Screenshot, CaptureTarget::Region) => "Drag to capture · Esc or F11 to close",
+            (CaptureAction::Screenshot, CaptureTarget::Window) => "Click a window or drag a region · Esc to close",
+            (CaptureAction::Screenshot, CaptureTarget::Full) => "Click to capture screen or drag a region",
+            (CaptureAction::Record, CaptureTarget::Region) => "Drag a region to record · Enter for fullscreen",
+            (CaptureAction::Record, CaptureTarget::Window) => "Click a window to record or drag a region",
+            (CaptureAction::Record, CaptureTarget::Full) => "Click anywhere or Start to record fullscreen",
         }
     }
 
@@ -861,15 +956,16 @@ impl OverlayState {
         } else {
             self.sel_target = Some((0.0, 0.0, self.mon_w, self.mon_h));
             self.shutter_start = Some(Instant::now());
+            let act = if self.copy_clipboard { ShotAction::Copy } else { ShotAction::Save };
             self.pending_result = Some(CaptureResult::Shot {
                 pixels: self.frozen.clone(),
                 rect: self.mon_rect,
-                action: ShotAction::Copy,
+                action: act,
             });
         }
     }
 
-    fn start_recording(&mut self, region_local: Option<(f32, f32, f32, f32)>) {
+    fn start_recording(&mut self, region_local: Option<(f32, f32, f32, f32)>, target_hwnd: Option<isize>) {
         let region = region_local.and_then(|(l, t, r, b)| {
             let x0 = l.round().clamp(0.0, self.mon_w) as i32;
             let y0 = t.round().clamp(0.0, self.mon_h) as i32;
@@ -889,6 +985,9 @@ impl OverlayState {
         self.pending_result = Some(CaptureResult::StartRecord {
             mon_rect: self.mon_rect,
             region,
+            target_hwnd: if region.is_some() { target_hwnd } else { None },
+            audio_system: self.rec_audio_system,
+            audio_mic: self.rec_audio_mic,
         });
         self.done = true;
     }
@@ -953,33 +1052,60 @@ impl OverlayState {
         self.last_frame = now;
         let k = self.k;
 
-        // Veil fades smoothly 0 -> 0.44 over 150 ms cubic-out.
+        // Smooth enter fade (150ms cubic-out) & smooth exit fade (130ms cubic-out).
         let age = now.duration_since(self.created_at).as_secs_f32();
         let t_veil = (age / 0.15).clamp(0.0, 1.0);
-        let ease_out = 1.0 - (1.0 - t_veil).powi(3);
-        self.veil_alpha = ease_out * 0.44;
-
-        // Top mode bar slides in during Selecting and smoothly slides/fades away during Annotating.
-        if self.stage == Stage::Selecting {
-            self.toolbar_y.step(24.0 * k, dt, 400.0, 30.0);
-            self.toolbar_alpha = (self.toolbar_alpha + dt * 7.5).min(1.0);
+        let ease_in = 1.0 - (1.0 - t_veil).powi(3);
+        let close_mul = if let Some(ca) = self.closing_at {
+            let ct = (now.duration_since(ca).as_secs_f32() / 0.13).clamp(0.0, 1.0);
+            if ct >= 1.0 {
+                self.done = true;
+                return;
+            }
+            1.0 - ct * ct
         } else {
-            self.toolbar_y.step(-72.0 * k, dt, 340.0, 28.0);
-            self.toolbar_alpha = (self.toolbar_alpha - dt * 8.0).max(0.0);
+            1.0
+        };
+        let is_closing = self.closing_at.is_some();
+        self.veil_alpha = ease_in * 0.44 * close_mul;
+
+        // Top mode bar slides in during Selecting and smoothly slides/fades away on Annotating or close.
+        if self.stage == Stage::Selecting && !is_closing {
+            self.toolbar_y.step(22.0 * k, dt, 420.0, 30.0);
+            self.toolbar_alpha = (self.toolbar_alpha + dt * 8.0).min(1.0);
+        } else {
+            self.toolbar_y.step(-72.0 * k, dt, 380.0, 30.0);
+            self.toolbar_alpha = (self.toolbar_alpha - dt * 9.5).max(0.0);
         }
 
         // Bottom annotation dock springs up smoothly by 12*k + alpha fade over 160 ms.
         if self.stage == Stage::Annotating {
-            self.dock_lift.step(0.0, dt, 420.0, 30.0);
-            if let Some(at) = self.anno_entered {
-                let ta = (now.duration_since(at).as_secs_f32() / 0.16).clamp(0.0, 1.0);
-                self.dock_alpha = 1.0 - (1.0 - ta).powi(3);
+            if is_closing {
+                self.dock_lift.step(14.0 * k, dt, 380.0, 30.0);
+                self.dock_alpha = (self.dock_alpha * close_mul).max(0.0);
+            } else {
+                self.dock_lift.step(0.0, dt, 420.0, 30.0);
+                if let Some(at) = self.anno_entered {
+                    let ta = (now.duration_since(at).as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                    self.dock_alpha = 1.0 - (1.0 - ta).powi(3);
+                }
+            }
+            // Spring-gliding active tool highlight inside annotation dock
+            let dl = self.dock_layout();
+            if let Some((tr, _)) = dl.items.iter().find(|(_, hit)| *hit == DockHit::Tool(self.anno_tool)) {
+                let rel_x = tr.left - dl.outer.left;
+                if !self.anno_pill_init {
+                    self.anno_pill_x = SpringVal::new(rel_x);
+                    self.anno_pill_init = true;
+                } else {
+                    self.anno_pill_x.step(rel_x, dt, 460.0, 32.0);
+                }
             }
         }
 
         // Hint pill fade
-        let hint_target = if self.stage == Stage::Selecting && !self.dragging && self.shutter_start.is_none() {
-            ease_out
+        let hint_target = if self.stage == Stage::Selecting && !is_closing && !self.dragging && self.shutter_start.is_none() {
+            ease_in
         } else {
             0.0
         };
@@ -998,20 +1124,34 @@ impl OverlayState {
         }
 
         let (bar, btns, dividers) = self.top_bar_layout();
-        if let Some((ar, _)) = btns.iter().find(|(_, b)| matches!(b.kind, TopBtnKind::Mode(m) if m == self.mode)) {
+        // Spring-sliding Action highlight pill (`Shot` | `Record`)
+        if let Some((ar, _)) = btns.iter().find(|(_, b)| matches!(b.kind, TopBtnKind::Action(a) if a == self.action)) {
             let rel_x = ar.left - bar.left;
             let rel_w = ar.right - ar.left;
-            if !self.active_init {
-                self.active_x = SpringVal::new(rel_x);
-                self.active_w = SpringVal::new(rel_w);
-                self.active_init = true;
+            if !self.action_init {
+                self.action_x = SpringVal::new(rel_x);
+                self.action_w = SpringVal::new(rel_w);
+                self.action_init = true;
             } else {
-                self.active_x.step(rel_x, dt, 440.0, 32.0);
-                self.active_w.step(rel_w, dt, 440.0, 32.0);
+                self.action_x.step(rel_x, dt, 460.0, 32.0);
+                self.action_w.step(rel_w, dt, 460.0, 32.0);
+            }
+        }
+        // Spring-sliding Target highlight pill (`Region` | `Window` | `Screen`)
+        if let Some((tr, _)) = btns.iter().find(|(_, b)| matches!(b.kind, TopBtnKind::Target(t) if t == self.target)) {
+            let rel_x = tr.left - bar.left;
+            let rel_w = tr.right - tr.left;
+            if !self.target_init {
+                self.target_x = SpringVal::new(rel_x);
+                self.target_w = SpringVal::new(rel_w);
+                self.target_init = true;
+            } else {
+                self.target_x.step(rel_x, dt, 460.0, 32.0);
+                self.target_w.step(rel_w, dt, 460.0, 32.0);
             }
         }
 
-        // Selection box during Selecting
+        // Selection box during Selecting (Always-Drag overrides Window/Full cleanly!)
         if self.stage == Stage::Selecting {
             let target = if self.dragging {
                 let l = self.drag_start.0.min(self.drag_cur.0);
@@ -1019,13 +1159,20 @@ impl OverlayState {
                 let r = self.drag_start.0.max(self.drag_cur.0);
                 let b = self.drag_start.1.max(self.drag_cur.1);
                 Some((l, t, r, b))
-            } else if self.mode == CaptureMode::Window {
+            } else if self.target == CaptureTarget::Window {
                 if self.in_top_bar(self.cursor.0, self.cursor.1) {
                     self.sel_target
+                } else if let Some((h, rect)) = self.window_under(self.cursor.0, self.cursor.1) {
+                    self.sel_window_hwnd = Some(h);
+                    self.sel_target = Some(rect);
+                    Some(rect)
                 } else {
-                    self.window_under(self.cursor.0, self.cursor.1)
+                    self.sel_window_hwnd = None;
+                    self.sel_target = None;
+                    None
                 }
-            } else if self.mode == CaptureMode::Full {
+            } else if self.target == CaptureTarget::Full {
+                self.sel_window_hwnd = None;
                 Some((0.0, 0.0, self.mon_w, self.mon_h))
             } else {
                 self.sel_target
@@ -1064,6 +1211,7 @@ impl OverlayState {
         let Some(bmp) = self.bmp.clone() else { return };
         let round_ss = self.round_stroke.as_ref();
         let acc = self.accent;
+        let is_rec = self.action == CaptureAction::Record;
 
         unsafe {
             rt.BeginDraw();
@@ -1107,19 +1255,38 @@ impl OverlayState {
                         rt.PopAxisAlignedClip();
                     }
 
-                    // Selection frame border + subtle corner handles
+                    // Selection frame border + soft outer glow in Record mode + crisp corner handles
                     let border_col = if self.stage == Stage::Annotating {
-                        (acc.0, acc.1, acc.2, 0.92)
-                    } else if self.mode == CaptureMode::Record {
-                        (0.937, 0.267, 0.267, 0.96)
+                        (acc.0, acc.1, acc.2, 0.92 * close_mul)
+                    } else if is_rec {
+                        (0.945, 0.267, 0.267, 0.96 * close_mul)
                     } else {
-                        (acc.0, acc.1, acc.2, 0.92)
+                        (acc.0, acc.1, acc.2, 0.92 * close_mul)
                     };
+                    // Subtle soft crimson preview halo around Record target bounds
+                    if self.stage == Stage::Selecting && is_rec {
+                        let pulse = 0.65 + 0.35 * (0.5 + 0.5 * (age * 3.0).sin());
+                        for (spread, a) in [(6.0 * k, 0.14 * pulse * close_mul), (3.0 * k, 0.24 * pulse * close_mul)] {
+                            if let Some(gb) = make_brush(&rt, 0.945, 0.267, 0.267, a) {
+                                rt.DrawRectangle(
+                                    &D2D_RECT_F {
+                                        left: (sl - spread * 0.5).max(1.0),
+                                        top: (st - spread * 0.5).max(1.0),
+                                        right: (sr + spread * 0.5).min(self.mon_w - 1.0),
+                                        bottom: (sb + spread * 0.5).min(self.mon_h - 1.0),
+                                    },
+                                    &gb,
+                                    spread,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     if let Some(wb) = make_brush(&rt, border_col.0, border_col.1, border_col.2, border_col.3) {
                         rt.DrawRectangle(
                             &D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb },
                             &wb,
-                            1.5 * k,
+                            (if is_rec && self.stage == Stage::Selecting { 2.0 } else { 1.5 }) * k,
                             None,
                         );
                         if self.stage == Stage::Annotating {
@@ -1127,7 +1294,7 @@ impl OverlayState {
                             let mx = (sl + sr) * 0.5;
                             let my = (st + sb) * 0.5;
                             let hr = 3.6 * k;
-                            if let Some(fill) = make_brush(&rt, 0.98, 0.98, 1.0, 0.96) {
+                            if let Some(fill) = make_brush(&rt, 0.98, 0.98, 1.0, 0.96 * close_mul) {
                                 for (hx, hy) in [
                                     (sl, st), (mx, st), (sr, st),
                                     (sl, my), (sr, my),
@@ -1151,10 +1318,10 @@ impl OverlayState {
                                     );
                                 }
                             }
-                        } else if self.mode == CaptureMode::Region || self.mode == CaptureMode::Record {
+                        } else if self.dragging || self.target == CaptureTarget::Region {
                             let blen = (13.0 * k).min((sr - sl) * 0.35).min((sb - st) * 0.35);
                             if blen >= 4.0 {
-                                let bsw = 2.4 * k;
+                                let bsw = 2.5 * k;
                                 d2d_line(&rt, (sl, st + blen), (sl, st), &wb, bsw, round_ss);
                                 d2d_line(&rt, (sl, st), (sl + blen, st), &wb, bsw, round_ss);
                                 d2d_line(&rt, (sr - blen, st), (sr, st), &wb, bsw, round_ss);
@@ -1167,10 +1334,10 @@ impl OverlayState {
                         }
                     }
 
-                    // Compact `W × H` pill just above top-left of selection (`8*k` radius, `#141316` @ 92%).
+                    // Compact `W × H` pill just above top-left of selection (`8*k` radius, `#111115` @ 92%).
                     let sw = (sr - sl).round() as i32;
                     let sh = (sb - st).round() as i32;
-                    let show_dim = sw >= 8 && sh >= 8 && (self.stage == Stage::Annotating || self.mode != CaptureMode::Full);
+                    let show_dim = sw >= 8 && sh >= 8 && (self.stage == Stage::Annotating || self.dragging || self.target != CaptureTarget::Full);
                     if show_dim {
                         let dim_txt = format!("{sw} × {sh}");
                         let pill_w = (dim_txt.chars().count() as f32 * 7.8 + 20.0) * k;
@@ -1190,13 +1357,13 @@ impl OverlayState {
                         };
                         let pr = D2D_RECT_F { left: px, top: py, right: px + pill_w, bottom: py + pill_h };
                         let prad = 8.0 * k;
-                        if let Some(bg) = make_brush(&rt, 0.078, 0.075, 0.086, 0.92) {
+                        if let Some(bg) = make_brush(&rt, 0.067, 0.067, 0.082, 0.92 * close_mul) {
                             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: prad, radiusY: prad }, &bg);
                         }
-                        if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.11) {
+                        if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.11 * close_mul) {
                             rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: prad, radiusY: prad }, &hl, 1.0 * k, None);
                         }
-                        if let Some(fg) = make_brush(&rt, 0.95, 0.95, 0.97, 0.96) {
+                        if let Some(fg) = make_brush(&rt, 0.95, 0.95, 0.97, 0.96 * close_mul) {
                             let wide: Vec<u16> = dim_txt.encode_utf16().collect();
                             rt.DrawText(&wide, &self.small_fmt, &pr, &fg, Default::default(), Default::default());
                         }
@@ -1206,15 +1373,16 @@ impl OverlayState {
                 }
             }
 
-            // Crosshair alignment guides in Region Selecting stage before dragging
+            // Subtle precision crosshair guides when ready to drag in Region target
             if self.stage == Stage::Selecting
-                && self.mode == CaptureMode::Region
+                && !is_closing
+                && self.target == CaptureTarget::Region
                 && !self.dragging
                 && !self.in_top_bar(self.cursor.0, self.cursor.1)
                 && self.shutter_start.is_none()
             {
                 let (cx, cy) = self.cursor;
-                if let Some(gb) = make_brush(&rt, 1.0, 1.0, 1.0, 0.17) {
+                if let Some(gb) = make_brush(&rt, 1.0, 1.0, 1.0, 0.15 * ease_in) {
                     let gpad = 4.0 * k;
                     let (bl, br, bt, bb) = (bar.left - gpad, bar.right + gpad, bar.top - gpad, bar.bottom + gpad);
                     if cx >= bl && cx <= br {
@@ -1232,29 +1400,31 @@ impl OverlayState {
                 }
             }
 
-            // Sleek top capture mode bar (visible while Selecting, glides & fades away on Annotating)
+            // Sleek Lumo dark-glass top capture bar (Action × Target + Record controls)
             if self.toolbar_alpha > 0.01 {
                 let ta = self.toolbar_alpha;
-                let dock_rad = 16.0 * k;
-                let btn_rad = 11.0 * k;
+                let dock_rad = 15.0 * k;
+                let btn_rad = 10.0 * k;
                 draw_ambient_shadow(&rt, bar, dock_rad, k, ta);
-                if let Some(bg) = make_brush(&rt, 0.078, 0.075, 0.086, 0.94 * ta) {
+                if let Some(bg) = make_brush(&rt, 0.067, 0.067, 0.082, 0.94 * ta) {
                     rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: dock_rad, radiusY: dock_rad }, &bg);
                 }
                 if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.10 * ta) {
                     rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: dock_rad, radiusY: dock_rad }, &hl, 1.0 * k, None);
                 }
                 if let Some(db) = make_brush(&rt, 1.0, 1.0, 1.0, 0.10 * ta) {
-                    let (dv_t, dv_b) = (bar.top + 12.0 * k, bar.bottom - 12.0 * k);
+                    let (dv_t, dv_b) = (bar.top + 11.0 * k, bar.bottom - 11.0 * k);
                     for &dx in &dividers {
                         d2d_line(&rt, (dx, dv_t), (dx, dv_b), &db, 1.0 * k, None);
                     }
                 }
+
                 // Hover tint on non-active top button
                 if let Some(h_idx) = self.hover_last {
                     if self.hover_alpha.x > 0.02 {
                         if let Some((hr, hb)) = btns.get(h_idx) {
-                            let is_active = matches!(hb.kind, TopBtnKind::Mode(m) if m == self.mode);
+                            let is_active = matches!(hb.kind, TopBtnKind::Action(a) if a == self.action)
+                                || matches!(hb.kind, TopBtnKind::Target(t) if t == self.target);
                             if !is_active && hb.kind != TopBtnKind::StartRec {
                                 if let Some(hbr) = make_brush(&rt, 1.0, 1.0, 1.0, 0.08 * self.hover_alpha.x * ta) {
                                     rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *hr, radiusX: btn_rad, radiusY: btn_rad }, &hbr);
@@ -1263,15 +1433,16 @@ impl OverlayState {
                         }
                     }
                 }
-                // Spring-sliding soft translucent accent highlight (NO stark solid white block!)
-                if self.active_init {
+
+                // Spring-sliding Action highlight pill (`Shot` | `Record`)
+                if self.action_init {
                     let ar = D2D_RECT_F {
-                        left: bar.left + self.active_x.x,
+                        left: bar.left + self.action_x.x,
                         top: bar.top + 6.0 * k,
-                        right: bar.left + self.active_x.x + self.active_w.x,
+                        right: bar.left + self.action_x.x + self.action_w.x,
                         bottom: bar.bottom - 6.0 * k,
                     };
-                    let (cr, cg, cb, ca) = if self.mode == CaptureMode::Record {
+                    let (cr, cg, cb, ca) = if is_rec {
                         (0.937, 0.267, 0.267, 0.24 * ta)
                     } else {
                         (acc.0, acc.1, acc.2, 0.22 * ta)
@@ -1279,59 +1450,106 @@ impl OverlayState {
                     if let Some(ab) = make_brush(&rt, cr, cg, cb, ca) {
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ar, radiusX: btn_rad, radiusY: btn_rad }, &ab);
                     }
-                    if let Some(ring) = make_brush(&rt, cr, cg, cb, 0.36 * ta) {
+                    if let Some(ring) = make_brush(&rt, cr, cg, cb, 0.34 * ta) {
                         rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ar, radiusX: btn_rad, radiusY: btn_rad }, &ring, 1.0 * k, None);
                     }
                 }
 
+                // Spring-sliding Target highlight pill (`Region` | `Window` | `Screen`)
+                if self.target_init {
+                    let tr = D2D_RECT_F {
+                        left: bar.left + self.target_x.x,
+                        top: bar.top + 6.0 * k,
+                        right: bar.left + self.target_x.x + self.target_w.x,
+                        bottom: bar.bottom - 6.0 * k,
+                    };
+                    if let Some(tb) = make_brush(&rt, 1.0, 1.0, 1.0, 0.12 * ta) {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: btn_rad, radiusY: btn_rad }, &tb);
+                    }
+                    if let Some(ring) = make_brush(&rt, 1.0, 1.0, 1.0, 0.16 * ta) {
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: btn_rad, radiusY: btn_rad }, &ring, 1.0 * k, None);
+                    }
+                }
+
                 for (idx, (r, b)) in btns.iter().enumerate() {
-                    let active = matches!(b.kind, TopBtnKind::Mode(m) if m == self.mode);
+                    let active_act = matches!(b.kind, TopBtnKind::Action(a) if a == self.action);
+                    let active_tgt = matches!(b.kind, TopBtnKind::Target(t) if t == self.target);
                     let hovered = self.hover_btn == Some(idx);
 
                     if b.kind == TopBtnKind::StartRec {
-                        let boost = if hovered { 0.96 } else { 0.88 };
+                        let boost = if hovered { 0.98 } else { 0.90 };
                         if let Some(sb) = make_brush(&rt, 0.937, 0.267, 0.267, boost * ta) {
                             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *r, radiusX: btn_rad, radiusY: btn_rad }, &sb);
+                        }
+                    } else if matches!(b.kind, TopBtnKind::ToggleSysAudio | TopBtnKind::ToggleMicAudio) {
+                        let on = match b.kind {
+                            TopBtnKind::ToggleSysAudio => self.rec_audio_system,
+                            TopBtnKind::ToggleMicAudio => self.rec_audio_mic,
+                            _ => false,
+                        };
+                        if on {
+                            if let Some(ab) = make_brush(&rt, acc.0, acc.1, acc.2, 0.20 * ta) {
+                                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *r, radiusX: btn_rad, radiusY: btn_rad }, &ab);
+                            }
                         }
                     }
 
                     let icon_col = match b.kind {
-                        TopBtnKind::Mode(CaptureMode::Record) => (0.95, 0.30, 0.29, ta),
-                        TopBtnKind::Mode(_) if active => (acc.0, acc.1, acc.2, ta),
+                        TopBtnKind::Action(CaptureAction::Record) => (0.96, 0.30, 0.29, ta),
+                        TopBtnKind::Action(CaptureAction::Screenshot) if active_act => (acc.0, acc.1, acc.2, ta),
+                        TopBtnKind::Target(_) if active_tgt => if is_rec { (0.96, 0.38, 0.36, ta) } else { (acc.0, acc.1, acc.2, ta) },
+                        TopBtnKind::ToggleSysAudio => {
+                            if self.rec_audio_system { (acc.0, acc.1, acc.2, ta) } else { (0.58, 0.58, 0.64, 0.80 * ta) }
+                        }
+                        TopBtnKind::ToggleMicAudio => {
+                            if self.rec_audio_mic { (acc.0, acc.1, acc.2, ta) } else { (0.58, 0.58, 0.64, 0.80 * ta) }
+                        }
                         TopBtnKind::StartRec => (1.0, 1.0, 1.0, ta),
                         TopBtnKind::Close => {
-                            if hovered { (1.0, 1.0, 1.0, 0.96 * ta) } else { (0.78, 0.78, 0.83, 0.86 * ta) }
+                            if hovered { (1.0, 1.0, 1.0, 0.96 * ta) } else { (0.76, 0.76, 0.82, 0.86 * ta) }
                         }
-                        _ => (0.82, 0.82, 0.87, 0.90 * ta),
+                        _ => (0.78, 0.78, 0.84, 0.88 * ta),
                     };
                     let text_col = match b.kind {
-                        TopBtnKind::Mode(_) if active => (0.99, 0.99, 1.0, ta),
+                        TopBtnKind::Action(_) if active_act => (0.99, 0.99, 1.0, ta),
+                        TopBtnKind::Target(_) if active_tgt => (0.99, 0.99, 1.0, ta),
                         TopBtnKind::StartRec => (1.0, 1.0, 1.0, ta),
-                        _ => (0.88, 0.88, 0.92, 0.92 * ta),
+                        _ => (0.82, 0.82, 0.87, 0.88 * ta),
                     };
 
                     let cy = (r.top + r.bottom) * 0.5;
-                    if b.kind == TopBtnKind::Close {
-                        draw_close_icon(&rt, (r.left + r.right) * 0.5, cy, k, icon_col, round_ss);
-                    } else {
-                        let icx = r.left + 19.0 * k;
-                        match b.kind {
-                            TopBtnKind::Mode(CaptureMode::Region) => draw_region_icon(&rt, icx, cy, k, icon_col, round_ss),
-                            TopBtnKind::Mode(CaptureMode::Window) => draw_window_icon(&rt, icx, cy, k, icon_col, round_ss),
-                            TopBtnKind::Mode(CaptureMode::Full) => draw_screen_icon(&rt, icx, cy, k, icon_col, round_ss),
-                            TopBtnKind::Mode(CaptureMode::Record) => draw_record_icon(&rt, icx, cy, k, icon_col, round_ss),
-                            TopBtnKind::StartRec => draw_start_dot_icon(&rt, icx, cy, k, ta),
-                            TopBtnKind::Close => {}
+                    let cx = (r.left + r.right) * 0.5;
+                    match b.kind {
+                        TopBtnKind::Close => {
+                            draw_close_icon(&rt, cx, cy, k, icon_col, round_ss);
                         }
-                        if let Some(tb) = make_brush(&rt, text_col.0, text_col.1, text_col.2, text_col.3) {
-                            let txt_r = D2D_RECT_F {
-                                left: r.left + 32.0 * k,
-                                top: r.top,
-                                right: r.right - 6.0 * k,
-                                bottom: r.bottom,
-                            };
-                            let wide: Vec<u16> = b.label.encode_utf16().collect();
-                            rt.DrawText(&wide, &self.label_fmt, &txt_r, &tb, Default::default(), Default::default());
+                        TopBtnKind::ToggleSysAudio => {
+                            draw_audio_sys_icon(&rt, cx, cy, k, self.rec_audio_system, icon_col, round_ss);
+                        }
+                        TopBtnKind::ToggleMicAudio => {
+                            draw_audio_mic_icon(&rt, cx, cy, k, self.rec_audio_mic, icon_col, round_ss);
+                        }
+                        _ => {
+                            let icx = r.left + 17.5 * k;
+                            match b.kind {
+                                TopBtnKind::Action(CaptureAction::Screenshot) => draw_shot_icon(&rt, icx, cy, k, icon_col, round_ss),
+                                TopBtnKind::Action(CaptureAction::Record) => draw_record_icon(&rt, icx, cy, k, icon_col, round_ss),
+                                TopBtnKind::Target(CaptureTarget::Region) => draw_region_icon(&rt, icx, cy, k, icon_col, round_ss),
+                                TopBtnKind::Target(CaptureTarget::Window) => draw_window_icon(&rt, icx, cy, k, icon_col, round_ss),
+                                TopBtnKind::Target(CaptureTarget::Full) => draw_screen_icon(&rt, icx, cy, k, icon_col, round_ss),
+                                TopBtnKind::StartRec => draw_start_dot_icon(&rt, icx, cy, k, ta),
+                                _ => {}
+                            }
+                            if let Some(tb) = make_brush(&rt, text_col.0, text_col.1, text_col.2, text_col.3) {
+                                let txt_r = D2D_RECT_F {
+                                    left: r.left + 30.0 * k,
+                                    top: r.top,
+                                    right: r.right - 6.0 * k,
+                                    bottom: r.bottom,
+                                };
+                                let wide: Vec<u16> = b.label.encode_utf16().collect();
+                                rt.DrawText(&wide, &self.label_fmt, &txt_r, &tb, Default::default(), Default::default());
+                            }
                         }
                     }
                 }
@@ -1345,14 +1563,14 @@ impl OverlayState {
             // Subtle bottom-center hint pill while Selecting
             if self.hint_alpha > 0.02 {
                 let hint = self.hint_text();
-                let hint_w = (hint.chars().count() as f32 * 7.2 + 30.0) * k;
-                let hint_h = 32.0 * k;
+                let hint_w = (hint.chars().count() as f32 * 7.0 + 30.0) * k;
+                let hint_h = 31.0 * k;
                 let hx = (self.mon_w - hint_w) * 0.5;
-                let hy = self.mon_h - hint_h - 28.0 * k;
+                let hy = self.mon_h - hint_h - 26.0 * k;
                 let hr = D2D_RECT_F { left: hx, top: hy, right: hx + hint_w, bottom: hy + hint_h };
                 let hrad = hint_h * 0.5;
-                draw_ambient_shadow(&rt, hr, hrad, k, self.hint_alpha * 0.75);
-                if let Some(bg) = make_brush(&rt, 0.078, 0.075, 0.086, 0.86 * self.hint_alpha) {
+                draw_ambient_shadow(&rt, hr, hrad, k, self.hint_alpha * 0.72);
+                if let Some(bg) = make_brush(&rt, 0.067, 0.067, 0.082, 0.88 * self.hint_alpha) {
                     rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hr, radiusX: hrad, radiusY: hrad }, &bg);
                 }
                 if let Some(hl) = make_brush(&rt, 1.0, 1.0, 1.0, 0.10 * self.hint_alpha) {
@@ -1383,8 +1601,8 @@ impl OverlayState {
 
         unsafe {
             draw_ambient_shadow(rt, dl.outer, rad, k, da);
-            // #141316 @ 95% fill + 1*k rgba(255,255,255,0.10) hairline
-            if let Some(bg) = make_brush(rt, 0.078, 0.075, 0.086, 0.95 * da) {
+            // #111115 @ 95% fill + 1*k rgba(255,255,255,0.10) hairline
+            if let Some(bg) = make_brush(rt, 0.067, 0.067, 0.082, 0.95 * da) {
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dl.outer, radiusX: rad, radiusY: rad }, &bg);
             }
             if let Some(hl) = make_brush(rt, 1.0, 1.0, 1.0, 0.10 * da) {
@@ -1403,6 +1621,24 @@ impl OverlayState {
             let btn_r = 8.0 * k;
             let ink_on_acc = contrast_ink_on(acc);
 
+            // Spring-gliding active tool highlight pill
+            if self.anno_pill_init {
+                if let Some((first_r, _)) = dl.items.first() {
+                    let pr = D2D_RECT_F {
+                        left: dl.outer.left + self.anno_pill_x.x,
+                        top: first_r.top,
+                        right: dl.outer.left + self.anno_pill_x.x + (first_r.right - first_r.left),
+                        bottom: first_r.bottom,
+                    };
+                    if let Some(fb) = make_brush(rt, acc.0, acc.1, acc.2, 0.24 * da) {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: btn_r, radiusY: btn_r }, &fb);
+                    }
+                    if let Some(ring) = make_brush(rt, acc.0, acc.1, acc.2, 0.36 * da) {
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: btn_r, radiusY: btn_r }, &ring, 1.0 * k, None);
+                    }
+                }
+            }
+
             for &(r, hit) in &dl.items {
                 let hovered = self.hover_dock == Some(hit);
                 let cx = (r.left + r.right) * 0.5;
@@ -1411,11 +1647,7 @@ impl OverlayState {
                 match hit {
                     DockHit::Tool(tool) => {
                         let active = self.anno_tool == tool;
-                        if active {
-                            if let Some(fb) = make_brush(rt, acc.0, acc.1, acc.2, 0.26 * da) {
-                                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: btn_r, radiusY: btn_r }, &fb);
-                            }
-                        } else if hovered {
+                        if !active && hovered {
                             if let Some(hb) = make_brush(rt, 1.0, 1.0, 1.0, 0.09 * da) {
                                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: btn_r, radiusY: btn_r }, &hb);
                             }
@@ -1770,6 +2002,34 @@ unsafe fn draw_ambient_shadow(
     }
 }
 
+unsafe fn draw_shot_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let hw = 6.6 * k;
+    let hh = 4.6 * k;
+    let sw = 1.6 * k;
+    let body = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: cx - hw, top: cy - hh + 0.9 * k, right: cx + hw, bottom: cy + hh + 0.9 * k },
+        radiusX: 2.2 * k,
+        radiusY: 2.2 * k,
+    };
+    unsafe {
+        rt.DrawRoundedRectangle(&body, &b, sw, ss);
+        // Camera top viewfinder hump
+        d2d_line(rt, (cx - 2.6 * k, cy - hh + 0.9 * k), (cx - 1.6 * k, cy - hh - 1.1 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 1.6 * k, cy - hh - 1.1 * k), (cx + 1.6 * k, cy - hh - 1.1 * k), &b, sw, ss);
+        d2d_line(rt, (cx + 1.6 * k, cy - hh - 1.1 * k), (cx + 2.6 * k, cy - hh + 0.9 * k), &b, sw, ss);
+        // Lens circle
+        rt.DrawEllipse(&d2d_ellipse(cx, cy + 0.9 * k, 2.3 * k, 2.3 * k), &b, 1.5 * k, ss);
+    }
+}
+
 unsafe fn draw_region_icon(
     rt: &ID2D1HwndRenderTarget,
     cx: f32,
@@ -1859,6 +2119,75 @@ unsafe fn draw_record_icon(
     }
 }
 
+unsafe fn draw_audio_sys_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    on: bool,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let sw = 1.6 * k;
+    unsafe {
+        // Crisp rounded speaker body
+        d2d_line(rt, (cx - 6.2 * k, cy - 2.1 * k), (cx - 3.6 * k, cy - 2.1 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 3.6 * k, cy - 2.1 * k), (cx - 0.6 * k, cy - 4.8 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 0.6 * k, cy - 4.8 * k), (cx - 0.6 * k, cy + 4.8 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 0.6 * k, cy + 4.8 * k), (cx - 3.6 * k, cy + 2.1 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 3.6 * k, cy + 2.1 * k), (cx - 6.2 * k, cy + 2.1 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 6.2 * k, cy + 2.1 * k), (cx - 6.2 * k, cy - 2.1 * k), &b, sw, ss);
+        if on {
+            // Two clean acoustic waves
+            d2d_line(rt, (cx + 2.2 * k, cy - 2.6 * k), (cx + 3.2 * k, cy), &b, sw, ss);
+            d2d_line(rt, (cx + 3.2 * k, cy), (cx + 2.2 * k, cy + 2.6 * k), &b, sw, ss);
+            d2d_line(rt, (cx + 4.6 * k, cy - 4.5 * k), (cx + 6.2 * k, cy), &b, sw, ss);
+            d2d_line(rt, (cx + 6.2 * k, cy), (cx + 4.6 * k, cy + 4.5 * k), &b, sw, ss);
+        } else {
+            // Muted X
+            d2d_line(rt, (cx + 2.1 * k, cy - 2.2 * k), (cx + 6.1 * k, cy + 2.2 * k), &b, sw, ss);
+            d2d_line(rt, (cx + 6.1 * k, cy - 2.2 * k), (cx + 2.1 * k, cy + 2.2 * k), &b, sw, ss);
+        }
+    }
+}
+
+unsafe fn draw_audio_mic_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    k: f32,
+    on: bool,
+    fg: (f32, f32, f32, f32),
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
+    let sw = 1.6 * k;
+    let cap = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - 2.4 * k,
+            top: cy - 6.0 * k,
+            right: cx + 2.4 * k,
+            bottom: cy + 0.8 * k,
+        },
+        radiusX: 2.4 * k,
+        radiusY: 2.4 * k,
+    };
+    unsafe {
+        rt.DrawRoundedRectangle(&cap, &b, sw, ss);
+        // Cradle U-curve + stand
+        d2d_line(rt, (cx - 4.8 * k, cy - 0.6 * k), (cx - 4.2 * k, cy + 2.4 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 4.2 * k, cy + 2.4 * k), (cx, cy + 3.8 * k), &b, sw, ss);
+        d2d_line(rt, (cx, cy + 3.8 * k), (cx + 4.2 * k, cy + 2.4 * k), &b, sw, ss);
+        d2d_line(rt, (cx + 4.2 * k, cy + 2.4 * k), (cx + 4.8 * k, cy - 0.6 * k), &b, sw, ss);
+        d2d_line(rt, (cx, cy + 3.8 * k), (cx, cy + 6.2 * k), &b, sw, ss);
+        d2d_line(rt, (cx - 2.6 * k, cy + 6.2 * k), (cx + 2.6 * k, cy + 6.2 * k), &b, sw, ss);
+        if !on {
+            d2d_line(rt, (cx - 5.6 * k, cy - 5.6 * k), (cx + 5.6 * k, cy + 5.6 * k), &b, 1.75 * k, ss);
+        }
+    }
+}
+
 unsafe fn draw_start_dot_icon(rt: &ID2D1HwndRenderTarget, cx: f32, cy: f32, k: f32, alpha: f32) {
     if let Some(b) = make_brush(rt, 1.0, 1.0, 1.0, alpha) {
         unsafe {
@@ -1898,7 +2227,6 @@ unsafe fn draw_anno_tool_icon(
     unsafe {
         match tool {
             AnnotationTool::Arrow => {
-                // Crisp diagonal up-right arrow
                 let r = 5.8 * k;
                 d2d_line(rt, (cx - r, cy + r), (cx + r, cy - r), &b, sw, ss);
                 d2d_line(rt, (cx + r, cy - r), (cx + r - 5.2 * k, cy - r), &b, sw, ss);
@@ -1919,26 +2247,20 @@ unsafe fn draw_anno_tool_icon(
                 );
             }
             AnnotationTool::Pen => {
-                // Sleek angled pen nib + body
                 d2d_line(rt, (cx - 5.5 * k, cy + 5.5 * k), (cx + 4.5 * k, cy - 4.5 * k), &b, 2.2 * k, ss);
-                d2d_line(rt, (cx - 6.4 * k, cy + 6.4 * k), (cx - 4.4 * k, cy + 5.8 * k), &b, 1.5 * k, ss);
-                d2d_line(rt, (cx + 2.2 * k, cy - 5.2 * k), (cx + 5.2 * k, cy - 2.2 * k), &b, 1.5 * k, ss);
+                d2d_line(rt, (cx - 6.4 * k, cy + 6.4 * k), (cx - 4.2 * k, cy + 4.2 * k), &b, 1.4 * k, ss);
+                d2d_line(rt, (cx + 3.2 * k, cy - 5.8 * k), (cx + 5.8 * k, cy - 3.2 * k), &b, 2.0 * k, ss);
             }
             AnnotationTool::Text => {
-                // Crisp geometric `T`
-                let hw = 5.4 * k;
-                let hh = 6.0 * k;
-                d2d_line(rt, (cx - hw, cy - hh), (cx + hw, cy - hh), &b, 1.85 * k, ss);
-                d2d_line(rt, (cx, cy - hh), (cx, cy + hh), &b, 1.85 * k, ss);
-                d2d_line(rt, (cx - 2.5 * k, cy + hh), (cx + 2.5 * k, cy + hh), &b, 1.5 * k, ss);
+                d2d_line(rt, (cx - 5.6 * k, cy - 5.4 * k), (cx + 5.6 * k, cy - 5.4 * k), &b, 1.9 * k, ss);
+                d2d_line(rt, (cx, cy - 5.4 * k), (cx, cy + 6.0 * k), &b, 1.9 * k, ss);
+                d2d_line(rt, (cx - 2.6 * k, cy + 6.0 * k), (cx + 2.6 * k, cy + 6.0 * k), &b, 1.6 * k, ss);
             }
             AnnotationTool::Highlighter => {
-                // Chisel marker tip + highlighted underline bar
                 d2d_line(rt, (cx - 4.2 * k, cy + 2.4 * k), (cx + 4.2 * k, cy - 6.0 * k), &b, 3.0 * k, ss);
                 d2d_line(rt, (cx - 6.2 * k, cy + 6.2 * k), (cx + 5.4 * k, cy + 6.2 * k), &b, 2.1 * k, ss);
             }
             AnnotationTool::Blur => {
-                // 3×3 mosaic grid dots/squares
                 let step = 4.4 * k;
                 let hs = 1.45 * k;
                 for dy in -1..=1 {
@@ -1975,7 +2297,6 @@ unsafe fn draw_undo_redo_icon(
     let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
     let sw = 1.65 * k;
     let dir = if redo { 1.0 } else { -1.0 };
-    // Curved U-turn arrow approximated cleanly with rounded polyline
     let tip = (cx + dir * 5.2 * k, cy - 2.4 * k);
     let mid_top = (cx - dir * 1.5 * k, cy - 2.4 * k);
     let turn = (cx - dir * 5.0 * k, cy + 0.8 * k);
@@ -2007,7 +2328,6 @@ unsafe fn draw_copy_icon(
             sw,
             ss,
         );
-        // Back overlapping L-frame
         d2d_line(rt, (cx - 5.2 * k, cy + 2.6 * k), (cx - 5.2 * k, cy - 5.4 * k), &b, sw, ss);
         d2d_line(rt, (cx - 5.2 * k, cy - 5.4 * k), (cx + 2.4 * k, cy - 5.4 * k), &b, sw, ss);
     }
@@ -2024,7 +2344,6 @@ unsafe fn draw_save_icon(
     let Some(b) = make_brush(rt, fg.0, fg.1, fg.2, fg.3) else { return };
     let sw = 1.55 * k;
     unsafe {
-        // Downward download arrow into tray
         d2d_line(rt, (cx, cy - 5.6 * k), (cx, cy + 2.2 * k), &b, sw, ss);
         d2d_line(rt, (cx - 3.2 * k, cy - 0.8 * k), (cx, cy + 2.4 * k), &b, sw, ss);
         d2d_line(rt, (cx + 3.2 * k, cy - 0.8 * k), (cx, cy + 2.4 * k), &b, sw, ss);
@@ -2076,10 +2395,11 @@ thread_local! {
     static OVERLAY: RefCell<Option<Box<OverlayState>>> = const { RefCell::new(None) };
 }
 
-fn collect_monitor_windows(mon_rect: (i32, i32, i32, i32)) -> Vec<(f32, f32, f32, f32)> {
+fn collect_monitor_windows(mon_rect: (i32, i32, i32, i32)) -> Vec<(isize, (f32, f32, f32, f32))> {
     struct Ctx {
         mon: (i32, i32, i32, i32),
-        out: Vec<(f32, f32, f32, f32)>,
+        self_pid: u32,
+        out: Vec<(isize, (f32, f32, f32, f32))>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         unsafe {
@@ -2089,6 +2409,28 @@ fn collect_monitor_windows(mon_rect: (i32, i32, i32, i32)) -> Vec<(f32, f32, f32
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if ex & WS_EX_TOOLWINDOW.0 != 0 {
                 return true.into();
+            }
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == ctx.self_pid {
+                return true.into();
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "DV2ControlHost"
+                        | "TopLevelWindowForOverflowXamlIsland"
+                ) {
+                    return true.into();
+                }
             }
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
@@ -2107,19 +2449,19 @@ fn collect_monitor_windows(mon_rect: (i32, i32, i32, i32)) -> Vec<(f32, f32, f32
             {
                 return true.into();
             }
-            let ctx = &mut *(lparam.0 as *mut Ctx);
             let (ml, mt, mr, mb) = ctx.mon;
             let l = rc.left.max(ml) - ml;
             let t = rc.top.max(mt) - mt;
             let r = rc.right.min(mr) - ml;
             let b = rc.bottom.min(mb) - mt;
             if r - l >= 48 && b - t >= 48 {
-                ctx.out.push((l as f32, t as f32, r as f32, b as f32));
+                ctx.out.push((hwnd.0 as isize, (l as f32, t as f32, r as f32, b as f32)));
             }
             true.into()
         }
     }
-    let mut ctx = Ctx { mon: mon_rect, out: Vec::with_capacity(32) };
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = Ctx { mon: mon_rect, self_pid, out: Vec::with_capacity(32) };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
@@ -2146,6 +2488,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         (x, y)
     };
     match msg {
+        WM_APP_CLOSE_CAPTURE => {
+            OVERLAY.with_borrow_mut(|o| {
+                if let Some(st) = o.as_mut() {
+                    st.begin_close();
+                }
+            });
+            return LRESULT(0);
+        }
         WM_SETCURSOR => {
             let cur = OVERLAY.with_borrow(|o| {
                 let Some(st) = o.as_ref() else { return IDC_CROSS };
@@ -2155,6 +2505,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                             IDC_HAND
                         } else if st.in_top_bar(st.cursor.0, st.cursor.1) {
                             IDC_ARROW
+                        } else if st.target == CaptureTarget::Window && !st.dragging {
+                            IDC_HAND
                         } else {
                             IDC_CROSS
                         }
@@ -2194,8 +2546,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                 match st.stage {
                     Stage::Selecting => {
                         st.hover_btn = st.hit_top_bar(x, y).map(|(i, _)| i);
-                        if st.dragging {
-                            st.drag_cur = (x.clamp(0.0, st.mon_w), y.clamp(0.0, st.mon_h));
+                        if st.press_down {
+                            let cx = x.clamp(0.0, st.mon_w);
+                            let cy = y.clamp(0.0, st.mon_h);
+                            st.drag_cur = (cx, cy);
+                            if !st.drag_moved && (cx - st.drag_start.0).hypot(cy - st.drag_start.1) >= 7.0 {
+                                st.drag_moved = true;
+                                st.dragging = true;
+                                st.sel_window_hwnd = None;
+                            }
                         }
                     }
                     Stage::Annotating => {
@@ -2261,45 +2620,64 @@ unsafe extern "system" fn overlay_wnd_proc(
             let (x, y) = mouse_xy(lparam);
             OVERLAY.with_borrow_mut(|o| {
                 let Some(st) = o.as_mut() else { return };
+                if st.closing_at.is_some() {
+                    return;
+                }
                 st.cursor = (x, y);
                 match st.stage {
                     Stage::Selecting => {
                         if let Some((_, kind)) = st.hit_top_bar(x, y) {
                             match kind {
-                                TopBtnKind::Mode(m) => {
-                                    st.mode = m;
+                                TopBtnKind::Action(act) => {
+                                    st.action = act;
+                                    st.press_down = false;
                                     st.dragging = false;
+                                    st.drag_moved = false;
+                                }
+                                TopBtnKind::Target(tgt) => {
+                                    st.target = tgt;
+                                    st.press_down = false;
+                                    st.dragging = false;
+                                    st.drag_moved = false;
                                     st.sel_target = None;
+                                    st.sel_window_hwnd = None;
                                     st.sel_init = false;
                                 }
+                                TopBtnKind::ToggleSysAudio => {
+                                    st.rec_audio_system ^= true;
+                                }
+                                TopBtnKind::ToggleMicAudio => {
+                                    st.rec_audio_mic ^= true;
+                                }
                                 TopBtnKind::StartRec => {
-                                    let reg = st.sel_target;
-                                    st.start_recording(reg);
+                                    match st.target {
+                                        CaptureTarget::Full => st.start_recording(None, None),
+                                        CaptureTarget::Window => {
+                                            let reg = st.sel_target;
+                                            let wh = st.sel_window_hwnd;
+                                            st.start_recording(reg, wh);
+                                        }
+                                        CaptureTarget::Region => {
+                                            let reg = st.sel_target;
+                                            st.start_recording(reg, None);
+                                        }
+                                    }
                                 }
-                                TopBtnKind::Close => {
-                                    st.pending_result = Some(CaptureResult::Canceled);
-                                    st.done = true;
-                                }
+                                TopBtnKind::Close => st.begin_close(),
                             }
                             return;
                         }
                         if st.in_top_bar(x, y) {
                             return;
                         }
-                        match st.mode {
-                            CaptureMode::Full => st.trigger_full_shot(),
-                            CaptureMode::Window => {
-                                if let Some((l, t, r, b)) = st.window_under(x, y) {
-                                    st.enter_annotating(l, t, r, b);
-                                }
-                            }
-                            CaptureMode::Region | CaptureMode::Record => {
-                                st.dragging = true;
-                                st.drag_start = (x, y);
-                                st.drag_cur = (x, y);
-                                unsafe { SetCapture(hwnd); }
-                            }
-                        }
+                        // Always-Drag: pressing outside the top bar tracks both clicks (for Window/Full)
+                        // AND drags (for freehand Region in ANY mode)!
+                        st.press_down = true;
+                        st.drag_moved = false;
+                        st.dragging = st.target == CaptureTarget::Region;
+                        st.drag_start = (x.clamp(0.0, st.mon_w), y.clamp(0.0, st.mon_h));
+                        st.drag_cur = st.drag_start;
+                        unsafe { SetCapture(hwnd); }
                     }
                     Stage::Annotating => {
                         if let Some(hit) = st.hit_dock(x, y) {
@@ -2317,10 +2695,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     st.doc.redo();
                                 }
                                 DockHit::Action(act) => st.complete_annotating(act),
-                                DockHit::Close => {
-                                    st.pending_result = Some(CaptureResult::Canceled);
-                                    st.done = true;
-                                }
+                                DockHit::Close => st.begin_close(),
                                 DockHit::Color(idx) => st.anno_color_idx = idx,
                                 DockHit::Size(idx) => st.anno_size_idx = idx,
                             }
@@ -2373,23 +2748,52 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let Some(st) = o.as_mut() else { return };
                 match st.stage {
                     Stage::Selecting => {
-                        if !st.dragging {
+                        if !st.press_down {
                             return;
                         }
+                        st.press_down = false;
+                        let dragged = st.drag_moved;
+                        st.drag_moved = false;
                         st.dragging = false;
                         unsafe { let _ = ReleaseCapture(); }
-                        let l = st.drag_start.0.min(x.clamp(0.0, st.mon_w));
-                        let t = st.drag_start.1.min(y.clamp(0.0, st.mon_h));
-                        let r = st.drag_start.0.max(x.clamp(0.0, st.mon_w));
-                        let b = st.drag_start.1.max(y.clamp(0.0, st.mon_h));
-                        match st.mode {
-                            CaptureMode::Region if (r - l) >= 6.0 && (b - t) >= 6.0 => {
-                                st.enter_annotating(l, t, r, b);
+
+                        let cx = x.clamp(0.0, st.mon_w);
+                        let cy = y.clamp(0.0, st.mon_h);
+                        let l = st.drag_start.0.min(cx);
+                        let t = st.drag_start.1.min(cy);
+                        let r = st.drag_start.0.max(cx);
+                        let b = st.drag_start.1.max(cy);
+
+                        if dragged {
+                            // Always-Drag: releasing a dragged box captures or records that exact region!
+                            match st.action {
+                                CaptureAction::Screenshot if (r - l) >= 8.0 && (b - t) >= 8.0 => {
+                                    st.enter_annotating(l, t, r, b);
+                                }
+                                CaptureAction::Record if (r - l) >= 32.0 && (b - t) >= 32.0 => {
+                                    st.start_recording(Some((l, t, r, b)), None);
+                                }
+                                _ => {}
                             }
-                            CaptureMode::Record if (r - l) >= 32.0 && (b - t) >= 32.0 => {
-                                st.start_recording(Some((l, t, r, b)));
+                        } else {
+                            // Click without drag: execute selected target mode (Window or Fullscreen)!
+                            match (st.action, st.target) {
+                                (CaptureAction::Screenshot, CaptureTarget::Full) => st.trigger_full_shot(),
+                                (CaptureAction::Screenshot, CaptureTarget::Window) => {
+                                    if let Some((_, (wl, wt, wr, wb))) = st.window_under(cx, cy) {
+                                        st.enter_annotating(wl, wt, wr, wb);
+                                    }
+                                }
+                                (CaptureAction::Record, CaptureTarget::Full) => {
+                                    st.start_recording(None, None);
+                                }
+                                (CaptureAction::Record, CaptureTarget::Window) => {
+                                    if let Some((wh, (wl, wt, wr, wb))) = st.window_under(cx, cy) {
+                                        st.start_recording(Some((wl, wt, wr, wb)), Some(wh));
+                                    }
+                                }
+                                (_, CaptureTarget::Region) => {}
                             }
-                            _ => {}
                         }
                     }
                     Stage::Annotating => {
@@ -2414,8 +2818,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     if st.text_edit.is_some() {
                         st.text_edit = None;
                     } else {
-                        st.pending_result = Some(CaptureResult::Canceled);
-                        st.done = true;
+                        st.begin_close();
                     }
                 }
             });
@@ -2444,6 +2847,11 @@ unsafe extern "system" fn overlay_wnd_proc(
             let vk = wparam.0 as u16;
             OVERLAY.with_borrow_mut(|o| {
                 let Some(st) = o.as_mut() else { return };
+                // Pressing F11 or PrintScreen while the overlay is open ALWAYS smoothly closes it!
+                if vk == VK_F11.0 || vk == VK_SNAPSHOT.0 {
+                    st.begin_close();
+                    return;
+                }
                 if st.stage == Stage::Annotating && st.text_edit.is_some() {
                     if vk == VK_ESCAPE.0 {
                         st.text_edit = None;
@@ -2457,25 +2865,32 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return;
                 }
                 if vk == VK_ESCAPE.0 {
-                    st.pending_result = Some(CaptureResult::Canceled);
-                    st.done = true;
+                    st.begin_close();
                     return;
                 }
                 match st.stage {
                     Stage::Selecting => {
                         if vk == VK_RETURN.0 {
-                            match st.mode {
-                                CaptureMode::Full => st.trigger_full_shot(),
-                                CaptureMode::Record => {
-                                    let reg = st.sel_target;
-                                    st.start_recording(reg);
-                                }
-                                CaptureMode::Window => {
-                                    if let Some((l, t, r, b)) = st.window_under(st.cursor.0, st.cursor.1) {
+                            match (st.action, st.target) {
+                                (CaptureAction::Screenshot, CaptureTarget::Full) => st.trigger_full_shot(),
+                                (CaptureAction::Screenshot, CaptureTarget::Window) => {
+                                    if let Some((_, (l, t, r, b))) = st.window_under(st.cursor.0, st.cursor.1) {
                                         st.enter_annotating(l, t, r, b);
                                     }
                                 }
-                                CaptureMode::Region => {}
+                                (CaptureAction::Screenshot, CaptureTarget::Region) => {}
+                                (CaptureAction::Record, CaptureTarget::Full) => st.start_recording(None, None),
+                                (CaptureAction::Record, CaptureTarget::Window) => {
+                                    if let Some((wh, rect)) = st.window_under(st.cursor.0, st.cursor.1) {
+                                        st.start_recording(Some(rect), Some(wh));
+                                    } else {
+                                        st.start_recording(None, None);
+                                    }
+                                }
+                                (CaptureAction::Record, CaptureTarget::Region) => {
+                                    let reg = st.sel_target;
+                                    st.start_recording(reg, None);
+                                }
                             }
                         }
                     }
@@ -2511,24 +2926,45 @@ unsafe extern "system" fn overlay_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+struct CaptureOpenGuard;
+impl Drop for CaptureOpenGuard {
+    fn drop(&mut self) {
+        CAPTURE_HWND.store(0, Ordering::SeqCst);
+        CLOSE_REQUESTED.store(false, Ordering::SeqCst);
+        CAPTURE_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Launch Lumo's dedicated borderless fullscreen Direct2D capture & in-place annotation overlay
 /// on `mon_rect` on a worker thread, freezing the monitor frame BEFORE showing the window so
-/// launch is instant & zero-flicker.
+/// launch is instant & zero-flicker. Guarantees at most one overlay exists at a time.
 pub fn run_capture_overlay(
     initial_mode: CaptureMode,
     mon_rect: (i32, i32, i32, i32),
     include_cursor: bool,
     open_editor: bool,
     accent_rgb: (f32, f32, f32),
+    rec_opts: RecordOverlayOpts,
     on_done: impl FnOnce(CaptureResult) + Send + 'static,
 ) {
+    // Ironclad singleton guard: if an overlay is already open, smoothly close it instead of stacking!
+    if CAPTURE_OPEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        let _ = close_capture_overlay();
+        return;
+    }
+    CLOSE_REQUESTED.store(false, Ordering::SeqCst);
     crate::util::thread("capture-overlay", move || {
+        let _guard = CaptureOpenGuard;
         let result = run_capture_overlay_blocking(
             initial_mode,
             mon_rect,
             include_cursor,
             open_editor,
             accent_rgb,
+            rec_opts,
         );
         on_done(result);
     });
@@ -2540,11 +2976,15 @@ fn run_capture_overlay_blocking(
     include_cursor: bool,
     open_editor: bool,
     accent_rgb: (f32, f32, f32),
+    rec_opts: RecordOverlayOpts,
 ) -> CaptureResult {
     // 1. Freeze screen BEFORE creating/showing overlay window for zero flicker.
     let Ok(frozen) = capture_monitor(mon_rect, include_cursor) else {
         return CaptureResult::Canceled;
     };
+    if CLOSE_REQUESTED.load(Ordering::SeqCst) {
+        return CaptureResult::Canceled;
+    }
     let windows = collect_monitor_windows(mon_rect);
     let k = query_monitor_scale(mon_rect);
 
@@ -2587,10 +3027,10 @@ fn run_capture_overlay_blocking(
         }
         Some(tf)
     };
-    let Some(label_fmt) = make_fmt(13.5 * k, DWRITE_TEXT_ALIGNMENT_LEADING) else {
+    let Some(label_fmt) = make_fmt(13.0 * k, DWRITE_TEXT_ALIGNMENT_LEADING) else {
         return CaptureResult::Canceled;
     };
-    let Some(small_fmt) = make_fmt(12.5 * k, DWRITE_TEXT_ALIGNMENT_CENTER) else {
+    let Some(small_fmt) = make_fmt(12.2 * k, DWRITE_TEXT_ALIGNMENT_CENTER) else {
         return CaptureResult::Canceled;
     };
     let Some(left_small_fmt) = make_fmt(12.0 * k, DWRITE_TEXT_ALIGNMENT_LEADING) else {
@@ -2609,6 +3049,12 @@ fn run_capture_overlay_blocking(
         accent_rgb.1.clamp(0.0, 1.0),
         accent_rgb.2.clamp(0.0, 1.0),
     );
+    let (action, target) = match initial_mode {
+        CaptureMode::Region => (CaptureAction::Screenshot, CaptureTarget::Region),
+        CaptureMode::Window => (CaptureAction::Screenshot, CaptureTarget::Window),
+        CaptureMode::Full => (CaptureAction::Screenshot, CaptureTarget::Full),
+        CaptureMode::Record => (CaptureAction::Record, CaptureTarget::Region),
+    };
 
     let state = Box::new(OverlayState {
         mon_rect,
@@ -2616,26 +3062,37 @@ fn run_capture_overlay_blocking(
         mon_h,
         k,
         open_editor,
+        copy_clipboard: rec_opts.copy_clipboard,
         accent,
         frozen,
         stage: Stage::Selecting,
-        mode: initial_mode,
+        action,
+        target,
+        rec_audio_system: rec_opts.audio_system,
+        rec_audio_mic: rec_opts.audio_mic,
         windows,
         toolbar_y: SpringVal::new(-64.0 * k),
         toolbar_alpha: 0.0,
-        active_x: SpringVal::new(0.0),
-        active_w: SpringVal::new(98.0 * k),
-        active_init: false,
+        action_x: SpringVal::new(0.0),
+        action_w: SpringVal::new(78.0 * k),
+        action_init: false,
+        target_x: SpringVal::new(0.0),
+        target_w: SpringVal::new(88.0 * k),
+        target_init: false,
         hover_alpha: SpringVal::new(0.0),
         hover_last: None,
         hint_alpha: 0.0,
         veil_alpha: 0.0,
         created_at: now,
+        closing_at: None,
         last_frame: now,
+        press_down: false,
+        drag_moved: false,
         dragging: false,
         drag_start: (0.0, 0.0),
         drag_cur: (0.0, 0.0),
         sel_target: None,
+        sel_window_hwnd: None,
         sel_l: SpringVal::new(0.0),
         sel_t: SpringVal::new(0.0),
         sel_r: SpringVal::new(0.0),
@@ -2644,6 +3101,8 @@ fn run_capture_overlay_blocking(
         anno_entered: None,
         dock_lift: SpringVal::new(12.0 * k),
         dock_alpha: 0.0,
+        anno_pill_x: SpringVal::new(0.0),
+        anno_pill_init: false,
         anno_sel: (0.0, 0.0, mon_w, mon_h),
         anno_tool: AnnotationTool::Arrow,
         anno_color_idx: 0, // Red default
@@ -2701,12 +3160,13 @@ fn run_capture_overlay_blocking(
             return CaptureResult::Canceled;
         };
 
+        CAPTURE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
-        let frame_dt = Duration::from_micros(8_333); // ~120 Hz smooth spring cadence
+        let frame_dt = Duration::from_micros(8_333);
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -2717,6 +3177,9 @@ fn run_capture_overlay_blocking(
             }
             let done = OVERLAY.with_borrow_mut(|o| {
                 let Some(st) = o.as_mut() else { return true };
+                if CLOSE_REQUESTED.load(Ordering::SeqCst) {
+                    st.begin_close();
+                }
                 if !st.done {
                     st.step_and_paint(hwnd);
                 }
@@ -2725,8 +3188,11 @@ fn run_capture_overlay_blocking(
             if done {
                 break;
             }
-            std::thread::sleep(frame_dt);
+            if DwmFlush().is_err() {
+                std::thread::sleep(frame_dt);
+            }
         }
+        CAPTURE_HWND.store(0, Ordering::SeqCst);
         let _ = DestroyWindow(hwnd);
     }
 
@@ -3235,5 +3701,11 @@ mod tests {
         assert!(jpg.extension().is_some_and(|e| e == "jpg"));
         assert!(std::fs::metadata(&jpg).unwrap().len() > 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn singleton_capture_guard_starts_closed_and_close_is_noop() {
+        assert!(!is_capture_open());
+        assert!(!close_capture_overlay());
     }
 }

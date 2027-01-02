@@ -2336,8 +2336,9 @@ pub struct State {
     pub settings_panel_pick: String,
     /// Whether a backup of the user's pre-Smooth desktop wallpaper is available (`"Put it back"`).
     pub has_wallpaper_backup: bool,
-    /// Horizontal/vertical scroll offset for Settings tab rail.
+    /// Vertical scroll offset for Settings tab rail (smoothly glides toward `settings_tab_scroll_target`).
     pub settings_tab_scroll: f32,
+    pub settings_tab_scroll_target: f32,
     /// Cached last-known non-minimized desktop bounds of live windows (for native `MinimizeStart`).
     pub win_rects: HashMap<isize, Rect>,
     /// Brief cooldown after leaving a call/party so its dying process does not flash the live pill back.
@@ -2581,6 +2582,7 @@ impl State {
             settings_panel_pick: "settings".into(),
             has_wallpaper_backup: os::wallpaper::has_original_wallpaper(),
             settings_tab_scroll: 0.0,
+            settings_tab_scroll_target: 0.0,
             win_rects: HashMap::new(),
             call_cooldown: None,
             calc_expr: String::new(),

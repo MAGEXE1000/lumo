@@ -1242,6 +1242,41 @@ impl App {
             return;
         }
 
+        // 5. Inside `What::Settings(_)`, scrolling while pointing over the left navigation rail
+        //    smoothly glides the settings tabs list instead of scrolling the right-hand content pane.
+        if matches!(what, Some(What::Settings(_))) {
+            if let Some(sr) = self.screens[n].surface(slot).map(|s| s.rect) {
+                let local_x = x - sr.x;
+                let local_y = y - sr.y;
+                if (0.0..=crate::views::settings::NAV).contains(&local_x) && (0.0..=sr.h).contains(&local_y) {
+                    let max_s = crate::views::settings::nav_max_scroll(sr.h);
+                    if max_s > 0.0 {
+                        let step = -delta as f32 / 120.0 * 64.0;
+                        let base = if (self.st.settings_tab_scroll_target - self.st.settings_tab_scroll).abs() > 0.5 {
+                            self.st.settings_tab_scroll_target
+                        } else {
+                            self.st.settings_tab_scroll
+                        };
+                        let next_target = (base + step).clamp(0.0, max_s);
+                        if (next_target - self.st.settings_tab_scroll).abs() > 0.05 {
+                            self.st.settings_tab_scroll_target = next_target;
+                            // Advance first smooth step immediately for zero perceived latency, then glide at 60Hz!
+                            let diff = next_target - self.st.settings_tab_scroll;
+                            if diff.abs() <= 1.2 {
+                                self.st.settings_tab_scroll = next_target;
+                            } else {
+                                self.st.settings_tab_scroll += diff * 0.34;
+                                self.after(Tick::SettingsNavScroll, 14);
+                            }
+                            self.dirty |= topic::VIEW;
+                            self.point(n, Some((x, y)));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         let scrolled = self
             .screens[n]
             .with(&self.st, self.motion, slot, |cx, s| {
@@ -1250,11 +1285,6 @@ impl App {
             })
             .and_then(Result::ok)
             .unwrap_or(false);
-        if !scrolled && matches!(self.panel(), Some(What::Settings(_))) {
-            let step = -delta as f32 / 120.0 * 44.0;
-            self.st.settings_tab_scroll = (self.st.settings_tab_scroll + step).clamp(0.0, 420.0);
-            self.dirty |= topic::VIEW;
-        }
         // Clear stale scrolled-body hover ONCE when scrolling starts instead of churning
         // `self.hover = None; self.point(...)` at 60–120Hz on every precision-touchpad packet.
         if scrolled {

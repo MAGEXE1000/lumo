@@ -91,6 +91,8 @@ pub enum Tick {
     HomeLeave,
     /// Lightweight 16ms frame tick ONLY while Home's Timer/To-do `home_split` spring is moving (0% idle CPU).
     HomeAnim,
+    /// Lightweight 14ms frame tick ONLY while Settings left tab rail is smoothly gliding (0% idle CPU).
+    SettingsNavScroll,
     /// Live AI agent activity & usage limits poll (2s ONLY when `Island::Ai` is visible or open).
     AiStatus,
     /// Lightweight 120ms synced LRC line tracker ONLY while `What::Music` + `lyrics_open` + `playing` (0% idle CPU).
@@ -748,7 +750,7 @@ impl App {
         !matches!(self.grab, crate::input::Grab::None)
             || self.st.toast.is_some()
             || self.screens.iter().any(|s| s.is_animating())
-            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal))
+            || self.timers.iter().any(|(t, _)| matches!(t, Tick::WeatherAnim | Tick::VoiceMeters | Tick::HomeAnim | Tick::DiskReveal | Tick::SettingsNavScroll))
     }
 
     /// Repaint what changed and find out when something happens next.
@@ -1380,6 +1382,20 @@ impl App {
                     if !self.st.home_split.settled(Instant::now()) {
                         self.later(Tick::HomeAnim, 16);
                     }
+                }
+            }
+            Tick::SettingsNavScroll => {
+                if matches!(self.panel(), Some(What::Settings(_))) {
+                    let diff = self.st.settings_tab_scroll_target - self.st.settings_tab_scroll;
+                    if diff.abs() <= 0.45 {
+                        self.st.settings_tab_scroll = self.st.settings_tab_scroll_target;
+                    } else {
+                        self.st.settings_tab_scroll += diff * 0.28;
+                        self.later(Tick::SettingsNavScroll, 14);
+                    }
+                    self.dirty |= topic::VIEW;
+                } else {
+                    self.st.settings_tab_scroll_target = self.st.settings_tab_scroll;
                 }
             }
             Tick::AiStatus => {
@@ -3085,16 +3101,31 @@ impl App {
     }
 
     /// Launch Lumo's native freeze-frame screenshot / recording overlay on the active monitor.
+    /// If the capture overlay is already open, smoothly toggles it closed instead of stacking!
     pub fn start_capture(&mut self, mode: lumo_core::config::CaptureMode) {
+        // Toggle behavior: trying to open capture while it is already open closes it smoothly!
+        if os::capture::close_capture_overlay() {
+            return;
+        }
+        // Pressing Record hotkey while already recording stops the active recording cleanly.
+        if mode == lumo_core::config::CaptureMode::Record && self.native_recorder.is_some() {
+            let at = self.keyboard();
+            self.act(Act::StopRecording, at);
+            return;
+        }
         self.close_menu();
-        if matches!(self.panel(), Some(What::ShotEditor | What::DropPreview)) {
+        if self.panel() == Some(&What::ShotEditor) {
+            self.close(false);
+            return;
+        }
+        if self.panel() == Some(&What::DropPreview) {
             self.close(false);
         }
         let here = self.here();
         let Some(m) = self.screens.iter().find(|s| s.m.id == here).or_else(|| self.screens.first()).map(|s| s.m.clone()) else {
             return;
         };
-        let mon_rect = (m.x, m.y, m.w, m.h);
+        let mon_rect = (m.x, m.y, m.x + m.w, m.y + m.h);
         let include_cursor = if mode == lumo_core::config::CaptureMode::Record {
             self.st.cfg.capture.rec_include_cursor
         } else {
@@ -3103,8 +3134,13 @@ impl App {
         let open_editor = self.st.cfg.capture.shot_open_editor;
         let accent = self.st.pal.accent;
         let accent_rgb = (accent.r, accent.g, accent.b);
+        let rec_opts = os::capture::RecordOverlayOpts {
+            audio_system: self.st.cfg.capture.rec_audio_system,
+            audio_mic: self.st.cfg.capture.rec_audio_mic,
+            copy_clipboard: self.st.cfg.capture.shot_copy_clipboard,
+        };
         let link = self.link.clone();
-        os::capture::run_capture_overlay(mode, mon_rect, include_cursor, open_editor, accent_rgb, move |res| {
+        os::capture::run_capture_overlay(mode, mon_rect, include_cursor, open_editor, accent_rgb, rec_opts, move |res| {
             link.send(Msg::CaptureDone(res));
         });
     }
@@ -3201,18 +3237,27 @@ impl App {
                     }
                 }
             }
-            os::capture::CaptureResult::StartRecord { mon_rect, region } => {
+            os::capture::CaptureResult::StartRecord { mon_rect, region, target_hwnd, audio_system, audio_mic } => {
                 if self.native_recorder.is_some() {
                     return;
                 }
+                if self.st.cfg.capture.rec_audio_system != audio_system || self.st.cfg.capture.rec_audio_mic != audio_mic {
+                    self.set(|c| {
+                        c.capture.rec_audio_system = audio_system;
+                        c.capture.rec_audio_mic = audio_mic;
+                    });
+                }
                 let cfg = self.st.cfg.capture.clone();
                 let fps_target = cfg.rec_fps.fps();
-                let (rw, rh) = region.map_or((mon_rect.2.max(2) as u32, mon_rect.3.max(2) as u32), |r| (r.2.max(2) as u32, r.3.max(2) as u32));
+                let (rw, rh) = region.map_or(
+                    ((mon_rect.2 - mon_rect.0).max(2) as u32, (mon_rect.3 - mon_rect.1).max(2) as u32),
+                    |r| ((r.2 - r.0).max(2) as u32, (r.3 - r.1).max(2) as u32),
+                );
                 let (fw, fh) = cfg.rec_resolution.fit(rw, rh);
                 let res_label = format!("{fw}×{fh}");
                 let quality_label = format!("{:?}", cfg.rec_quality);
                 let link = self.link.clone();
-                match os::recorder::NativeRecorder::start(mon_rect, region, cfg, move |res| {
+                match os::recorder::NativeRecorder::start(mon_rect, region, target_hwnd, cfg, move |res| {
                     link.send(Msg::RecordDone(res));
                 }) {
                     Ok(rec) => {
@@ -4185,6 +4230,7 @@ impl App {
         self.st.home_split.set(0.50);
         self.cancel(Tick::HomeLeave);
         self.cancel(Tick::HomeAnim);
+        self.cancel(Tick::SettingsNavScroll);
         self.st.start_all_apps = false;
         self.st.start_editing = false;
         self.st.open_group = None;
@@ -4955,6 +5001,10 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
+        } else if was.capture.replace_win_shift_s != now.capture.replace_win_shift_s
+            || was.capture.shortcut_record != now.capture.shortcut_record
+        {
+            self.take_keys();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
