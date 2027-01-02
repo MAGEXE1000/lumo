@@ -1187,6 +1187,14 @@ pub enum Act {
     ChangelogDismiss,
     /// Navigate back inside the same owning island (`st.panel_back` stack) or close if empty.
     PanelBack,
+    /// Open File Shelf and start Phone Drop (Android ↔ PC Wi-Fi AirDrop) if not already running.
+    OpenDrop,
+    /// Toggle the local Wi-Fi Phone Drop server on/off inside `What::Shelf`.
+    DropToggle,
+    /// Copy the active Phone Drop URL to the clipboard.
+    DropCopyUrl,
+    /// Open `%USERPROFILE%\Downloads\Lumo Drop` in Explorer.
+    DropOpenFolder,
     /// Open the native Coda Voice Mixer (`What::Voice`) in-place on the current island (or Pill/Activity).
     OpenVoice,
     /// Start or stop the lazy-allocated Coda Voice Mixer audio engine.
@@ -1843,6 +1851,21 @@ pub enum UndoKind {
     VoicePreset(lumo_core::config::VoicePreset),
 }
 
+/// Live state for local Wi-Fi Phone Drop (Android ↔ PC AirDrop).
+#[derive(Clone, Debug, Default)]
+pub struct DropState {
+    pub active: bool,
+    pub url: String,
+    #[allow(dead_code)]
+    pub pin: String,
+    pub lan_ip: String,
+    pub port: u16,
+    pub incoming: Option<(String, u64, u64)>,
+    pub received_count: usize,
+    pub error: Option<String>,
+    pub qr: Option<lumo_core::qr::QrCode>,
+}
+
 /// Active 4.5-second delete Undo state shown on `Pill::Undo` and triggered via `Ctrl+Z`.
 #[derive(Clone, Debug)]
 pub struct UndoToast {
@@ -2072,6 +2095,10 @@ pub struct State {
     pub shelf_busy: Option<String>,
     /// Brief emerald result pill inside `What::Shelf` (e.g. `"Saved 68% · 412 KB"`, auto-clears after 3.5s).
     pub shelf_result: Option<(String, Instant)>,
+    /// Local Wi-Fi Phone Drop (Android ↔ PC AirDrop) UI state.
+    pub drop: DropState,
+    /// Monotonic counter incremented when a file or text arrives over Phone Drop to fire the 3-ring GPU shockwave.
+    pub drop_shockwave_seq: u64,
     /// Live browser downloads and Explorer file copies (`TransferWatcher` — 0% idle CPU).
     pub transfers: Vec<os::downloads::LiveTransfer>,
     /// Recently completed transfer shown on the center pill for 6 seconds with Open/Reveal actions.
@@ -2362,6 +2389,8 @@ impl State {
             shelf_icons: RefCell::new(HashMap::new()),
             shelf_busy: None,
             shelf_result: None,
+            drop: DropState::default(),
+            drop_shockwave_seq: 0,
             transfers: Vec::new(),
             completed_transfer: None,
             bt_batteries: Vec::new(),
@@ -2496,6 +2525,35 @@ impl State {
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     /// Marks LRU access time so active Start/Spaces grids are NEVER evicted mid-scroll.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
+        if let Some(idx_s) = key.strip_prefix("tray:") {
+            if let Some(Some(bmp)) = self.icons.borrow().get(key) {
+                let t = self.icon_tick.get().wrapping_add(1);
+                self.icon_tick.set(t);
+                self.icon_lru.borrow_mut().insert(key.to_string(), t);
+                return Some(bmp.clone());
+            }
+            // Self-heal synchronously from live tray snapshots or owning exe so tray icons
+            // can never get stuck as `None` (no `'T'` placeholder!).
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                if let Some(t) = self.tray.get(idx) {
+                    if let Some(p) = &t.image {
+                        let bmp = Bitmap::new(p.w, p.h, p.bgra.clone());
+                        let tick = self.icon_tick.get().wrapping_add(1);
+                        self.icon_tick.set(tick);
+                        self.icon_lru.borrow_mut().insert(key.to_string(), tick);
+                        self.icons.borrow_mut().insert(key.to_string(), Some(bmp.clone()));
+                        return Some(bmp);
+                    }
+                }
+                if let Some(exe) = self.background.iter().find(|b| b.tray_index == idx).map(|b| b.exe.clone()).filter(|e| !e.is_empty()) {
+                    if let Some(bmp) = self.icon(&exe) {
+                        self.icons.borrow_mut().insert(key.to_string(), Some(bmp.clone()));
+                        return Some(bmp);
+                    }
+                }
+            }
+            return None;
+        }
         if let Some(cached) = self.icons.borrow().get(key) {
             let t = self.icon_tick.get().wrapping_add(1);
             self.icon_tick.set(t);
@@ -2776,10 +2834,43 @@ impl State {
         id.to_string()
     }
     pub fn app_name(&self, id: &str) -> String {
+        if let Some(idx_s) = id.strip_prefix("tray:") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                if let Some(bg) = self.background.iter().find(|b| b.tray_index == idx) {
+                    if !bg.name.trim().is_empty() {
+                        return bg.name.clone();
+                    }
+                }
+                if let Some(t) = self.tray.get(idx) {
+                    let first = t.tip.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                    let clean = first.split(" - ").next().unwrap_or(first).trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+            return "App".to_string();
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
-        self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
+        if let Some(n) = self.names.get(id) {
+            return n.clone();
+        }
+        for prefix in [
+            crate::icons::FACE,
+            "preview:",
+            crate::icons::BIG,
+            crate::icons::BRAND,
+            crate::icons::MAIL_BRAND,
+            "wall:",
+            crate::icons::WALL_PRESET,
+        ] {
+            if let Some(rest) = id.strip_prefix(prefix) {
+                return os::util::file_stem(rest);
+            }
+        }
+        os::util::file_stem(id)
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
@@ -3078,7 +3169,7 @@ impl State {
             Pill::Transfer
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if !self.shelf.is_empty() {
+        } else if !self.shelf.is_empty() || self.drop.incoming.is_some() {
             Pill::Shelf
         } else if matches!(self.update.stage, Stage::Fetching(_) | Stage::Ready) || (self.update.newer().is_some() && !self.update_dismissed) {
             Pill::Update
@@ -3641,5 +3732,32 @@ mod tests {
         assert_eq!(st.mail.visible_messages().len(), 2);
         st.mail.active_account = Some("work@example.com".into());
         assert_eq!(st.mail.visible_messages().iter().map(|m| m.uid).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn tray_icon_self_heals_and_app_name_never_leaks_prefix() {
+        let mut st = State::new(
+            Config::default(),
+            os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None },
+        );
+        let px = os::image::Pixels { w: 16, h: 16, bgra: vec![200; 16 * 16 * 4] };
+        let mut icon = os::tray::Icon::default();
+        icon.tip = "Yapfast - Connected\nOnline".into();
+        icon.image = Some(std::sync::Arc::new(px));
+        st.tray = vec![icon];
+
+        // Even if the icon cache was completely wiped or poisoned with None, `st.icon("tray:0")` self-heals
+        // and NEVER pushes `"tray:0"` into `wanted`.
+        st.icons.borrow_mut().insert("tray:0".into(), None);
+        assert!(st.icon("tray:0").is_some(), "tray:0 should self-heal from live tray image");
+        assert!(st.wanted.borrow().is_empty(), "tray:0 must never be queued for icons::load");
+
+        st.icons.borrow_mut().clear();
+        assert!(st.icon("tray:0").is_some(), "tray:0 should self-heal after full cache clear");
+
+        // Fallback names never leak internal prefixes like `"tray:"` (`'T'`).
+        assert_eq!(st.app_name("tray:0"), "Yapfast");
+        assert_eq!(st.app_name("tray:99"), "App");
+        assert_eq!(st.app_name("brand:claude"), "claude");
     }
 }

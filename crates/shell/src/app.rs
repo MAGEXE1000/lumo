@@ -332,6 +332,8 @@ pub struct App {
     pub(crate) clip_delete_guard: crate::clips::ClipDeleteGuard,
     /// Event-driven browser download & Explorer copy watcher (`0%` idle CPU; `None` when disabled).
     transfer_watcher: Option<os::downloads::TransferWatcher>,
+    /// On-demand local Wi-Fi Phone Drop server (`0%` idle CPU/RAM when off).
+    pub(crate) drop_server: Option<os::airdrop::DropServer>,
     /// Shared Bluetooth battery tracker for Connect / LowBattery alerts.
     bt_tracker: std::sync::Arc<std::sync::Mutex<os::bt_battery::BtBatteryTracker>>,
     /// Active DirectComposition GPU Live Wallpaper host `(child_hwnd, LiveWallpaper)` (`< 2.5 MB` RAM, 0% CPU).
@@ -551,6 +553,7 @@ impl App {
             note_tombstones: NoteTombstones::default(),
             clip_delete_guard: crate::clips::ClipDeleteGuard::default(),
             transfer_watcher: None,
+            drop_server: None,
             bt_tracker: std::sync::Arc::new(std::sync::Mutex::new(os::bt_battery::BtBatteryTracker::new())),
             live_wall: None,
             quit: false,
@@ -608,7 +611,15 @@ impl App {
         let now = Instant::now();
         a.at(Tick::Minute, now);
         a.at(Tick::Look, now);
-        if a.st.cfg.weather.town.is_some()
+        if let Some((town, cw)) = os::weather::load_cached(a.st.cfg.weather.town.as_ref()) {
+            if a.st.cfg.weather.town.is_none() {
+                a.st.cfg.weather.town = Some(town);
+            }
+            a.st.weather = Some(cw.full.clone());
+            a.st.current_weather = Some(cw);
+        }
+        if a.st.cfg.home.weather
+            || a.st.cfg.weather.town.is_some()
             || matches!(a.st.cfg.bar.idle, lumo_core::config::PillIdle::Weather | lumo_core::config::PillIdle::DateWeather)
         {
             a.at(Tick::Weather, now);
@@ -731,6 +742,70 @@ impl App {
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
 
+    pub(crate) fn sync_drop_shelf(&self) {
+        let Some(ref srv) = self.drop_server else { return };
+        let files = self
+            .st
+            .shelf
+            .iter()
+            .filter_map(|it| {
+                let p = it.path.as_ref()?;
+                if it.is_dir || !p.is_file() {
+                    return None;
+                }
+                Some(os::airdrop::SharedFile {
+                    id: it.id,
+                    name: it.name.clone(),
+                    path: p.clone(),
+                    size: it.size,
+                })
+            })
+            .collect();
+        srv.sync_shelf(files);
+    }
+
+    pub(crate) fn start_drop(&mut self) {
+        if self.drop_server.is_some() {
+            return;
+        }
+        let link = self.link.clone();
+        let cb: std::sync::Arc<dyn Fn(os::airdrop::DropEvent) + Send + Sync> =
+            std::sync::Arc::new(move |ev| link.send(Msg::Drop(ev)));
+        match os::airdrop::DropServer::start(cb) {
+            Ok(srv) => {
+                let qr = lumo_core::qr::QrCode::encode(srv.url.as_bytes());
+                self.st.drop.active = true;
+                self.st.drop.url = srv.url.clone();
+                self.st.drop.pin = srv.pin.clone();
+                self.st.drop.lan_ip = srv.lan_ip.clone();
+                self.st.drop.port = srv.port;
+                self.st.drop.error = None;
+                self.st.drop.incoming = None;
+                self.st.drop.qr = qr;
+                self.drop_server = Some(srv);
+                self.sync_drop_shelf();
+            }
+            Err(e) => {
+                self.st.drop.active = false;
+                self.st.drop.error = Some(e);
+            }
+        }
+        self.dirty |= topic::VIEW | topic::PILL;
+    }
+
+    pub(crate) fn toggle_drop(&mut self) {
+        if let Some(mut srv) = self.drop_server.take() {
+            srv.stop();
+            self.st.drop.active = false;
+            self.st.drop.incoming = None;
+            self.st.drop.error = None;
+            self.st.drop.qr = None;
+            self.dirty |= topic::VIEW | topic::PILL;
+        } else {
+            self.start_drop();
+        }
+    }
+
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
         let mut painted = false;
@@ -783,6 +858,9 @@ impl App {
             self.thin_out();
         }
         for k in wanted {
+            if k.starts_with("tray:") {
+                continue;
+            }
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
                 let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
@@ -1843,7 +1921,9 @@ impl App {
                     let mut lru = st.icon_lru.borrow_mut();
                     let mut cols = st.icon_colors.borrow_mut();
                     if icons.len() >= limit {
-                        let protected: std::collections::HashSet<String> = st.tasks.iter().map(|t| t.id.clone()).collect();
+                        let mut protected: std::collections::HashSet<String> = st.tasks.iter().map(|t| t.id.clone()).collect();
+                        protected.extend(st.taskbar_pins.iter().cloned());
+                        protected.extend(st.cfg.bar.icons.values().cloned());
                         let mut victims: Vec<(u64, String)> = icons
                             .iter()
                             .filter(|(key, val)| {
@@ -1985,8 +2065,11 @@ impl App {
                     }
                     self.dirty |= topic::WEATHER | topic::PILL | topic::VIEW;
                 }
-                // Perhaps there is no network yet.
-                None => self.later(Tick::Weather, 60_000),
+                // Retry swiftly (8s) when no cached weather is shown yet; otherwise every 60s.
+                None => {
+                    let wait = if st.current_weather.is_none() { 8_000 } else { 60_000 };
+                    self.later(Tick::Weather, wait);
+                }
             },
             Msg::Towns(v) => {
                 st.towns = v;
@@ -2401,6 +2484,35 @@ impl App {
                 Err(e) => self.say(tr("That did not work"), &e),
             },
             Msg::BundleImported(None) => {}
+            Msg::Drop(ev) => match ev {
+                os::airdrop::DropEvent::Incoming { name, done, total } => {
+                    self.st.drop.incoming = Some((name, done, total));
+                    self.dirty |= topic::VIEW | topic::PILL;
+                }
+                os::airdrop::DropEvent::Received { path, name, .. } => {
+                    self.st.drop.incoming = None;
+                    self.st.drop.received_count += 1;
+                    self.st.shelf_add_paths(vec![path], Instant::now());
+                    self.sync_drop_shelf();
+                    self.st.shelf_result = Some((
+                        format!("{} {name}", tr("Received")),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
+                    self.revealed = Some(self.st.main);
+                    self.dirty |= topic::VIEW | topic::PILL;
+                }
+                os::airdrop::DropEvent::TextReceived(text) => {
+                    let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text));
+                    self.st.shelf_result = Some((
+                        tr("Text copied from phone").into(),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                    self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
+                    self.revealed = Some(self.st.main);
+                    self.dirty |= topic::VIEW | topic::PILL;
+                }
+            },
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
@@ -3592,16 +3704,26 @@ impl App {
             self.st.tasks_mgr.snapshot = None;
             self.st.tasks_mgr.ctx_menu = None;
             self.st.drafts.remove(&Field::TasksSearch);
-            // Evict transient task-process icons so RAM drops immediately back under baseline!
-            let keep: HashSet<String> = self
+            // Evict transient task-process icons so RAM drops immediately back under baseline
+            // while preserving tray icons, pinned apps, custom icon overrides, and live activity icons!
+            let mut keep: HashSet<String> = self
                 .st
                 .tasks
                 .iter()
                 .map(|t| t.id.clone())
                 .chain(self.st.apps.iter().map(|a| a.id.clone()))
+                .chain(self.st.taskbar_pins.iter().cloned())
+                .chain(self.st.cfg.bar.icons.values().cloned())
                 .collect();
+            if let Some(c) = &self.st.live_call {
+                keep.insert(c.activity.icon_key.clone());
+            }
+            if let Some(r) = &self.st.live_recording {
+                keep.insert(r.activity.icon_key.clone());
+            }
             self.st.icons.borrow_mut().retain(|k, _| {
-                keep.contains(k)
+                k.starts_with("tray:")
+                    || keep.contains(k)
                     || k.starts_with(crate::icons::MAIL_BRAND)
                     || k.starts_with(crate::icons::BRAND)
                     || k.starts_with(crate::icons::WALL_PRESET)
@@ -3959,8 +4081,25 @@ impl App {
                         .filter(|p| p.w >= 48 && p.h >= 48)
                         .map(|p| Bitmap::new(p.w, p.h, p.bgra.clone()))
                         .or_else(|| tray::crisp_icon(t, px).map(|p| Bitmap::new(p.w, p.h, p.bgra)))
-                        .or_else(|| t.image.as_ref().map(|p| Bitmap::new(p.w, p.h, p.bgra.clone())));
-                    icons.insert(format!("tray:{i}"), b);
+                        .or_else(|| t.image.as_ref().map(|p| Bitmap::new(p.w, p.h, p.bgra.clone())))
+                        .or_else(|| {
+                            tray::owner_exe(t).and_then(|exe| {
+                                os::apps::icon_for_app(&exe, px)
+                                    .map(|p| Bitmap::new(p.w, p.h, p.bgra))
+                                    .or_else(|| {
+                                        let stem = os::apps::exe_stem(&exe);
+                                        self.st
+                                            .apps
+                                            .iter()
+                                            .find(|a| !stem.is_empty() && os::apps::exe_stem(&a.target) == stem)
+                                            .and_then(|a| icons.get(&a.id).and_then(|o| o.clone()))
+                                    })
+                            })
+                        })
+                        .or_else(|| wins::icon(t.hwnd).map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                    if let Some(bmp) = b {
+                        icons.insert(format!("tray:{i}"), Some(bmp));
+                    }
                 }
                 drop(icons);
                 self.st.tray = v;

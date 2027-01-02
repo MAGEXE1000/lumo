@@ -58,15 +58,13 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
         return image::load(key, 96).ok();
     }
     let px = SIZE.load(Relaxed).max(64);
-    // Prefer crisp direct executable/UWP/shortcut icon extraction; fall back to window HICON only
-    // when the binary/package itself has no embedded icon.
+    // Prefer crisp direct executable/UWP/shortcut icon extraction; fall back to window HICON
+    // whenever the binary/package itself has no embedded icon.
     if let Some(p) = apps::icon_for_app(key, px) {
         return Some(p);
     }
-    if ext == "exe" && key.contains(":\\") {
-        if let Some(p) = window.and_then(wins::icon) {
-            return Some(p);
-        }
+    if let Some(p) = window.and_then(wins::icon) {
+        return Some(p);
     }
     apps::sender_icon(key)
 }

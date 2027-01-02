@@ -149,6 +149,8 @@ pub enum Msg {
     BundleExported(Result<PathBuf, String>),
     /// Result of importing a `.lumo` setup bundle via OpenFileDialog (`None` = user cancelled).
     BundleImported(Option<Result<Box<lumo_core::config::Config>, String>>),
+    /// Real-time local Wi-Fi Phone Drop event (`Incoming`, `Received`, `TextReceived`).
+    Drop(os::airdrop::DropEvent),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),

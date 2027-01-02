@@ -53,7 +53,7 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         // SAFETY: the host pointer lies inside wide, which outlives this block.
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
-        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION")));
+        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION"), " (https://github.com/MAGEXE1000/lumo)"));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
         // No compression: with it, reading fails on some machines, and the documents are small.
@@ -97,7 +97,7 @@ pub fn post_form(url: &str, body: &str) -> Result<u32> {
         let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
-        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION")));
+        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION"), " (https://github.com/MAGEXE1000/lumo)"));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
@@ -172,7 +172,7 @@ pub fn request_https(
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
         let verb = HSTRING::from(method);
-        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION")));
+        let agent = HSTRING::from(concat!("Lumo/", env!("CARGO_PKG_VERSION"), " (https://github.com/MAGEXE1000/lumo)"));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 6000, 6000, 8000, 15000)?;
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;

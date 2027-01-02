@@ -119,6 +119,72 @@ fn geo_cache_path() -> PathBuf {
     crate::util::data_dir().join("weather-geo.txt")
 }
 
+fn weather_cache_path() -> PathBuf {
+    crate::util::data_dir().join("weather-cache.json")
+}
+
+/// Persisted weather snapshot so startup displays live weather in 0 ms even before the network answers.
+fn save_cached(town: &Town, cur: &CurrentWeather) {
+    let payload = serde_json::json!({
+        "ts": crate::util::now(),
+        "town": town,
+        "full": cur.full,
+    });
+    let path = weather_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Load the cached weather snapshot if it is <= 24 hours old and matches `town` (within 0.15°).
+pub fn load_cached(town: Option<&Town>) -> Option<(Town, CurrentWeather)> {
+    let raw = std::fs::read_to_string(weather_cache_path()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ts = v.get("ts")?.as_i64()?;
+    if crate::util::now().saturating_sub(ts) > 24 * 3600 {
+        return None;
+    }
+    let cached_town: Town = serde_json::from_value(v.get("town")?.clone()).ok()?;
+    if let Some(want) = town {
+        if (cached_town.lat - want.lat).abs() > 0.15 || (cached_town.lon - want.lon).abs() > 0.15 {
+            return None;
+        }
+    }
+    let full: Weather = serde_json::from_value(v.get("full")?.clone()).ok()?;
+    let cur = CurrentWeather {
+        town: town.map_or_else(|| cached_town.name.clone(), |t| t.name.clone()),
+        temp_c: full.temp,
+        feels_c: full.feels,
+        sky: full.sky,
+        day: full.day,
+        condition: condition_label(full.sky),
+        full,
+    };
+    Some((town.cloned().unwrap_or(cached_town), cur))
+}
+
+/// MET Norway fallback URL (`locationforecast/2.0/compact`, zero API key).
+pub fn met_no_url(lat: f64, lon: f64) -> String {
+    format!("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4}&lon={lon:.4}")
+}
+
+fn fetch_met_no(town: &Town) -> Option<CurrentWeather> {
+    let json = crate::web::get(&met_no_url(town.lat, town.lon)).ok()?;
+    let full = feeds::weather_met_no(&json)?;
+    Some(CurrentWeather {
+        town: town.name.clone(),
+        temp_c: full.temp,
+        feels_c: full.feels,
+        sky: full.sky,
+        day: full.day,
+        condition: condition_label(full.sky),
+        full,
+    })
+}
+
 fn read_cached_town() -> Option<Town> {
     let raw = std::fs::read_to_string(geo_cache_path()).ok()?;
     let mut parts = raw.lines();
@@ -166,18 +232,24 @@ pub fn detect_town() -> Option<Town> {
 }
 
 /// Fetch live weather for `town` synchronously (call on a worker thread).
+/// Uses Open-Meteo first, falls back to MET Norway automatically on HTTP/timeout errors,
+/// and persists successful snapshots to `weather-cache.json` for 0 ms startup hydration.
 pub fn fetch(town: &Town) -> Option<CurrentWeather> {
-    let json = crate::web::get(&forecast_url(town.lat, town.lon)).ok()?;
-    let full = feeds::weather(&json)?;
-    Some(CurrentWeather {
-        town: town.name.clone(),
-        temp_c: full.temp,
-        feels_c: full.feels,
-        sky: full.sky,
-        day: full.day,
-        condition: condition_label(full.sky),
-        full,
-    })
+    let cur = crate::web::get(&forecast_url(town.lat, town.lon))
+        .ok()
+        .and_then(|json| feeds::weather(&json))
+        .map(|full| CurrentWeather {
+            town: town.name.clone(),
+            temp_c: full.temp,
+            feels_c: full.feels,
+            sky: full.sky,
+            day: full.day,
+            condition: condition_label(full.sky),
+            full,
+        })
+        .or_else(|| fetch_met_no(town))?;
+    save_cached(town, &cur);
+    Some(cur)
 }
 
 /// Fetch live weather for `town`, or auto-detect the local city via `detect_town()` when `None`.

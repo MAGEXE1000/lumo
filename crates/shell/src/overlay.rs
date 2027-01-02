@@ -8,7 +8,7 @@ use crate::views;
 use crate::win;
 use lumo_compose::parts::{Frame, Lens};
 use lumo_compose::play::{self, Away, Carrier, Held};
-use lumo_compose::{Backdrop, Bitmap, ClipDrop, ClipDropKind, Gfx, GlassStyle, Layer, Shape, SoftPulse, Thumb, Thumbs, WindowMorph};
+use lumo_compose::{Backdrop, Bitmap, ClipDrop, ClipDropKind, DropShockwave, Gfx, GlassStyle, Layer, Shape, SoftPulse, Thumb, Thumbs, WindowMorph};
 use lumo_core::config::{Edge, Island};
 use lumo_core::{rect, Rect};
 use lumo_motion::Motion;
@@ -81,7 +81,8 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
         What::Music => Some(if st.activity_pill() == Some(ActivityPill::Media) { Island::Activity } else { Island::Pill }),
         What::Notifications => Some(if has(Island::Clock) { Island::Clock } else { Island::Pill }),
         What::Mail => Some(if st.mail_owner == Island::Clock && has(Island::Clock) { Island::Clock } else { Island::Pill }),
-        What::Quick(_) | What::Background | What::Weather => Some(Island::Status),
+        What::Quick(_) | What::Background => Some(Island::Status),
+        What::Weather => Some(if has(Island::Pill) { Island::Pill } else { Island::Status }),
         What::Widget(Island::Apps) => None,
         What::Widget(i) => Some(if has(*i) { *i } else { Island::Pill }),
         _ => None,
@@ -202,6 +203,8 @@ pub struct Overlay {
     toast: Option<Surface>,
     toast_pulse: Option<SoftPulse>,
     last_toast_seq: u64,
+    drop_shockwave: Option<DropShockwave>,
+    last_drop_seq: u64,
     menu: Option<Surface>,
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
@@ -259,6 +262,10 @@ impl Overlay {
         if let Some(ref pulse) = toast_pulse {
             let _ = panels.Children().and_then(|ch| ch.InsertAtBottom(&pulse.visual));
         }
+        let drop_shockwave = DropShockwave::new(gfx).ok();
+        if let Some(ref sw) = drop_shockwave {
+            let _ = panels.Children().and_then(|ch| ch.InsertAtTop(&sw.visual));
+        }
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -287,6 +294,8 @@ impl Overlay {
             toast: None,
             toast_pulse,
             last_toast_seq: 0,
+            drop_shockwave,
+            last_drop_seq: 0,
             menu: None,
             tip: None,
             cargo: None,
@@ -956,6 +965,29 @@ impl Overlay {
                 }
             }
             (None, false) => {}
+        }
+        // Phone Drop 3-ring GPU shockwave + luminous card bloom when a file or text arrives!
+        if st.drop_shockwave_seq != self.last_drop_seq {
+            self.last_drop_seq = st.drop_shockwave_seq;
+            let shelf_bar = self.bar.iter().find(|(_, s)| s.what == What::Shelf).map(|(_, s)| (s.rect, What::Shelf, &s.glass));
+            let shelf_pop = self.pop.as_ref().filter(|s| s.what == What::Shelf).map(|s| (s.rect, What::Shelf, &s.glass));
+            let pill_bar = (self.m.id == st.main)
+                .then(|| self.bar.iter().find(|(i, _)| *i == Island::Pill).map(|(_, s)| (s.rect, s.what.clone(), &s.glass)))
+                .flatten();
+            if let Some((target_r, what, glass)) = shelf_bar.or(shelf_pop).or(pill_bar) {
+                if let Some(ref sw) = self.drop_shockwave {
+                    let rad = views::radius(st, &what, target_r.h) * self.scale;
+                    let _ = sw.trigger(&self.gfx, px(target_r, self.scale), rad, self.scale, st.pal.accent, motion.reduced);
+                    let _ = glass.otp_pop(motion.notify());
+                }
+            }
+        }
+        // Keep the shockwave visual above newly inserted panels.
+        if let Some(ref sw) = self.drop_shockwave {
+            if let Ok(ch) = self.panels.Children() {
+                let _ = ch.Remove(&sw.visual);
+                let _ = ch.InsertAtTop(&sw.visual);
+            }
         }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {

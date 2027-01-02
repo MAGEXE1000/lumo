@@ -52,7 +52,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if st.active_live().is_some() {
         y += 62.0 + 12.0;
     }
-    let show_wx_card = h.weather && (st.current_weather.is_some() || st.weather.is_some());
+    let show_wx_card = h.weather;
     if show_wx_card {
         y += 82.0 + 12.0;
     }
@@ -160,7 +160,7 @@ pub fn draw(ui: &mut Ui) {
     let long_s = capital(&long_date(today));
     let short_s = format!("{} {} {}", weekday_short(today.weekday()).trim_end_matches('.'), lumo_core::i18n::month_short(today.m), today.d);
     let base_date = if ui.p.measure(&long_s, 11.8, 500) <= top_row.w - 2.0 { long_s } else { short_s };
-    let wx_card_shown = h.weather && (st.current_weather.is_some() || st.weather.is_some());
+    let wx_card_shown = h.weather;
     let wx_temp = (!wx_card_shown && !bar_shows_weather(st)).then(|| {
         st.current_weather
             .as_ref()
@@ -300,7 +300,7 @@ pub fn draw(ui: &mut Ui) {
 
 fn weather_strip(ui: &mut Ui, r: Rect) {
     let st = ui.st;
-    let (town, temp_c, feels_c, wind_k, sky, day) = if let Some(w) = &st.weather {
+    let (town, temp_c, feels_c, wind_k, sky, day, loading) = if let Some(w) = &st.weather {
         let tn = st
             .cfg
             .weather
@@ -309,11 +309,12 @@ fn weather_strip(ui: &mut Ui, r: Rect) {
             .map(|t| t.name.as_str())
             .or_else(|| st.current_weather.as_ref().map(|cw| cw.town.as_str()))
             .unwrap_or("Local");
-        (tn, w.temp, w.feels, w.wind, w.sky, w.day)
+        (tn, w.temp, w.feels, w.wind, w.sky, w.day, false)
     } else if let Some(cw) = &st.current_weather {
-        (cw.town.as_str(), cw.temp_c, cw.feels_c, cw.full.wind, cw.sky, cw.day)
+        (cw.town.as_str(), cw.temp_c, cw.feels_c, cw.full.wind, cw.sky, cw.day, false)
     } else {
-        return;
+        let tn = st.cfg.weather.town.as_ref().map(|t| t.name.as_str()).unwrap_or("Local");
+        (tn, 0.0, 0.0, 0.0, lumo_core::feeds::Sky::Partly, true, true)
     };
     let rad = ui.c.card_radius.max(18.0);
     let dark = (ui.c.text.r + ui.c.text.g + ui.c.text.b) > 1.5;
@@ -325,6 +326,13 @@ fn weather_strip(ui: &mut Ui, r: Rect) {
     let art_r = inner.cut_right(78.0).center(74.0, 58.0);
     super::widgets::draw_weather_art_themed(ui.p, art_r, sky, day, 0.0, dark);
     inner.cut_right(6.0);
+
+    if loading {
+        ui.enter_text_line("home:wx:title", tr("Weather"), rect(inner.x, inner.y + 8.0, inner.w, 22.0), 15.0, 700, ui.c.text, Align::Left, 1);
+        ui.enter_text_line("home:wx:sub", tr("Loading forecast…"), rect(inner.x, inner.y + 32.0, inner.w, 18.0), 11.8, 500, ui.c.dim, Align::Left, 2);
+        ui.spot(r, tr("Weather"), rad, Act::Open(What::Weather)).tip = Some(tr("Weather").into());
+        return;
+    }
 
     let temp = super::bar::degrees(st, temp_c);
     let tw = ui.p.measure(&temp, 30.0, 800).ceil() + 10.0;

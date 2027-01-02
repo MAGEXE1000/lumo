@@ -1037,21 +1037,45 @@ fn sync_sprites(
         map.insert(s.key.clone(), live);
     }
     let out = cx.motion.popover();
+    let mut expanded_groups: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut collapsed_stacks: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for live in map.values() {
+        if let Drawn::NotifyCard { group_key, count, stack_order, .. } = &live.sprite.draw {
+            if stack_order.is_some() {
+                expanded_groups.insert(group_key.as_str());
+            } else if *count > 1 {
+                collapsed_stacks.insert(group_key.as_str());
+            }
+        }
+    }
     let mut notify_dust_items: Vec<(u16, Live)> = Vec::new();
     let mut vanish_items: Vec<(u16, Live)> = Vec::new();
     let mut collapse_items: Vec<(usize, Live)> = Vec::new();
     for (_, l) in old {
-        match l.sprite.draw {
-            Drawn::NotifyCard { stack_order: Some(idx), .. } => {
-                collapse_items.push((idx, l));
-                continue;
-            }
-            Drawn::NotifyCard { vanish_order, stack_order: None, .. } => {
-                notify_dust_items.push((vanish_order, l));
+        match &l.sprite.draw {
+            Drawn::NotifyCard { group_key, vanish_order, stack_order, .. } => {
+                match classify_notify_card_exit(group_key, *stack_order, &expanded_groups, &collapsed_stacks) {
+                    NotifyExit::ExpandFade => {
+                        // Expanding a collapsed stack: fade the old stack cover swiftly with zero pixel dust
+                        // so the child cards cascade out cleanly via `play::stack_deploy`.
+                        if let Some(pic) = &l.pic {
+                            let quick = Duration::from_millis(65);
+                            let v: Visual = pic.holder.cast()?;
+                            fade(&v, None, 0.0, quick, Duration::ZERO)?;
+                            gone.push((l.host, v, Instant::now() + quick));
+                        }
+                    }
+                    NotifyExit::Collapse(idx) => {
+                        collapse_items.push((idx, l));
+                    }
+                    NotifyExit::Vanish => {
+                        notify_dust_items.push((*vanish_order, l));
+                    }
+                }
                 continue;
             }
             Drawn::ClipCard { vanish_order, .. } => {
-                vanish_items.push((vanish_order, l));
+                vanish_items.push((*vanish_order, l));
                 continue;
             }
             _ => {}
@@ -1147,6 +1171,26 @@ fn sync_sprites(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotifyExit {
+    ExpandFade,
+    Collapse(usize),
+    Vanish,
+}
+
+fn classify_notify_card_exit(
+    group_key: &str,
+    stack_order: Option<usize>,
+    expanded_groups: &std::collections::HashSet<&str>,
+    collapsed_stacks: &std::collections::HashSet<&str>,
+) -> NotifyExit {
+    match stack_order {
+        None if expanded_groups.contains(group_key) => NotifyExit::ExpandFade,
+        Some(idx) if collapsed_stacks.contains(group_key) => NotifyExit::Collapse(idx),
+        _ => NotifyExit::Vanish,
+    }
 }
 
 /// What can happen to a picture.
@@ -2609,5 +2653,38 @@ mod tests {
         // Hit directly on circular X button -> nested button emitted second wins via rposition (index 1).
         let hit_btn = merged.spots.iter().rposition(|s| s.r.contains(329.0, 54.0));
         assert_eq!(hit_btn, Some(1), "circular action button inside card must win hit-testing");
+    }
+
+    #[test]
+    fn notify_card_exit_distinguishes_expand_collapse_and_dismiss() {
+        let mut expanded = std::collections::HashSet::new();
+        let mut collapsed = std::collections::HashSet::new();
+
+        // 1. Expanding a collapsed stack: old cover fades swiftly (never Thanos pixel dust!).
+        expanded.insert("discord");
+        assert_eq!(classify_notify_card_exit("discord", None, &expanded, &collapsed), NotifyExit::ExpandFade);
+
+        // 2. Collapsing an expanded stack: child cards tuck back under stack cover.
+        expanded.clear();
+        collapsed.insert("discord");
+        assert_eq!(classify_notify_card_exit("discord", Some(0), &expanded, &collapsed), NotifyExit::Collapse(0));
+        assert_eq!(classify_notify_card_exit("discord", Some(2), &expanded, &collapsed), NotifyExit::Collapse(2));
+
+        // 3. Dismissing a collapsed stack via X: Thanos vanish!
+        collapsed.clear();
+        assert_eq!(classify_notify_card_exit("discord", None, &expanded, &collapsed), NotifyExit::Vanish);
+
+        // 4a. Dismissing 1 child inside an expanded 3-item stack (2 remain expanded): Thanos vanish!
+        expanded.insert("discord");
+        assert_eq!(classify_notify_card_exit("discord", Some(1), &expanded, &collapsed), NotifyExit::Vanish);
+
+        // 4b. Dismissing 1 child inside an expanded 2-item stack (1 single card remains, no collapsed stack): Thanos vanish!
+        expanded.clear();
+        assert_eq!(classify_notify_card_exit("discord", Some(0), &expanded, &collapsed), NotifyExit::Vanish);
+        assert_eq!(classify_notify_card_exit("discord", Some(1), &expanded, &collapsed), NotifyExit::Vanish);
+
+        // 5. Clear all: neither set contains any group -> Thanos vanish!
+        assert_eq!(classify_notify_card_exit("slack", None, &expanded, &collapsed), NotifyExit::Vanish);
+        assert_eq!(classify_notify_card_exit("discord", Some(0), &expanded, &collapsed), NotifyExit::Vanish);
     }
 }

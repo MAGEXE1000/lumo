@@ -441,6 +441,7 @@ pub enum Drawn {
     /// upward smoothly to close the gap (0% idle CPU). When `stack_order` is `Some(idx)`,
     /// expanding/collapsing a stacked group runs `play::stack_deploy` / `play::stack_collapse`.
     NotifyCard {
+        group_key: String,
         app: String,
         title: String,
         body: String,
@@ -560,6 +561,7 @@ impl PartialEq for Drawn {
             ) => ao == bo && (as_ - bs).abs() < 0.1 && ad == bd && aa == ba,
             (
                 Drawn::NotifyCard {
+                    group_key: agk,
                     app: aa,
                     title: at,
                     body: ab,
@@ -575,6 +577,7 @@ impl PartialEq for Drawn {
                     ..
                 },
                 Drawn::NotifyCard {
+                    group_key: bgk,
                     app: ba,
                     title: bt,
                     body: bb,
@@ -595,7 +598,8 @@ impl PartialEq for Drawn {
                     (None, None) => true,
                     _ => false,
                 };
-                aa == ba
+                agk == bgk
+                    && aa == ba
                     && at == bt
                     && ab == bb
                     && aw == bw
@@ -1129,6 +1133,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn notify_card_sprite(
         &mut self,
         key: impl Into<String>,
+        group_key: impl Into<String>,
         r: Rect,
         app: impl Into<String>,
         title: impl Into<String>,
@@ -1147,6 +1152,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             key: key.into(),
             r,
             draw: Drawn::NotifyCard {
+                group_key: group_key.into(),
                 app: app.into(),
                 title: title.into(),
                 body: body.into(),
@@ -1171,6 +1177,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn notify_stack_card_sprite(
         &mut self,
         key: impl Into<String>,
+        group_key: impl Into<String>,
         r: Rect,
         app: impl Into<String>,
         title: impl Into<String>,
@@ -1190,6 +1197,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             key: key.into(),
             r,
             draw: Drawn::NotifyCard {
+                group_key: group_key.into(),
                 app: app.into(),
                 title: title.into(),
                 body: body.into(),

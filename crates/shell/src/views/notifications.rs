@@ -139,9 +139,11 @@ pub fn draw(ui: &mut Ui) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_note_sprite(
     ui: &mut Ui,
     key: String,
+    group_key: &str,
     sprite_r: Rect,
     n: &Note,
     count: usize,
@@ -166,6 +168,7 @@ fn emit_note_sprite(
     if stack_order.is_some() {
         ui.notify_stack_card_sprite(
             key,
+            group_key,
             sprite_r,
             &n.app,
             &n.title,
@@ -184,6 +187,7 @@ fn emit_note_sprite(
     } else {
         ui.notify_card_sprite(
             key,
+            group_key,
             sprite_r,
             &n.app,
             &n.title,
@@ -239,7 +243,7 @@ pub fn body(ui: &mut Ui) {
             for (child_idx, n) in grp.items.iter().enumerate() {
                 let slot = a.cut_top(NOTE_CARD_H + NOTE_GAP);
                 let card = rect(slot.x, slot.y, slot.w, NOTE_CARD_H);
-                emit_note_sprite(ui, format!("notif:item:{}", n.id), card, n, 1, vanish_seq, Some(child_idx));
+                emit_note_sprite(ui, format!("notif:item:{}", n.id), &grp.key, card, n, 1, vanish_seq, Some(child_idx));
                 vanish_seq = vanish_seq.saturating_add(1);
 
                 // Full-card click FIRST, nested `×` dismiss SECOND (`.rposition` routes `×` cleanly on 1st click!).
@@ -256,7 +260,7 @@ pub fn body(ui: &mut Ui) {
             let card = rect(slot.x, slot.y, slot.w, NOTE_CARD_H);
             let key = if count > 1 { format!("notif:{}", grp.key) } else { format!("notif:item:{}", n.id) };
 
-            emit_note_sprite(ui, key, sprite_r, n, count, vanish_seq, None);
+            emit_note_sprite(ui, key, &grp.key, sprite_r, n, count, vanish_seq, None);
             vanish_seq = vanish_seq.saturating_add(1);
 
             // Collapsed multi-item stack: clicking card expands stack; clicking `×` dismisses the ENTIRE stack in 1 click!

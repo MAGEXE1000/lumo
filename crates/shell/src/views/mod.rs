@@ -267,7 +267,7 @@ pub fn key(st: &State, w: &What) -> Key {
         ),
         What::Background => ("background".into(), String::new()),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
-        What::Shelf => ("shelf".into(), format!("{}:{}", st.shelf.len(), st.drag_over_shelf as u8)),
+        What::Shelf => ("shelf".into(), format!("{}:{}:{}", st.shelf.len(), st.drag_over_shelf as u8, st.drop.active as u8)),
         What::Ai => ("ai".into(), format!("{}:{}", st.ai_connect.is_some() as u8, st.ai_device_flow.is_some() as u8)),
         What::Vault => (
             format!("vault:{}", st.vault.unlocked as u8),

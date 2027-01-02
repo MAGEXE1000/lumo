@@ -21,8 +21,8 @@ pub use live_wall::{
 };
 pub use painter::{Align, Bitmap, Painter, TextStyle};
 pub use parts::{
-    draw_soft_pulse_ring, draw_storage_dot_matrix, enter_visual, AiOrbitRing, AiThinkingDots, Entrance, MatrixSegment,
-    MoonFill, RingGauge, SliderBar, SoftPulse, TabPill, WavyBar,
+    draw_soft_pulse_ring, draw_storage_dot_matrix, enter_visual, AiOrbitRing, AiThinkingDots, DropShockwave, Entrance,
+    MatrixSegment, MoonFill, RingGauge, SliderBar, SoftPulse, TabPill, WavyBar,
 };
 pub use play::{group_morph_in, group_morph_out, ClipDrop, ClipDropKind, DustVanish, WindowMorph};
 pub use lumo_shapes::color::dominant_color_bgra;

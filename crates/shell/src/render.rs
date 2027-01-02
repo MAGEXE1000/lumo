@@ -212,6 +212,35 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.drag_over_shelf = false;
             What::Shelf
         }
+        "shelf-drop" | "shelf-drop-receiving" => {
+            let now = Instant::now();
+            st.shelf.clear();
+            st.shelf.push(ShelfItem {
+                id: 1,
+                path: Some(std::path::PathBuf::from(r"C:\Users\Ada\Documents\Q3-Roadmap.pdf")),
+                url: None,
+                name: "Q3-Roadmap.pdf".into(),
+                size: 2_480_128,
+                is_dir: false,
+                is_remote: false,
+                ext: "pdf".into(),
+                added_at: now,
+            });
+            let url = "http://192.168.1.42:48321/?t=a9f3c2".to_string();
+            st.drop = DropState {
+                active: true,
+                qr: lumo_core::qr::QrCode::encode(url.as_bytes()),
+                url,
+                pin: "a9f3c2".into(),
+                lan_ip: "192.168.1.42".into(),
+                port: 48321,
+                incoming: (name == "shelf-drop-receiving")
+                    .then(|| ("IMG_20270101_1842.jpg".into(), 6_400_000, 10_000_000)),
+                received_count: 2,
+                error: None,
+            };
+            What::Shelf
+        }
         "bar-ai" => {
             st.code = None;
             st.track = None;

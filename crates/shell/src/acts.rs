@@ -2382,6 +2382,27 @@ impl App {
                     self.open(target, Some(at.monitor), None);
                 }
             }
+            Act::OpenDrop => {
+                if self.drop_server.is_none() {
+                    self.start_drop();
+                }
+                if !self.is_open(&What::Shelf, at.monitor) {
+                    self.open(What::Shelf, Some(at.monitor), None);
+                }
+            }
+            Act::DropToggle => self.toggle_drop(),
+            Act::DropCopyUrl => {
+                if !self.st.drop.url.is_empty() {
+                    let _ = lumo_platform::clipboard::write(0, &lumo_platform::clipboard::Clip::Text(self.st.drop.url.clone()));
+                    self.st.shelf_result = Some((tr("Link copied").into(), Instant::now() + Duration::from_secs(3)));
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::DropOpenFolder => {
+                let dir = lumo_platform::airdrop::drop_folder();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            }
             Act::ShelfDragItem(id) => {
                 let scale = self.screen(at.monitor).map_or(1.0, |s| s.scale);
                 self.take_out_shelf(Some(id), scale);
@@ -2433,6 +2454,7 @@ impl App {
                         tr("Shelf cleared").to_string()
                     };
                     self.st.release_shelf_icons_if_empty();
+                    self.sync_drop_shelf();
                     self.arm_undo(UndoKind::Shelf(removed), label);
                     util::trim_memory();
                     self.dirty |= topic::PILL | topic::LISTS | topic::VIEW;

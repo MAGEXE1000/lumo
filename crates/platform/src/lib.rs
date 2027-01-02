@@ -4,6 +4,7 @@
 //! Nothing here knows about the interface.
 pub mod agents;
 pub mod ai_accounts;
+pub mod airdrop;
 pub mod apps;
 pub mod audio;
 pub mod bt_battery;

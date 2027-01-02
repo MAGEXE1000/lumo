@@ -9,10 +9,11 @@ use lumo_core::i18n::{plural, tr};
 use lumo_core::{rect, Rect};
 use lumo_platform::shelf_ops::{is_supported_image, ImageFormat};
 
-const W: f32 = 408.0;
+const W: f32 = 432.0;
 const PAD: f32 = 16.0;
 const HEAD_H: f32 = 36.0;
 const DROP_BANNER_H: f32 = 42.0;
+const DROP_CARD_H: f32 = 146.0;
 const STATUS_BANNER_H: f32 = 34.0;
 const ROW_H: f32 = 58.0;
 const IMG_ROW_H: f32 = 88.0;
@@ -38,16 +39,17 @@ fn items_total_height(st: &State) -> f32 {
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let banner = if st.drag_over_shelf { DROP_BANNER_H + 10.0 } else { 0.0 };
+    let drop_card = if st.drop.active || st.drop.error.is_some() { DROP_CARD_H + 10.0 } else { 0.0 };
     let status_h = if st.shelf_busy.is_some() || st.active_shelf_result().is_some() {
         STATUS_BANNER_H + 10.0
     } else {
         0.0
     };
     let h = if st.shelf.is_empty() {
-        PAD + HEAD_H + 12.0 + banner + status_h + EMPTY_BODY_H + PAD
+        PAD + HEAD_H + 12.0 + drop_card + banner + status_h + EMPTY_BODY_H + PAD
     } else {
         let rows_h = items_total_height(st).clamp(ROW_H, 340.0);
-        PAD + HEAD_H + 12.0 + banner + status_h + rows_h + 12.0 + FOOT_H + PAD
+        PAD + HEAD_H + 12.0 + drop_card + banner + status_h + rows_h + 12.0 + FOOT_H + PAD
     };
     (W.min(ctx.w - 24.0), h.min(ctx.h - 28.0))
 }
@@ -77,13 +79,33 @@ pub fn draw(ui: &mut Ui) {
 
     if !st.shelf.is_empty() {
         let clr_lbl = tr("Clear all");
-        let clr_w = (ui.p.measure(clr_lbl, 11.8, 700).ceil() + 22.0).clamp(62.0, 128.0);
+        let clr_w = (ui.p.measure(clr_lbl, 11.8, 700).ceil() + 20.0).clamp(58.0, 108.0);
         let clr_r = head.cut_right(clr_w).center(clr_w, 28.0);
         ui.p.fill(clr_r, 14.0, c.card);
         ui.center(clr_lbl, clr_r, 11.8, 600, c.dim);
         ui.spot(clr_r, clr_lbl, 14.0, Act::ShelfClear).tip = Some(clr_lbl.into());
-        head.cut_right(8.0);
+        head.cut_right(6.0);
     }
+
+    // Crisp Phone Drop toggle pill (`g::MOBILE`) in the File Shelf header.
+    let drop_on = st.drop.active;
+    let drop_lbl = tr("Phone Drop");
+    let drop_tw = ui.p.measure(drop_lbl, 11.6, 700).ceil();
+    let drop_w = (drop_tw + 46.0).clamp(96.0, 156.0);
+    let drop_r = head.cut_right(drop_w).center(drop_w, 28.0);
+    ui.p.fill(drop_r, 14.0, if drop_on { c.accent } else { c.card });
+    if !drop_on {
+        ui.p.stroke(drop_r, 14.0, 1.0, c.line);
+    }
+    let di_fg = if drop_on { c.on_accent } else { c.text };
+    let mut di = drop_r.inset(10.0, 0.0);
+    ui.p.icon(g::MOBILE, di.cut_left(15.0), 14.0, di_fg);
+    di.cut_left(5.0);
+    ui.text(&fit_single_line(ui, drop_lbl, di.w + 2.0, 11.6, 700), di, 11.6, 700, di_fg);
+    let d_spot = ui.spot(drop_r, drop_lbl, 14.0, Act::DropToggle);
+    d_spot.role = Role::Toggle(drop_on);
+    d_spot.tip = Some(tr("Send files over Wi-Fi from your phone").into());
+    head.cut_right(8.0);
 
     let title_s = tr("File Shelf");
     let title_w = (ui.p.measure(title_s, 16.5, 700).ceil() + 4.0).min(head.w);
@@ -96,6 +118,13 @@ pub fn draw(ui: &mut Ui) {
         let pill = head.cut_left(bw).center(bw, 20.0);
         ui.p.fill(pill, 10.0, c.accent.alpha(if c.dark { 0.22 } else { 0.14 }));
         ui.center(&cnt, pill, 11.0, 700, c.accent);
+    }
+
+    if st.drop.active || st.drop.error.is_some() {
+        let dc = a.cut_top(DROP_CARD_H);
+        ui.section_break(a.y + 5.0);
+        a.cut_top(10.0);
+        draw_drop_card(ui, dc);
     }
 
     // Live busy progress banner (WavyBar) OR emerald confirmation pill for 3.5s.
@@ -166,6 +195,93 @@ pub fn draw(ui: &mut Ui) {
 
     // Scrollable body for all held shelf items.
     ui.out.body = Some((a, items_total_height(st).max(a.h)));
+}
+
+fn draw_drop_card(ui: &mut Ui, card: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let rad = c.card_radius.clamp(14.0, 18.0);
+    ui.p.fill(card, rad, c.card);
+    ui.p.stroke(
+        card,
+        rad,
+        1.0,
+        if st.drop.incoming.is_some() { c.accent.alpha(0.75) } else { c.accent.alpha(0.32) },
+    );
+
+    if let Some(ref err) = st.drop.error {
+        let mut r = card.inset(16.0, 14.0);
+        ui.text(tr("Phone Drop unavailable"), r.cut_top(24.0), 14.5, 700, c.text);
+        ui.p.text(err, r, TextStyle { size: 12.2, weight: 500, align: Align::Left, color: c.bad, wrap: true });
+        return;
+    }
+
+    let mut inner = card.inset(12.0, 12.0);
+    let qr_side = inner.h.min(122.0);
+    let qr_box = inner.cut_left(qr_side).center(qr_side, qr_side);
+    ui.p.fill(qr_box, 12.0, Color::WHITE);
+    if let Some(ref qr) = st.drop.qr {
+        let pad = 7.0;
+        let grid_s = qr_box.w - pad * 2.0;
+        let mod_s = grid_s / qr.size as f32;
+        let dark = lumo_core::color::rgb(0x0B0C10);
+        for y in 0..qr.size {
+            for x in 0..qr.size {
+                if qr.get(x, y) {
+                    let rx = qr_box.x + pad + x as f32 * mod_s;
+                    let ry = qr_box.y + pad + y as f32 * mod_s;
+                    ui.p.fill(rect(rx, ry, mod_s + 0.35, mod_s + 0.35), 0.0, dark);
+                }
+            }
+        }
+    }
+    inner.cut_left(14.0);
+
+    // Right column: title + status/progress + LAN address pill + Open folder button.
+    let mut top = inner.cut_top(22.0);
+    let live_dot = top.cut_left(14.0);
+    ui.p.circle(live_dot.cx() - 2.0, live_dot.cy(), 4.2, c.good);
+    ui.text(tr("Scan with your phone"), top, 14.2, 700, c.text);
+
+    if let Some((ref name, done, total)) = st.drop.incoming {
+        inner.cut_top(6.0);
+        let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { -1.0 };
+        let pct = if total > 0 { format!("{}%", (frac * 100.0).round() as u32) } else { "…".into() };
+        let mut lr = inner.cut_top(18.0);
+        let pw = ui.p.measure(&pct, 12.0, 700).ceil() + 4.0;
+        ui.right(&pct, lr.cut_right(pw), 12.0, 700, c.accent);
+        ui.text(&fit_single_line(ui, name, lr.w, 12.0, 600), lr, 12.0, 600, c.dim);
+        inner.cut_top(4.0);
+        ui.wavy_progress("shelf:drop:wave", inner.cut_top(15.0), frac, c.accent, c.track, true);
+    } else {
+        inner.cut_top(4.0);
+        let hint = if st.drop.received_count > 0 {
+            format!("{} · {}", plural(st.drop.received_count as u64, "file received", "files received"), tr("Ready"))
+        } else {
+            tr("Open your phone camera and point at the QR code").into()
+        };
+        ui.p.text(
+            &hint,
+            inner.cut_top(38.0),
+            TextStyle { size: 11.7, weight: 500, align: Align::Left, color: c.dim, wrap: true },
+        );
+    }
+
+    let mut bot = inner.cut_bottom(30.0);
+    let fold_r = bot.cut_right(32.0);
+    ui.p.fill(fold_r, 10.0, c.well);
+    ui.p.stroke(fold_r, 10.0, 1.0, c.line);
+    ui.p.icon(g::FOLDER, fold_r, 14.5, c.text);
+    ui.spot(fold_r, tr("Open folder"), 10.0, Act::DropOpenFolder).tip = Some(tr("Open folder").into());
+
+    bot.cut_right(6.0);
+    let addr = format!("{}:{}", st.drop.lan_ip, st.drop.port);
+    ui.p.fill(bot, 10.0, c.well);
+    ui.p.stroke(bot, 10.0, 1.0, c.line);
+    let mut ai = bot.inset(10.0, 0.0);
+    ui.p.icon(g::COPY, ai.cut_right(14.0), 12.5, c.dim);
+    ai.cut_right(6.0);
+    ui.text(&fit_single_line(ui, &addr, ai.w, 11.4, 600), ai, 11.4, 600, c.text);
+    ui.spot(bot, tr("Copy link"), 10.0, Act::DropCopyUrl).tip = Some(st.drop.url.clone());
 }
 
 fn draw_empty_drop_zone(ui: &mut Ui, r: Rect) {

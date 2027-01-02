@@ -1440,7 +1440,23 @@ fn pill(f: &mut Flow, st: &State) {
             }
         }
         Pill::Shelf => {
-            if st.drag_over_shelf {
+            if let Some((ref name, done, total)) = st.drop.incoming {
+                let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { -1.0 };
+                let pct = if total > 0 { format!("{}%", (frac * 100.0).round() as u32) } else { "…".into() };
+                let _ = name;
+                f.gap(12.0);
+                f.icon(g::MOBILE, 16.5, c.accent);
+                f.gap(8.0);
+                f.text(tr("Phone Drop"), 12.6, 700, c.text);
+                f.gap(9.0);
+                f.add(96.0, |ui, r| {
+                    let wr = rect(r.x, r.cy() - 7.0, r.w, 14.0);
+                    ui.wavy_progress("pill:drop:wave", wr, frac, c.accent, c.track, true);
+                });
+                f.gap(8.0);
+                f.sized(&pct, "100%", 12.4, 700, c.text);
+                f.gap(13.0);
+            } else if st.drag_over_shelf {
                 let lbl = tr("Drop on Shelf");
                 let lw = f.sh.measure(lbl, 13.0, 700, None).0.ceil();
                 let total = 14.0 + 18.0 + 8.0 + lw + 16.0;

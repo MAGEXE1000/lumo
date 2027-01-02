@@ -123,7 +123,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         }
     }
     let next_caffeine = if st.caffeine.active { None } else { Some(0) };
-    let commands: [(&'static str, char, Act); 26] = [
+    let commands: [(&'static str, char, Act); 27] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Accounts", g::USER_PLUS, Act::OpenAccounts(AccountsTab::Ai)),
         ("AI Hub", g::SPARKLES, Act::OpenAi),
@@ -142,6 +142,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Shelf", g::SHELF, Act::OpenShelf),
+        ("Phone Drop", g::MOBILE, Act::OpenDrop),
         ("Voice Mixer", g::VOICE_MIXER, Act::OpenVoice),
         ("Coda", g::VOICE_MIXER, Act::OpenVoice),
         ("Colour picker", g::PICKER, Act::ColorPicker),

@@ -1868,6 +1868,156 @@ impl SoftPulse {
     }
 }
 
+/// Dramatic GPU-composited 3-ring AirDrop shockwave + luminous card bloom ripple.
+///
+/// Zero idle CPU/GPU when stopped; fires entirely on the Windows Composition thread:
+/// - Luminous interior + edge flash over the exact receiving surface (`0 -> 0.34 -> 0` over 560 ms).
+/// - 3 staggered concentric expanding rounded-rect shockwave rings radiating outward across 54 DIP.
+pub struct DropShockwave {
+    pub visual: ContainerVisual,
+    flash: ShapeVisual,
+    flash_geo: CompositionRoundedRectangleGeometry,
+    flash_shape: CompositionSpriteShape,
+    rings: [ShapeVisual; 3],
+    geos: [CompositionRoundedRectangleGeometry; 3],
+    shapes: [CompositionSpriteShape; 3],
+}
+
+impl DropShockwave {
+    pub const PAD_DIP: f32 = 54.0;
+
+    pub fn new(gfx: &Gfx) -> Result<Self> {
+        let c = &gfx.compositor;
+        let visual = c.CreateContainerVisual()?;
+
+        let flash = c.CreateShapeVisual()?;
+        flash.SetOpacity(0.0)?;
+        let flash_geo = c.CreateRoundedRectangleGeometry()?;
+        let flash_shape = c.CreateSpriteShapeWithGeometry(&flash_geo)?;
+        flash.Shapes()?.Append(&flash_shape)?;
+        visual.Children()?.InsertAtTop(&flash)?;
+
+        let mut rings_v = Vec::with_capacity(3);
+        let mut geos_v = Vec::with_capacity(3);
+        let mut shapes_v = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let sv = c.CreateShapeVisual()?;
+            sv.SetOpacity(0.0)?;
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            let sh = c.CreateSpriteShapeWithGeometry(&geo)?;
+            sv.Shapes()?.Append(&sh)?;
+            visual.Children()?.InsertAtTop(&sv)?;
+            rings_v.push(sv);
+            geos_v.push(geo);
+            shapes_v.push(sh);
+        }
+        Ok(Self {
+            visual,
+            flash,
+            flash_geo,
+            flash_shape,
+            rings: rings_v.try_into().expect("3 rings"),
+            geos: geos_v.try_into().expect("3 geos"),
+            shapes: shapes_v.try_into().expect("3 shapes"),
+        })
+    }
+
+    pub fn trigger(&self, gfx: &Gfx, card_px: Rect, rad_px: f32, scale_dpi: f32, accent: Color, reduced: bool) -> Result<()> {
+        if reduced || card_px.w <= 8.0 || card_px.h <= 8.0 {
+            return self.stop();
+        }
+        let k = scale_dpi.clamp(1.0, 3.0);
+        let pad = (Self::PAD_DIP * k).round();
+        let box_w = card_px.w + pad * 2.0;
+        let box_h = card_px.h + pad * 2.0;
+        self.visual.SetOffset(v3(card_px.x - pad, card_px.y - pad))?;
+        self.visual.SetSize(v2(box_w, box_h))?;
+
+        let c = &gfx.compositor;
+        let ease = c.CreateCubicBezierEasingFunction(v2(0.12, 0.94), v2(0.24, 1.0))?;
+        let corner = rad_px.clamp(0.0, card_px.w.min(card_px.h) * 0.5);
+
+        // Luminous interior + edge flash over the receiving File Shelf / Center Pill.
+        self.flash.SetSize(v2(box_w, box_h))?;
+        self.flash.SetCenterPoint(v3(box_w * 0.5, box_h * 0.5))?;
+        self.flash_geo.SetOffset(v2(pad, pad))?;
+        self.flash_geo.SetSize(v2(card_px.w, card_px.h))?;
+        self.flash_geo.SetCornerRadius(v2(corner, corner))?;
+        self.flash_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.32)))?)?;
+        self.flash_shape.SetStrokeThickness((2.4 * k).max(1.5))?;
+        self.flash_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent.alpha(0.92)))?)?;
+
+        let f_op = c.CreateScalarKeyFrameAnimation()?;
+        f_op.InsertKeyFrame(0.0, 0.0)?;
+        f_op.InsertKeyFrame(0.12, 1.0)?;
+        f_op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+        f_op.SetDuration(span(Duration::from_millis(560)))?;
+        self.flash.StartAnimation(h!("Opacity"), &f_op)?;
+
+        // 3 staggered concentric expanding shockwave rings radiating outward across the desktop.
+        let aspect_boost = (card_px.w / card_px.h.max(1.0)).clamp(1.0, 2.6);
+        let configs: [(u64, u64, f32, f32, f32, f32); 3] = [
+            (0, 720, 0.85, 2.6 * k, 0.97, 1.32),
+            (110, 860, 0.56, 1.8 * k, 0.99, 1.46),
+            (220, 1020, 0.32, 1.2 * k, 1.00, 1.60),
+        ];
+        for (i, &(delay_ms, dur_ms, peak_a, stroke_px, start_s, end_s)) in configs.iter().enumerate() {
+            let sv = &self.rings[i];
+            let geo = &self.geos[i];
+            let sh = &self.shapes[i];
+            sv.SetSize(v2(box_w, box_h))?;
+            sv.SetCenterPoint(v3(box_w * 0.5, box_h * 0.5))?;
+            geo.SetOffset(v2(pad, pad))?;
+            geo.SetSize(v2(card_px.w, card_px.h))?;
+            geo.SetCornerRadius(v2(corner, corner))?;
+            sh.SetStrokeThickness(stroke_px.max(1.0))?;
+            sh.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(accent))?)?;
+
+            let dur = span(Duration::from_millis(dur_ms));
+            let delay = span(Duration::from_millis(delay_ms));
+            // Keep outward ring expansion balanced around wide pills vs square panels.
+            let end_sx = (1.0 + (end_s - 1.0) / aspect_boost.sqrt()).min(end_s);
+            let end_sy = (1.0 + (end_s - 1.0) * aspect_boost.sqrt().min(1.55)).min(2.15);
+
+            for (prop, target_s) in [(h!("Scale.X"), end_sx), (h!("Scale.Y"), end_sy)] {
+                let sc = c.CreateScalarKeyFrameAnimation()?;
+                sc.InsertKeyFrame(0.0, start_s)?;
+                sc.InsertKeyFrameWithEasingFunction(1.0, target_s, &ease)?;
+                sc.SetDuration(dur)?;
+                if delay_ms > 0 {
+                    sc.SetDelayTime(delay)?;
+                    sc.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+                }
+                sv.StartAnimation(prop, &sc)?;
+            }
+
+            let op = c.CreateScalarKeyFrameAnimation()?;
+            op.InsertKeyFrame(0.0, 0.0)?;
+            op.InsertKeyFrame(0.11, peak_a.clamp(0.0, 1.0))?;
+            op.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+            op.SetDuration(dur)?;
+            if delay_ms > 0 {
+                op.SetDelayTime(delay)?;
+                op.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+            }
+            sv.StartAnimation(h!("Opacity"), &op)?;
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        let _ = self.flash.StopAnimation(h!("Opacity"));
+        self.flash.SetOpacity(0.0)?;
+        for sv in &self.rings {
+            let _ = sv.StopAnimation(h!("Scale.X"));
+            let _ = sv.StopAnimation(h!("Scale.Y"));
+            let _ = sv.StopAnimation(h!("Opacity"));
+            sv.SetOpacity(0.0)?;
+        }
+        Ok(())
+    }
+}
+
 /// Zero-CPU GPU-composited Do Not Disturb Moon button with smooth interior crescent fill/empty
 /// animation and gentle tilt + bounce — **ZERO white background circle**.
 ///
