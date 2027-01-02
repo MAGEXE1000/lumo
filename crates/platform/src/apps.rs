@@ -435,6 +435,26 @@ fn item(id: &str) -> Result<IShellItem> {
     }
 }
 
+/// Resolve a friendly display name for a non-path AUMID (Office, UWP, MSIX, PWA)
+/// via `shell:AppsFolder\<id>` (`SIGDN_NORMALDISPLAY`). Returns `None` if empty or raw.
+pub fn aumid_display_name(id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() || id.contains(":\\") || id.starts_with("\\\\") || id.starts_with("tray:") {
+        return None;
+    }
+    ensure_com();
+    let display = unsafe { item(id).ok()?.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(take)? };
+    let clean = display.trim();
+    if clean.is_empty()
+        || clean.starts_with("ms-resource:")
+        || clean.starts_with('@')
+        || clean.eq_ignore_ascii_case(id)
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
 /// The program behind a shortcut, and the arguments it is started with.
 fn behind(id: &str) -> (String, String) {
     let Some(i) = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()) else { return Default::default() };

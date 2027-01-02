@@ -61,6 +61,54 @@ class ProtocolTest {
         assertEquals("0123456789abcdef", reply.pcId)
         assertEquals(48321, reply.port)
         assertEquals("Desk:Studio", reply.pcName)
+        assertNull(reply.pin)
+    }
+
+    @Test
+    fun parseUdpReply_fiveFieldPairingReply() {
+        val reply = Protocol.parseUdpReply(
+            message = "LUMO_HERE:0123456789abcdef:48321:WORKSTATION:pin99x",
+            senderIp = "192.168.1.77",
+            expectedPcId = "",
+            expectPin = true
+        )
+        assertNotNull(reply)
+        assertEquals("192.168.1.77", reply!!.host)
+        assertEquals(48321, reply.port)
+        assertEquals("WORKSTATION", reply.pcName)
+        assertEquals("pin99x", reply.pin)
+
+        // 4-field reply during wildcard pairing has no pin
+        val withoutPin = Protocol.parseUdpReply(
+            message = "LUMO_HERE:0123456789abcdef:48321:WORKSTATION",
+            senderIp = "192.168.1.77",
+            expectedPcId = "",
+            expectPin = true
+        )
+        assertNotNull(withoutPin)
+        assertNull(withoutPin!!.pin)
+    }
+
+    @Test
+    fun parsePairDeepLink_validAndInvalid() {
+        val standard = Protocol.parsePairDeepLink("lumodrop://pair?host=192.168.1.42&port=48321&t=abc123")
+        assertNotNull(standard)
+        assertEquals("192.168.1.42", standard!!.host)
+        assertEquals(48321, standard.port)
+        assertEquals("abc123", standard.pin)
+
+        val defaultPort = Protocol.parsePairDeepLink("lumodrop://pair?host=10.0.0.8&t=pin%2042")
+        assertNotNull(defaultPort)
+        assertEquals("10.0.0.8", defaultPort!!.host)
+        assertEquals(Protocol.DEFAULT_TCP_PORT, defaultPort.port)
+        assertEquals("pin 42", defaultPort.pin)
+
+        assertNull(Protocol.parsePairDeepLink(""))
+        assertNull(Protocol.parsePairDeepLink("https://pair?host=192.168.1.42&port=48321&t=abc"))
+        assertNull(Protocol.parsePairDeepLink("lumodrop://other?host=192.168.1.42&port=48321&t=abc"))
+        assertNull(Protocol.parsePairDeepLink("lumodrop://pair?host=192.168.1.42&port=48321"))
+        assertNull(Protocol.parsePairDeepLink("lumodrop://pair?port=48321&t=abc"))
+        assertNull(Protocol.parsePairDeepLink("lumodrop://pair?host=192.168.1.42&port=99999&t=abc"))
     }
 
     @Test

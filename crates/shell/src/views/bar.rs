@@ -1470,6 +1470,27 @@ fn pill(f: &mut Flow, st: &State) {
                     inner.cut_left(8.0);
                     ui.text(lbl, inner, 13.0, 700, c.accent);
                 });
+            } else if let Some((ref msg, until)) = st.drop.last_received {
+                if until > std::time::Instant::now() {
+                    let disp = if msg.chars().count() > 28 {
+                        format!("{}…", msg.chars().take(27).collect::<String>().trim_end())
+                    } else {
+                        msg.clone()
+                    };
+                    f.gap(12.0);
+                    f.icon(g::CHECK, 16.0, c.good);
+                    f.gap(7.0);
+                    f.text(&disp, 12.6, 700, c.good);
+                    f.gap(13.0);
+                } else {
+                    let count = st.shelf.len();
+                    let lbl = lumo_core::i18n::plural(count as u64, "file", "files");
+                    f.gap(13.0);
+                    f.icon(g::SHELF, 17.0, c.accent);
+                    f.gap(8.0);
+                    f.text(&lbl, 13.0, 700, c.text);
+                    f.gap(14.0);
+                }
             } else {
                 let count = st.shelf.len();
                 let lbl = lumo_core::i18n::plural(count as u64, "file", "files");

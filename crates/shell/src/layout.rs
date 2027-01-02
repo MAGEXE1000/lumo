@@ -238,13 +238,30 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     rect(x, y, w, h)
 }
 
-/// A panel of size `s` that floats next to `from`, away from the edge.
+/// A panel of size `s` that floats next to `from`, away from the edge, clamped inside `[MARGIN, max]`
+/// (flipping below/above `from` if the preferred side would clip the screen).
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
+    let pad = MARGIN.max(6.0);
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
     let bh = bar::height(st);
     let bottom = ctx.h - MARGIN - bh;
-    let y = if edge_for_rect(st, ctx, from) == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(MARGIN + bh - 3.0) + gap };
-    rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
+    let max_y = (ctx.h - s.1 - pad).max(pad);
+    let y = if edge_for_rect(st, ctx, from) == Edge::Bottom {
+        let try_above = from.y.min(bottom + 3.0) - gap - s.1;
+        if try_above < pad {
+            (from.bottom() + gap).clamp(pad, max_y)
+        } else {
+            try_above.clamp(pad, max_y)
+        }
+    } else {
+        let try_below = from.bottom().max(MARGIN + bh - 3.0) + gap;
+        if try_below + s.1 > ctx.h - pad {
+            (from.y - gap - s.1).clamp(pad, max_y)
+        } else {
+            try_below.clamp(pad, max_y)
+        }
+    };
+    rect(x, y, s.0, s.1)
 }
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
@@ -628,5 +645,23 @@ mod tests {
         assert_eq!(nearest_live_pos(ctx, 960.0, 1000.0), LiveFloatPos { edge: FloatEdge::Bottom, slot: 0 });
         assert_eq!(nearest_live_pos(ctx, 20.0, 80.0), LiveFloatPos { edge: FloatEdge::Top, slot: -4 });
         assert_eq!(nearest_live_pos(ctx, 1900.0, 80.0), LiveFloatPos { edge: FloatEdge::Top, slot: 4 });
+    }
+
+    #[test]
+    fn above_flips_and_stays_inside_viewport() {
+        let (ctx, mut st) = screen(1920.0, 1080.0);
+        // Bottom bar: tooltip near the top of the screen flips cleanly below `from` instead of clipping `y < 6`.
+        st.cfg.bar.edge = Edge::Bottom;
+        let near_top = rect(400.0, 10.0, 34.0, 34.0);
+        let tip = above(&st, ctx, near_top, (80.0, 28.0), 6.0);
+        assert!(tip.y >= 6.0, "tooltip must never clip top edge: {tip:?}");
+        assert!(tip.y >= near_top.bottom() + 5.0, "tooltip near top should flip below anchor: {tip:?}");
+
+        // Top bar: tooltip near the bottom of the screen flips cleanly above `from`.
+        st.cfg.bar.edge = Edge::Top;
+        let near_bot = rect(400.0, 1040.0, 34.0, 34.0);
+        let tip_bot = above(&st, ctx, near_bot, (80.0, 28.0), 6.0);
+        assert!(tip_bot.bottom() <= ctx.h - 6.0, "tooltip must never clip bottom edge: {tip_bot:?}");
+        assert!(tip_bot.bottom() <= near_bot.y - 5.0, "tooltip near bottom should flip above anchor: {tip_bot:?}");
     }
 }

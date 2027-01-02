@@ -63,7 +63,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -74,25 +79,48 @@ sealed interface ConnectionState {
 }
 
 class MainActivity : ComponentActivity() {
+    private var pendingDeepLink by mutableStateOf<Pair<Long, QrPairingInfo>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         // Ensure Direct Share shortcut stays pushed if already paired
         PrefsStore.load(this)?.let { PrefsStore.pushDirectShareShortcut(this, it) }
+        handleDeepLink(intent)
 
         setContent {
             LumoTheme {
-                MainScreen()
+                MainScreen(
+                    pendingDeepLink = pendingDeepLink,
+                    onDeepLinkConsumed = { pendingDeepLink = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.dataString ?: return
+        val info = Protocol.parsePairDeepLink(data) ?: return
+        pendingDeepLink = System.nanoTime() to info
     }
 }
 
 @Composable
-private fun MainScreen() {
+private fun MainScreen(
+    pendingDeepLink: Pair<Long, QrPairingInfo>? = null,
+    onDeepLinkConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     var pairedPc by remember { mutableStateOf(PrefsStore.load(context)) }
@@ -102,6 +130,7 @@ private fun MainScreen() {
     var showUnpairConfirm by remember { mutableStateOf(false) }
     var isPairing by remember { mutableStateOf(false) }
     var statusNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
+    var autoSearching by remember { mutableStateOf(false) }
 
     fun runConnectionCheck(pc: PairedPc) {
         connectionState = ConnectionState.Checking
@@ -140,7 +169,7 @@ private fun MainScreen() {
                 PrefsStore.save(context, pc)
                 pairedPc = pc
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                statusNotice = "Paired with ${pc.pcName}" to false
+                statusNotice = "Paired with ${pc.pcName} — Tap Share anywhere!" to false
                 runConnectionCheck(pc)
             }.onFailure { err ->
                 statusNotice = (err.message ?: "Pairing failed") to true
@@ -172,8 +201,59 @@ private fun MainScreen() {
         }
     }
 
+    LaunchedEffect(pendingDeepLink?.first) {
+        val link = pendingDeepLink ?: return@LaunchedEffect
+        onDeepLinkConsumed()
+        performPair(link.second)
+    }
+
     LaunchedEffect(pairedPc?.pcId) {
         pairedPc?.let { runConnectionCheck(it) }
+    }
+
+    // Zero-second-scan auto-pair loop: while unpaired and resumed, broadcast LUMO_DISCOVER:*
+    // every ~1.2s and auto-pair as soon as a PC with the QR setup card open replies with its PIN.
+    LaunchedEffect(pairedPc, showScanner, showManualDialog, isPairing, pendingDeepLink, lifecycleOwner) {
+        if (pairedPc != null || showScanner || showManualDialog || isPairing || pendingDeepLink != null) {
+            autoSearching = false
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            autoSearching = true
+            try {
+                while (isActive && pairedPc == null && !showScanner && !showManualDialog && !isPairing) {
+                    val found = withContext(Dispatchers.IO) {
+                        LumoClient.discoverPairingPc(timeoutMs = 1200L)
+                    }
+                    val pin = found?.pin
+                    if (found != null && !pin.isNullOrBlank()) {
+                        autoSearching = false
+                        isPairing = true
+                        statusNotice = null
+                        val res = withContext(Dispatchers.IO) {
+                            LumoClient.pair(QrPairingInfo(found.host, found.port, pin))
+                        }
+                        isPairing = false
+                        res.onSuccess { pc ->
+                            PrefsStore.save(context, pc)
+                            pairedPc = pc
+                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            statusNotice = "Paired with ${pc.pcName} — Tap Share anywhere!" to false
+                            runConnectionCheck(pc)
+                            return@repeatOnLifecycle
+                        }.onFailure { err ->
+                            statusNotice = (err.message ?: "Auto-pairing failed") to true
+                            delay(1500L)
+                            autoSearching = true
+                        }
+                    } else {
+                        delay(350L)
+                    }
+                }
+            } finally {
+                autoSearching = false
+            }
+        }
     }
 
     Box(
@@ -193,6 +273,7 @@ private fun MainScreen() {
             if (pc == null) {
                 UnpairedView(
                     isPairing = isPairing,
+                    autoSearching = autoSearching,
                     notice = statusNotice,
                     onScanQr = {
                         statusNotice = null
@@ -291,6 +372,7 @@ private fun MainScreen() {
 @Composable
 private fun UnpairedView(
     isPairing: Boolean,
+    autoSearching: Boolean,
     notice: Pair<String, Boolean>?,
     onScanQr: () -> Unit,
     onEnterManually: () -> Unit
@@ -349,6 +431,36 @@ private fun UnpairedView(
                     }
                 }
             } else {
+                if (autoSearching) {
+                    LumoBentoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        borderColor = LumoColors.BorderAccent.copy(alpha = 0.5f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "Finding your PC on Wi-Fi…",
+                                color = LumoColors.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            LumoWavyProgressBar(
+                                progress = 0f,
+                                indeterminate = true,
+                                isSuccess = false,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                            )
+                        }
+                    }
+                    if (notice != null) {
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
                 notice?.let { (msg, isError) ->
                     NoticePill(msg = msg, isError = isError)
                 }

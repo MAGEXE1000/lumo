@@ -30,6 +30,7 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_PAIR_BODY_BYTES: usize = 1024;
 const WAKE_UDP_PAYLOAD: &[u8] = b"LUMO_WAKE";
 const DISCOVER_PREFIX: &str = "LUMO_DISCOVER:";
+const APK_FALLBACK_URL: &str = "https://github.com/MAGEXE1000/lumo/releases/latest/download/lumo-drop.apk";
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +61,8 @@ pub struct DropServerOptions {
     pub paired_tokens: Vec<String>,
     pub qr_open: bool,
     pub require_lan_ip: bool,
+    /// Optional APK path override for unit tests (`Some(None)` forces `302` fallback).
+    pub apk_override: Option<Option<PathBuf>>,
 }
 
 impl Default for DropServerOptions {
@@ -71,6 +74,7 @@ impl Default for DropServerOptions {
             paired_tokens: Vec::new(),
             qr_open: true,
             require_lan_ip: true,
+            apk_override: None,
         }
     }
 }
@@ -78,6 +82,7 @@ impl Default for DropServerOptions {
 struct SharedState {
     pc_id: String,
     pc_name: String,
+    lan_ip: Mutex<String>,
     tcp_port: u16,
     udp_port: u16,
     running: AtomicBool,
@@ -85,11 +90,16 @@ struct SharedState {
     session_pin: Mutex<String>,
     paired_tokens: Mutex<Vec<String>>,
     shelf: Mutex<Vec<SharedFile>>,
+    apk_override: Option<Option<PathBuf>>,
 }
 
 impl SharedState {
     fn active_pin(&self) -> String {
         self.session_pin.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn active_lan_ip(&self) -> String {
+        self.lan_ip.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn qr_is_open(&self) -> bool {
@@ -169,6 +179,7 @@ impl DropServer {
                 paired_tokens,
                 qr_open,
                 require_lan_ip: qr_open,
+                apk_override: None,
             },
             on_event,
         )
@@ -231,6 +242,7 @@ impl DropServer {
         let shared = Arc::new(SharedState {
             pc_id: pc_id.clone(),
             pc_name: pc_name.clone(),
+            lan_ip: Mutex::new(lan_ip.clone()),
             tcp_port: port,
             udp_port: bound_udp_port,
             running: AtomicBool::new(true),
@@ -238,6 +250,7 @@ impl DropServer {
             session_pin: Mutex::new(pin.clone()),
             paired_tokens: Mutex::new(clean_tokens),
             shelf: Mutex::new(Vec::new()),
+            apk_override: opts.apk_override,
         });
 
         let tcp_shared = shared.clone();
@@ -306,6 +319,9 @@ impl DropServer {
             self.lan_ip = ip.to_string();
             self.pin = new_pin.clone();
             self.url = format!("http://{}:{}/?t={}", self.lan_ip, self.port, self.pin);
+            if let Ok(mut g) = self.shared.lan_ip.lock() {
+                *g = self.lan_ip.clone();
+            }
             if let Ok(mut g) = self.shared.session_pin.lock() {
                 *g = new_pin;
             }
@@ -371,8 +387,8 @@ impl Drop for DropServer {
 
 fn run_udp_discovery(sock: UdpSocket, shared: &SharedState) {
     let safe_name = sanitize_udp_field(&shared.pc_name);
-    let reply = format!("LUMO_HERE:{}:{}:{safe_name}", shared.pc_id, shared.tcp_port);
-    let reply_bytes = reply.as_bytes();
+    let reply_4 = format!("LUMO_HERE:{}:{}:{safe_name}", shared.pc_id, shared.tcp_port);
+    let reply_4_bytes = reply_4.as_bytes();
     let mut buf = [0u8; 512];
 
     while shared.running.load(Ordering::Relaxed) {
@@ -388,10 +404,16 @@ fn run_udp_discovery(sock: UdpSocket, shared: &SharedState) {
                 let Ok(msg) = std::str::from_utf8(raw) else { continue };
                 let Some(target) = msg.trim().strip_prefix(DISCOVER_PREFIX) else { continue };
                 let target = target.trim();
-                let matches_id = eq_secret_ci(target, &shared.pc_id);
-                let matches_wild = target == "*" && shared.qr_is_open();
-                if matches_id || matches_wild {
-                    let _ = sock.send_to(reply_bytes, src);
+                if eq_secret_ci(target, &shared.pc_id) {
+                    // Always 4 fields when queried by specific pc_id — never leak session_pin!
+                    let _ = sock.send_to(reply_4_bytes, src);
+                } else if target == "*" && shared.qr_is_open() {
+                    // 5 fields only while QR pairing is open for zero-second-scan auto-pair!
+                    let pin = shared.active_pin();
+                    if !pin.is_empty() {
+                        let reply_5 = format!("{reply_4}:{pin}");
+                        let _ = sock.send_to(reply_5.as_bytes(), src);
+                    }
                 }
             }
             Err(e) => {
@@ -753,7 +775,8 @@ fn handle_conn(
         }
         let pin = shared.active_pin();
         return if route == "/" {
-            let html = mobile_html(&pin);
+            let lan_ip = shared.active_lan_ip();
+            let html = mobile_html(&pin, &lan_ip, shared.tcp_port, &shared.pc_name);
             send_response(&mut writer, "200 OK", "text/html; charset=utf-8", html.as_bytes())
         } else {
             let m = manifest_json(&pin);
@@ -761,12 +784,13 @@ fn handle_conn(
         };
     }
 
-    // 3. All transfer/API routes require paired token (header or query) OR session_pin while qr_open.
+    // 3. All transfer/API routes (and APK download) require paired token OR session_pin while qr_open.
     if !shared.is_transfer_authorized(hdrs.x_lumo_token.as_deref(), query_token.as_deref()) {
         return send_response(&mut writer, "403 Forbidden", "text/plain; charset=utf-8", b"Invalid or expired session token");
     }
 
     match (method, route) {
+        ("GET", "/download/lumo-drop.apk") => serve_apk(&mut writer, shared),
         ("GET", "/api/ping") => {
             let json = serde_json::json!({
                 "ok": true,
@@ -896,6 +920,61 @@ fn handle_conn(
     }
 }
 
+fn find_apk_path(shared: &SharedState) -> Option<PathBuf> {
+    if let Some(ref ov) = shared.apk_override {
+        return ov.clone().filter(|p| p.is_file());
+    }
+    let mut candidates = Vec::with_capacity(2);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("lumo-drop.apk"));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Lumo").join("lumo-drop.apk"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn serve_apk(writer: &mut TcpStream, shared: &SharedState) -> std::io::Result<()> {
+    let Some(apk_path) = find_apk_path(shared) else {
+        let hdr = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {APK_FALLBACK_URL}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        writer.write_all(hdr.as_bytes())?;
+        return writer.flush();
+    };
+    let Ok(mut f) = File::open(&apk_path) else {
+        let hdr = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {APK_FALLBACK_URL}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        writer.write_all(hdr.as_bytes())?;
+        return writer.flush();
+    };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"lumo-drop.apk\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    writer.write_all(hdr.as_bytes())?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 fn serve_shelf_file(writer: &mut TcpStream, shared: &SharedState, id: Option<u64>) -> std::io::Result<()> {
     let found = id.and_then(|id| shared.shelf.lock().ok()?.iter().find(|f| f.id == id).cloned());
     let Some(sf) = found else {
@@ -948,7 +1027,12 @@ fn manifest_json(pin: &str) -> String {
     .to_string()
 }
 
-fn mobile_html(pin: &str) -> String {
+fn mobile_html(pin: &str, lan_ip: &str, port: u16, pc_name: &str) -> String {
+    let pc_esc = html_escape(pc_name);
+    let apk_url = format!("/download/lumo-drop.apk?t={pin}");
+    let intent_url = format!(
+        "intent://pair?host={lan_ip}&port={port}&t={pin}#Intent;scheme=lumodrop;package=com.lumo.drop;end"
+    );
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -963,15 +1047,26 @@ fn mobile_html(pin: &str) -> String {
 *{{box-sizing:border-box;-webkit-tap-highlight-color:transparent}}
 body{{margin:0;padding:20px 16px 36px;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:0 auto}}
 .hdr{{display:flex;align-items:center;gap:12px;margin-bottom:18px}}
-.logo{{width:40px;height:40px;border-radius:13px;background:rgba(56,189,248,.16);display:grid;place-items:center;color:var(--acc);font-weight:800}}
-h1{{font-size:20px;margin:0;font-weight:750}}
+.logo{{width:42px;height:42px;border-radius:14px;background:rgba(56,189,248,.16);border:1px solid rgba(56,189,248,.35);display:grid;place-items:center;color:var(--acc);font-weight:800;font-size:18px}}
+h1{{font-size:21px;margin:0;font-weight:750}}
 .sub{{font-size:12.5px;color:var(--dim);margin-top:2px}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:16px;margin-bottom:12px}}
-.drop{{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:28px 16px;border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;background:rgba(56,189,248,.07);cursor:pointer;text-align:center}}
-.drop strong{{font-size:16px}}
+.hero{{border-color:rgba(56,189,248,.34);background:linear-gradient(180deg,rgba(56,189,248,.09),rgba(20,22,30,1) 55%)}}
+.cta{{display:flex;align-items:center;justify-content:center;width:100%;padding:14px 18px;border-radius:14px;background:var(--acc);color:#041019;font-size:15.5px;font-weight:800;text-decoration:none;border:0;cursor:pointer}}
+.cta2{{display:flex;align-items:center;justify-content:center;width:100%;padding:11px 16px;border-radius:13px;background:rgba(255,255,255,.08);border:1px solid var(--line);color:var(--text);font-size:13.5px;font-weight:700;text-decoration:none;margin-top:8px}}
+.steps{{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:8px}}
+.steps li{{display:flex;align-items:center;gap:10px;font-size:13.5px;color:var(--text);background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:12px;padding:10px 12px}}
+.num{{width:22px;height:22px;border-radius:99px;background:rgba(56,189,248,.2);color:var(--acc);font-size:12px;font-weight:800;display:grid;place-items:center;flex:0 0 22px}}
+details.web summary{{list-style:none;cursor:pointer;font-size:13.5px;font-weight:700;color:var(--dim);padding:4px 0;display:flex;align-items:center;justify-content:space-between}}
+details.web summary::-webkit-details-marker{{display:none}}
+details.web summary::after{{content:"▾";font-size:12px}}
+details.web[open] summary::after{{content:"▴"}}
+details.web[open] summary{{color:var(--text);margin-bottom:12px}}
+.drop{{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:24px 16px;border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;background:rgba(56,189,248,.07);cursor:pointer;text-align:center;margin-bottom:12px}}
+.drop strong{{font-size:15.5px}}
 .drop span{{font-size:12.5px;color:var(--dim)}}
 input[type=file]{{display:none}}
-.prog{{display:none;margin-top:14px}}
+.prog{{display:none;margin:10px 0 12px}}
 .bar{{height:9px;border-radius:99px;background:rgba(255,255,255,.09);overflow:hidden}}
 .fill{{height:100%;width:0;border-radius:99px;background:var(--acc);transition:width .08s linear}}
 .meta{{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-top:6px}}
@@ -985,37 +1080,45 @@ button,.btn{{background:var(--acc);color:#041019;border:0;border-radius:13px;pad
 .isize{{font-size:11.5px;color:var(--dim)}}
 .toast{{position:fixed;left:16px;right:16px;bottom:18px;max-width:448px;margin:0 auto;padding:12px 16px;border-radius:14px;background:var(--ok);color:#052e1b;font-weight:700;font-size:14px;text-align:center;opacity:0;transform:translateY(14px);transition:.22s ease;pointer-events:none}}
 .toast.on{{opacity:1;transform:translateY(0)}}
-h2{{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim);margin:0 0 10px}}
+h2{{font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim);margin:14px 0 8px}}
 </style>
 </head>
 <body>
-<div class="hdr"><div class="logo">↑</div><div><h1>Lumo Drop</h1><div class="sub">Direct Wi-Fi transfer · Zero cloud</div></div></div>
-<div class="card">
-  <label class="drop" for="pick">
-    <strong>Send photos, videos or files</strong>
-    <span>Tap to pick one or multiple items at full Wi-Fi speed</span>
-  </label>
-  <input id="pick" type="file" multiple>
-  <div class="prog" id="prog">
-    <div class="bar"><div class="fill" id="fill"></div></div>
-    <div class="meta"><span id="pname">Sending…</span><span id="ppct">0%</span></div>
-  </div>
+<div class="hdr"><div class="logo">↑</div><div><h1>Lumo Drop</h1><div class="sub">Direct Wi-Fi setup for {pc_esc} · Zero cloud</div></div></div>
+<div class="card hero">
+  <a class="cta" id="dlApk" href="{apk_url}">Install Lumo Drop (2 MB)</a>
+  <ul class="steps">
+    <li><span class="num">1</span><span>Tap downloaded APK → Install</span></li>
+    <li><span class="num">2</span><span>Open once — pairs automatically with <strong>{pc_esc}</strong></span></li>
+  </ul>
+  <a class="cta2" href="{intent_url}">Already installed? Pair now</a>
 </div>
 <div class="card">
-  <h2>Send text or link to PC</h2>
-  <div class="row">
-    <input id="txt" type="text" placeholder="Paste link or message…">
-    <button id="sendTxt">Send</button>
-  </div>
-  <button class="btn2" id="getClip">Copy PC clipboard</button>
-</div>
-<div class="card">
-  <h2>From this PC (File Shelf)</h2>
-  <div id="shelf"><div class="isize">Loading…</div></div>
+  <details class="web">
+    <summary>Or send files in browser</summary>
+    <label class="drop" for="pick">
+      <strong>Send photos, videos or files</strong>
+      <span>Tap to pick one or multiple items at full Wi-Fi speed</span>
+    </label>
+    <input id="pick" type="file" multiple>
+    <div class="prog" id="prog">
+      <div class="bar"><div class="fill" id="fill"></div></div>
+      <div class="meta"><span id="pname">Sending…</span><span id="ppct">0%</span></div>
+    </div>
+    <h2>Send text or link to PC</h2>
+    <div class="row">
+      <input id="txt" type="text" placeholder="Paste link or message…">
+      <button id="sendTxt">Send</button>
+    </div>
+    <button class="btn2" id="getClip">Copy PC clipboard</button>
+    <h2>From this PC (File Shelf)</h2>
+    <div id="shelf"><div class="isize">Loading…</div></div>
+  </details>
 </div>
 <div class="toast" id="toast"></div>
 <script>
 const T="{pin}";
+setTimeout(()=>{{const a=document.createElement("a");a.href="{apk_url}";a.download="lumo-drop.apk";document.body.appendChild(a);a.click();a.remove()}},250);
 const toast=m=>{{const e=document.getElementById("toast");e.textContent=m;e.classList.add("on");setTimeout(()=>e.classList.remove("on"),2400)}};
 const fmt=n=>n>1e6?(n/1048576).toFixed(1)+" MB":n>1e3?Math.round(n/1024)+" KB":n+" B";
 async function uploadOne(f){{
@@ -1126,6 +1229,7 @@ mod tests {
                 paired_tokens: Vec::new(),
                 qr_open: true,
                 require_lan_ip: false,
+                apk_override: Some(None),
             },
             Arc::new(move |ev| {
                 ev_sink.lock().unwrap().push(ev);
@@ -1180,18 +1284,46 @@ mod tests {
         }
         assert_eq!(http_req(port, "GET", "/api/ping", &[("X-Lumo-Token", "deadbeef")], b"").0, 403);
 
-        // 4. UDP discovery replies to pc_id and '*' while qr_open=true.
+        // 4. UDP discovery: specific pc_id ALWAYS returns 4 fields (never leaks pin);
+        // '*' returns 5 fields (including session_pin) while qr_open=true!
         let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
         cli.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let mut buf = [0u8; 256];
         cli.send_to(b"LUMO_DISCOVER:0123456789abcdef", ("127.0.0.1", udp_port)).unwrap();
         let (n, _) = cli.recv_from(&mut buf).unwrap();
         let reply = std::str::from_utf8(&buf[..n]).unwrap();
-        assert!(reply.starts_with(&format!("LUMO_HERE:0123456789abcdef:{port}:")));
+        let parts4: Vec<&str> = reply.split(':').collect();
+        assert_eq!(parts4.len(), 4, "specific pc_id reply must have exactly 4 fields: {reply}");
+        assert_eq!(parts4[0], "LUMO_HERE");
+        assert_eq!(parts4[1], "0123456789abcdef");
+        assert_eq!(parts4[2], port.to_string());
+        assert!(!reply.contains(&pin), "specific pc_id reply must never leak session_pin");
 
         cli.send_to(b"LUMO_DISCOVER:*", ("127.0.0.1", udp_port)).unwrap();
         let (n, _) = cli.recv_from(&mut buf).unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("LUMO_HERE:0123456789abcdef:"));
+        let reply5 = std::str::from_utf8(&buf[..n]).unwrap();
+        let parts5: Vec<&str> = reply5.split(':').collect();
+        assert_eq!(parts5.len(), 5, "wildcard reply while qr_open=true must have 5 fields: {reply5}");
+        assert_eq!(parts5[0], "LUMO_HERE");
+        assert_eq!(parts5[1], "0123456789abcdef");
+        assert_eq!(parts5[2], port.to_string());
+        assert_eq!(parts5[4], pin);
+
+        // 4b. Landing page & APK 302 fallback when no local APK exists.
+        let (st, html) = http_req(port, "GET", &format!("/?t={pin}"), &[], b"");
+        assert_eq!(st, 200);
+        assert!(html.contains("/download/lumo-drop.apk?t="));
+        assert!(html.contains("Install Lumo Drop (2 MB)"));
+        assert!(html.contains("intent://pair?host="));
+        assert!(html.contains("Or send files in browser"));
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(format!("GET /download/lumo-drop.apk?t={pin} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut raw_resp = String::new();
+        s.read_to_string(&mut raw_resp).unwrap();
+        assert!(raw_resp.starts_with("HTTP/1.1 302 Found"));
+        assert!(raw_resp.contains(&format!("Location: {APK_FALLBACK_URL}")));
 
         // 5. Close QR pairing -> session_pin & web routes & wildcard discovery rejected, paired token STILL works!
         srv.set_qr_open(false).unwrap();
@@ -1207,11 +1339,13 @@ mod tests {
         cli.send_to(b"LUMO_DISCOVER:*", ("127.0.0.1", udp_port)).unwrap();
         assert!(cli.recv_from(&mut buf).is_err());
 
-        // Specific pc_id UDP still answers when qr_open=false.
+        // Specific pc_id UDP still answers with 4 fields when qr_open=false.
         cli.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         cli.send_to(b"LUMO_DISCOVER:0123456789abcdef", ("127.0.0.1", udp_port)).unwrap();
         let (n, _) = cli.recv_from(&mut buf).unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("LUMO_HERE:0123456789abcdef:"));
+        let closed_reply = std::str::from_utf8(&buf[..n]).unwrap();
+        assert_eq!(closed_reply.split(':').count(), 4);
+        assert!(closed_reply.starts_with(&format!("LUMO_HERE:0123456789abcdef:{port}:")));
 
         // Revoking paired tokens blocks immediately.
         srv.set_paired_tokens(Vec::new());
@@ -1233,6 +1367,7 @@ mod tests {
                 paired_tokens: Vec::new(),
                 qr_open: true,
                 require_lan_ip: false,
+                apk_override: Some(None),
             },
             Arc::new(|_| {}),
         )
@@ -1250,5 +1385,67 @@ mod tests {
         assert_eq!(j["ok"], true);
         assert_eq!(j["pc_id"], "fedcba9876543210");
         srv.stop();
+    }
+
+    #[test]
+    fn streams_local_apk_when_present_and_enforces_auth() {
+        let tmp_dir = std::env::temp_dir().join(format!("lumo-drop-apk-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let apk_path = tmp_dir.join("lumo-drop.apk");
+        let fake_apk: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&apk_path, &fake_apk).unwrap();
+
+        let paired_tok = "0123456789abcdef0123456789abcdef".to_string();
+        let mut srv = DropServer::start_with_options(
+            DropServerOptions {
+                pc_id: "1122334455667788".into(),
+                tcp_port: 0,
+                udp_port: 0,
+                paired_tokens: vec![paired_tok.clone()],
+                qr_open: true,
+                require_lan_ip: false,
+                apk_override: Some(Some(apk_path.clone())),
+            },
+            Arc::new(|_| {}),
+        )
+        .expect("start server");
+
+        // Reject unauthenticated.
+        assert_eq!(http_req(srv.port, "GET", "/download/lumo-drop.apk", &[], b"").0, 403);
+
+        // Stream via ?t=<session_pin>.
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!("GET /download/lumo-drop.apk?t={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", srv.pin)
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..sep]);
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert!(head.contains("Content-Type: application/vnd.android.package-archive"));
+        assert!(head.contains("attachment; filename=\"lumo-drop.apk\""));
+        assert_eq!(&buf[sep + 4..], fake_apk.as_slice());
+
+        // Close QR -> pin fails, paired X-Lumo-Token still streams.
+        srv.set_qr_open(false).unwrap();
+        assert_eq!(http_req(srv.port, "GET", &format!("/download/lumo-drop.apk?t={}", srv.pin), &[], b"").0, 403);
+        let mut s2 = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s2.write_all(
+            format!("GET /download/lumo-drop.apk HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lumo-Token: {paired_tok}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut buf2 = Vec::new();
+        s2.read_to_end(&mut buf2).unwrap();
+        let sep2 = buf2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(&buf2[sep2 + 4..], fake_apk.as_slice());
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

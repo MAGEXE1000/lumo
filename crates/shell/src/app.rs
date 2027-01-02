@@ -1030,7 +1030,8 @@ impl App {
         let app_vol_end = self.st.app_vol_osd.as_ref().map(|o| o.until);
         let transfer_end = self.st.completed_transfer.as_ref().map(|(_, t)| *t);
         let shelf_res_end = self.st.shelf_result.as_ref().map(|(_, t)| *t);
-        let ends = [self.st.volume_until, app_vol_end, bright_end, undo_end, toast_end, self.st.code.as_ref().map(|c| c.until), code_collapse, self.st.shot.map(|s| s.until), demo_call_end, demo_rec_end, transfer_end, shelf_res_end];
+        let drop_res_end = self.st.drop.last_received.as_ref().map(|(_, t)| *t);
+        let ends = [self.st.volume_until, app_vol_end, bright_end, undo_end, toast_end, self.st.code.as_ref().map(|c| c.until), code_collapse, self.st.shot.map(|s| s.until), demo_call_end, demo_rec_end, transfer_end, shelf_res_end, drop_res_end];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -1109,6 +1110,10 @@ impl App {
                 if self.st.shelf_result.as_ref().is_some_and(|(_, t)| *t <= now) {
                     self.st.shelf_result = None;
                     self.dirty |= topic::VIEW;
+                }
+                if self.st.drop.last_received.as_ref().is_some_and(|(_, t)| *t <= now) {
+                    self.st.drop.last_received = None;
+                    self.dirty |= topic::VIEW | topic::PILL;
                 }
                 if self.st.toast.as_ref().is_some_and(|t| !t.is_paused() && t.until <= now) {
                     self.advance_toast();
@@ -2108,8 +2113,14 @@ impl App {
                 self.after(Tick::Trim, 500);
             }
             Msg::Name(exe, name) => {
-                st.names.insert(exe, name);
-                self.dirty |= topic::APPS | topic::STATS;
+                let clean = name.trim();
+                if !clean.is_empty()
+                    && !clean.eq_ignore_ascii_case(&exe)
+                    && !crate::state::is_raw_app_id(clean)
+                {
+                    st.names.insert(exe, clean.to_string());
+                    self.dirty |= topic::APPS | topic::STATS;
+                }
             }
             Msg::Recent(v) => {
                 st.recent = v;
@@ -2565,27 +2576,29 @@ impl App {
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::Received { path, name, .. } => {
+                    let msg = format!("{} {name}", tr("Received"));
+                    let until = Instant::now() + Duration::from_millis(4500);
                     self.st.drop.incoming = None;
                     self.st.drop.batch = None;
+                    self.st.drop.last_received = Some((msg.clone(), until));
                     self.st.drop.received_count += 1;
                     self.st.shelf_add_paths(vec![path], Instant::now());
                     self.sync_drop_shelf();
-                    self.st.shelf_result = Some((
-                        format!("{} {name}", tr("Received")),
-                        Instant::now() + Duration::from_secs(4),
-                    ));
+                    self.st.shelf_result = Some((msg.clone(), until));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
+                    self.say(tr("Phone Drop"), &msg);
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::TextReceived(text) => {
                     let _ = os::clipboard::write(0, &os::clipboard::Clip::Text(text));
-                    self.st.shelf_result = Some((
-                        tr("Text copied from phone").into(),
-                        Instant::now() + Duration::from_secs(4),
-                    ));
+                    let msg = tr("Text copied from phone").to_string();
+                    let until = Instant::now() + Duration::from_millis(4500);
+                    self.st.drop.last_received = Some((msg.clone(), until));
+                    self.st.shelf_result = Some((msg.clone(), until));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
+                    self.say(tr("Phone Drop"), &msg);
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
                 os::airdrop::DropEvent::Paired(phone) => {
@@ -2595,12 +2608,25 @@ impl App {
                         c.drop.always_ready = true;
                     });
                     self.sync_drop_tokens();
+                    // Collapse the QR setup card immediately back into one clean File Shelf while keeping always_ready listening at 0% CPU.
+                    self.st.drop.active = false;
+                    self.st.drop.qr = None;
+                    self.st.drop.incoming = None;
+                    self.st.drop.batch = None;
+                    self.st.drop.error = None;
+                    if let Some(ref mut srv) = self.drop_server {
+                        let _ = srv.set_qr_open(false);
+                    }
                     self.st.shelf_result = Some((
                         format!("{} {phone_name}", tr("Paired with")),
                         Instant::now() + Duration::from_secs(4),
                     ));
                     self.st.drop_shockwave_seq = self.st.drop_shockwave_seq.wrapping_add(1);
                     self.revealed = Some(self.st.main);
+                    self.say(
+                        &format!("{} {phone_name}", tr("Paired with")),
+                        tr("Ready — tap Share on your phone"),
+                    );
                     self.dirty |= topic::VIEW | topic::PILL;
                 }
             },
@@ -3042,11 +3068,23 @@ impl App {
             .filter_map(|w| owner.get(&w.hwnd).map(String::as_str))
             .collect();
         st.open_apps_count = open_unique.len();
-        for id in owner.values() {
-            if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
-                st.names.insert(id.clone(), util::file_stem(id));
-                jobs::describe(&self.link, id.clone());
+        let mut describe_ids: Vec<String> = Vec::new();
+        for id in owner
+            .values()
+            .chain(pins.iter())
+            .chain(st.cfg.bar.bar_groups.iter().flat_map(|g| g.apps.iter()))
+        {
+            if id.is_empty() || id.starts_with("tray:") {
+                continue;
             }
+            let in_apps = st.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id));
+            if !in_apps && !st.names.contains_key(id) {
+                st.names.insert(id.clone(), String::new());
+                describe_ids.push(id.clone());
+            }
+        }
+        for id in describe_ids {
+            jobs::describe(&self.link, id);
         }
         for t in lumo_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
             // Its picture was looked for while there was no window to ask.

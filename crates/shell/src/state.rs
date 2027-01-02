@@ -1866,6 +1866,7 @@ pub struct DropState {
     pub port: u16,
     pub incoming: Option<(String, u64, u64)>,
     pub batch: Option<(u32, u32)>,
+    pub last_received: Option<(String, Instant)>,
     pub received_count: usize,
     pub error: Option<String>,
     pub qr: Option<lumo_core::qr::QrCode>,
@@ -2856,26 +2857,42 @@ impl State {
             }
             return "App".to_string();
         }
-        if let Some(a) = self.app(id) {
-            return a.name.clone();
-        }
-        if let Some(n) = self.names.get(id) {
-            return n.clone();
-        }
-        for prefix in [
-            crate::icons::FACE,
-            "preview:",
-            crate::icons::BIG,
-            crate::icons::BRAND,
-            crate::icons::MAIL_BRAND,
-            "wall:",
-            crate::icons::WALL_PRESET,
-        ] {
-            if let Some(rest) = id.strip_prefix(prefix) {
-                return os::util::file_stem(rest);
+        // 1. Exact or case-insensitive match in installed apps.
+        if let Some(a) = self.apps.iter().find(|a| a.id.eq_ignore_ascii_case(id)) {
+            if !a.name.trim().is_empty() {
+                return a.name.clone();
             }
         }
-        os::util::file_stem(id)
+        // 2. Match in installed apps by normalized exe stem (handles full paths & Office AUMIDs).
+        let want_stem = normalized_exe_stem(id);
+        if let Some(ref stem) = want_stem {
+            if let Some(a) = self.apps.iter().find(|a| {
+                !a.name.trim().is_empty()
+                    && (normalized_exe_stem(&a.target).as_deref() == Some(stem.as_str())
+                        || normalized_exe_stem(&a.id).as_deref() == Some(stem.as_str()))
+            }) {
+                return a.name.clone();
+            }
+        }
+        // 3. Resolved display name cache (`st.names`), ignoring empty placeholders or raw IDs.
+        if let Some(n) = self.names.get(id) {
+            let clean = n.trim();
+            if !clean.is_empty() && !is_raw_app_id(clean) {
+                return clean.to_string();
+            }
+        }
+        // 4. Match in background tray apps by exe stem.
+        if let Some(ref stem) = want_stem {
+            if let Some(bg) = self
+                .background
+                .iter()
+                .find(|b| !b.name.trim().is_empty() && !is_raw_app_id(&b.name) && normalized_exe_stem(&b.exe).as_deref() == Some(stem.as_str()))
+            {
+                return bg.name.clone();
+            }
+        }
+        // 5. Pure prettified fallback (strips internal prefixes, UWP hashes, `.exe`, reverse-DNS).
+        prettify_app_id(id)
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
@@ -3174,7 +3191,10 @@ impl State {
             Pill::Transfer
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if !self.shelf.is_empty() || self.drop.incoming.is_some() {
+        } else if !self.shelf.is_empty()
+            || self.drop.incoming.is_some()
+            || self.drop.last_received.as_ref().is_some_and(|(_, t)| *t > now)
+        {
             Pill::Shelf
         } else if matches!(self.update.stage, Stage::Fetching(_) | Stage::Ready) || (self.update.newer().is_some() && !self.update_dismissed) {
             Pill::Update
@@ -3330,6 +3350,161 @@ impl State {
             n.app.trim().to_ascii_lowercase()
         }
     }
+}
+
+/// Returns `true` if `name` still looks like a raw executable path, AUMID, or reverse-DNS ID.
+pub(crate) fn is_raw_app_id(name: &str) -> bool {
+    let s = name.trim();
+    if s.is_empty() || s.contains(":\\") || s.starts_with("\\\\") || s.contains('!') {
+        return true;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.ends_with(".exe") || low.ends_with(".lnk") || low.ends_with(".url") {
+        return true;
+    }
+    if s.contains('.') && !s.contains(' ') {
+        let segs: Vec<&str> = s.split('.').collect();
+        if segs.len() >= 2 && segs.iter().all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_internal_prefix(raw: &str) -> &str {
+    for prefix in [
+        crate::icons::FACE,
+        "preview:",
+        crate::icons::BIG,
+        crate::icons::BRAND,
+        crate::icons::MAIL_BRAND,
+        "wall:",
+        crate::icons::WALL_PRESET,
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    raw
+}
+
+fn strip_uwp_and_exe_noise(raw: &str) -> String {
+    let mut s = strip_internal_prefix(raw.trim());
+    if s.contains('\\') || s.contains('/') {
+        s = s.rsplit(['\\', '/']).next().unwrap_or(s);
+    }
+    if let Some((head, _)) = s.split_once('!') {
+        s = head;
+    }
+    // Strip UWP package family hash suffix (`_<13-char-alnum>`).
+    if let Some((head, tail)) = s.rsplit_once('_') {
+        if tail.len() == 13 && tail.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            s = head;
+        }
+    }
+    let mut cur = s.trim().to_string();
+    loop {
+        let low = cur.to_ascii_lowercase();
+        let stripped_ext = low
+            .strip_suffix(".exe")
+            .or_else(|| low.strip_suffix(".lnk"))
+            .or_else(|| low.strip_suffix(".url"))
+            .map(|r| r.len());
+        if let Some(len) = stripped_ext {
+            cur.truncate(len);
+            continue;
+        }
+        if let Some((head, tail)) = cur.rsplit_once('.') {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                cur = head.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+fn normalized_exe_stem(id: &str) -> Option<String> {
+    let clean = strip_uwp_and_exe_noise(id);
+    let leaf = clean.rsplit('.').next().unwrap_or(&clean).trim().to_ascii_lowercase();
+    (leaf.len() >= 2 && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(leaf)
+}
+
+fn known_app_display_name(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "powerpnt" => Some("PowerPoint"),
+        "winword" => Some("Word"),
+        "excel" => Some("Excel"),
+        "outlook" | "olk" => Some("Outlook"),
+        "onenote" => Some("OneNote"),
+        "msaccess" => Some("Access"),
+        "mspub" => Some("Publisher"),
+        "visio" => Some("Visio"),
+        "msteams" | "ms-teams" => Some("Microsoft Teams"),
+        "msedge" => Some("Microsoft Edge"),
+        "windowsterminal" | "wt" => Some("Terminal"),
+        "explorer" => Some("File Explorer"),
+        "code" => Some("Visual Studio Code"),
+        _ => None,
+    }
+}
+
+/// Pure fallback turning raw AUMIDs, reverse-DNS IDs, and `.exe` stems into clean user-facing app names.
+pub fn prettify_app_id(id: &str) -> String {
+    let clean = strip_uwp_and_exe_noise(id);
+    if clean.is_empty() {
+        return "App".to_string();
+    }
+    let last_seg = clean.rsplit('.').next().unwrap_or(&clean).trim();
+    if let Some(known) = known_app_display_name(&clean).or_else(|| known_app_display_name(last_seg)) {
+        return known.to_string();
+    }
+    let base = if clean.contains('.') { last_seg } else { clean.as_str() };
+    let spaced_raw: String = base
+        .chars()
+        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+        .collect();
+    // Split CamelCase boundaries (`WindowsCalculator` -> `Windows Calculator`).
+    let chars: Vec<char> = spaced_raw.chars().collect();
+    let mut split = String::with_capacity(chars.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_lower) {
+                split.push(' ');
+            }
+        }
+        split.push(ch);
+    }
+    let words: Vec<&str> = split.split_whitespace().collect();
+    if words.is_empty() {
+        return "App".to_string();
+    }
+    let out: Vec<String> = words
+        .into_iter()
+        .map(|w| {
+            let has_upper = w.chars().any(|c| c.is_uppercase());
+            let has_lower = w.chars().any(|c| c.is_lowercase());
+            if !has_upper && has_lower {
+                let mut cs = w.chars();
+                match cs.next() {
+                    Some(first) => first.to_uppercase().chain(cs).collect(),
+                    None => String::new(),
+                }
+            } else if has_upper && !has_lower && w.len() >= 4 {
+                let mut cs = w.chars();
+                match cs.next() {
+                    Some(first) => first.to_uppercase().chain(cs.flat_map(|c| c.to_lowercase())).collect(),
+                    None => String::new(),
+                }
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    out.join(" ")
 }
 
 #[cfg(test)]
@@ -3763,6 +3938,27 @@ mod tests {
         // Fallback names never leak internal prefixes like `"tray:"` (`'T'`).
         assert_eq!(st.app_name("tray:0"), "Yapfast");
         assert_eq!(st.app_name("tray:99"), "App");
-        assert_eq!(st.app_name("brand:claude"), "claude");
+        assert_eq!(st.app_name("brand:claude"), "Claude");
+    }
+
+    #[test]
+    fn prettify_app_id_cleans_office_uwp_reverse_dns_and_exe_paths() {
+        let st = State::new(
+            Config::default(),
+            os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None },
+        );
+        assert_eq!(st.app_name("Microsoft.Office.POWERPNT.EXE.15"), "PowerPoint");
+        assert_eq!(st.app_name("Microsoft.Office.POWERPNT.EXE"), "PowerPoint");
+        assert_eq!(st.app_name("Microsoft.Office.WINWORD.EXE.15"), "Word");
+        assert_eq!(st.app_name("me.paolino"), "Paolino");
+        assert_eq!(st.app_name("yapfast"), "Yapfast");
+        assert_eq!(st.app_name("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "Windows Calculator");
+        assert_eq!(st.app_name(r"C:\Program Files\App\yapfast.exe"), "Yapfast");
+        assert_eq!(st.app_name("com.vendor.app"), "App");
+        assert!(is_raw_app_id("Microsoft.Office.POWERPNT.EXE.15"));
+        assert!(is_raw_app_id("me.paolino"));
+        assert!(is_raw_app_id("yapfast.exe"));
+        assert!(!is_raw_app_id("PowerPoint"));
+        assert!(!is_raw_app_id("Visual Studio Code"));
     }
 }

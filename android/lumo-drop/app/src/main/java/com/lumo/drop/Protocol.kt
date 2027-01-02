@@ -30,7 +30,8 @@ data class UdpDiscoveryReply(
     val host: String,
     val pcId: String,
     val port: Int,
-    val pcName: String
+    val pcName: String,
+    val pin: String? = null
 )
 
 data class UploadResult(
@@ -139,21 +140,77 @@ object Protocol {
     }
 
     /**
-     * Parses UDP discovery reply: `LUMO_HERE:<pc_id>:<tcp_port>:<pc_name>`.
-     * Verifies `pc_id` matches `expectedPcId` (case-insensitive hex).
-     * Allows `:` characters inside `pc_name` by splitting with limit 4.
+     * Parses a deep link `lumodrop://pair?host=<ip>&port=<port>&t=<pin>`.
+     * Pure Kotlin so JVM unit tests run without `android.net.Uri`.
+     */
+    fun parsePairDeepLink(raw: String): QrPairingInfo? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return null
+        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.US)
+        if (scheme != "lumodrop") return null
+
+        val afterScheme = trimmed.substring(schemeSep + 3)
+        val withoutFragment = afterScheme.substringBefore('#')
+        val queryIdx = withoutFragment.indexOf('?')
+        if (queryIdx < 0) return null
+
+        val authorityAndPath = withoutFragment.substring(0, queryIdx)
+        val hostPart = authorityAndPath.substringBefore('/').lowercase(Locale.US)
+        if (hostPart != "pair") return null
+
+        val query = withoutFragment.substring(queryIdx + 1)
+        if (query.isEmpty()) return null
+
+        var targetHost: String? = null
+        var targetPort: Int = DEFAULT_TCP_PORT
+        var hasExplicitPort = false
+        var targetPin: String? = null
+
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = pair.substring(0, eq).lowercase(Locale.US)
+            val value = percentDecode(pair.substring(eq + 1)).trim()
+            when (key) {
+                "host" -> targetHost = value.takeIf { it.isNotEmpty() && it.none(Char::isWhitespace) }
+                "port" -> {
+                    if (value.isNotEmpty()) {
+                        hasExplicitPort = true
+                        targetPort = value.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                    }
+                }
+                "t" -> targetPin = value.takeIf { it.isNotEmpty() }
+            }
+        }
+
+        val host = targetHost ?: return null
+        val pin = targetPin ?: return null
+        if (hasExplicitPort && targetPort !in 1..65535) return null
+
+        return QrPairingInfo(host = host, port = targetPort, pin = pin)
+    }
+
+    /**
+     * Parses UDP discovery replies:
+     * - 4-field (paired `LUMO_DISCOVER:<pc_id>`): `LUMO_HERE:<pc_id>:<tcp_port>:<pc_name>`
+     * - 5-field (pairing `LUMO_DISCOVER:*` when `expectPin = true`):
+     *   `LUMO_HERE:<pc_id>:<tcp_port>:<pc_name>:<session_pin>`
      */
     fun parseUdpReply(
         message: String,
         senderIp: String,
-        expectedPcId: String
+        expectedPcId: String,
+        expectPin: Boolean = false
     ): UdpDiscoveryReply? {
         val trimmed = message.trim()
         if (!trimmed.startsWith(HERE_PREFIX)) return null
         val ip = senderIp.trim().removePrefix("/")
         if (ip.isEmpty()) return null
 
-        val parts = trimmed.removePrefix(HERE_PREFIX).split(':', limit = 3)
+        val parts = trimmed.removePrefix(HERE_PREFIX).split(':', limit = if (expectPin) 4 else 3)
         if (parts.size < 2) return null
 
         val pcId = parts[0].trim()
@@ -164,12 +221,18 @@ object Protocol {
 
         val port = parts[1].trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         val pcName = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() } ?: "Lumo PC"
+        val pin = if (expectPin && parts.size >= 4) {
+            parts[3].trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
 
         return UdpDiscoveryReply(
             host = ip,
             pcId = pcId,
             port = port,
-            pcName = pcName
+            pcName = pcName,
+            pin = pin
         )
     }
 

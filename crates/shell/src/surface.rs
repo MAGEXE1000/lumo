@@ -332,6 +332,11 @@ impl Body {
         if (next - prev).abs() > 0.5 {
             play::scroll_to(&self.scroller.cast()?, -(next * k).round(), spring)?;
         }
+        for (i, l) in &self.strips {
+            let (y, _) = strip_at(&self.cuts, *i, self.total, k);
+            let top = (y * k).round();
+            let _ = play::stop_band_cascade(&l.visual.cast()?, top);
+        }
         self.mark(k, None)
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {

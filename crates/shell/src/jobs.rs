@@ -577,7 +577,11 @@ pub fn uninstall(link: &Link, a: os::apps::App) {
 pub fn describe(link: &Link, exe: String) {
     let link = link.clone();
     thread("name", move || {
-        let name = os::wins::describe(&exe);
+        let name = if exe.contains(":\\") || exe.starts_with("\\\\") {
+            os::wins::describe(&exe)
+        } else {
+            os::apps::aumid_display_name(&exe).unwrap_or_default()
+        };
         link.send(Msg::Name(exe, name));
     });
 }

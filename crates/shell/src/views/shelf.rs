@@ -13,7 +13,7 @@ const W: f32 = 432.0;
 const PAD: f32 = 16.0;
 const HEAD_H: f32 = 36.0;
 const DROP_BANNER_H: f32 = 42.0;
-const DROP_CARD_H: f32 = 146.0;
+const DROP_CARD_H: f32 = 152.0;
 const DROP_ERR_H: f32 = 76.0;
 const DROP_PAIRED_ROW_H: f32 = 34.0;
 const STATUS_BANNER_H: f32 = 34.0;
@@ -98,17 +98,25 @@ pub fn draw(ui: &mut Ui) {
     }
 
     // Crisp Phone Drop toggle pill (`g::MOBILE`) in the File Shelf header.
+    // Shows a subtle green live dot when paired & ready in the background.
     let drop_on = st.drop.active;
+    let drop_ready = st.cfg.drop.always_ready && !st.cfg.drop.paired.is_empty();
     let drop_lbl = tr("Phone Drop");
     let drop_tw = ui.p.measure(drop_lbl, 11.6, 700).ceil();
-    let drop_w = (drop_tw + 46.0).clamp(96.0, 156.0);
+    let dot_extra = if drop_ready && !drop_on { 11.0 } else { 0.0 };
+    let drop_w = (drop_tw + 46.0 + dot_extra).clamp(96.0, 168.0);
     let drop_r = head.cut_right(drop_w).center(drop_w, 28.0);
     ui.p.fill(drop_r, 14.0, if drop_on { c.accent } else { c.card });
     if !drop_on {
-        ui.p.stroke(drop_r, 14.0, 1.0, c.line);
+        ui.p.stroke(drop_r, 14.0, 1.0, if drop_ready { c.good.alpha(0.45) } else { c.line });
     }
     let di_fg = if drop_on { c.on_accent } else { c.text };
     let mut di = drop_r.inset(10.0, 0.0);
+    if drop_ready && !drop_on {
+        let dr = di.cut_left(8.0);
+        ui.p.circle(dr.cx() - 1.0, dr.cy(), 3.2, c.good);
+        di.cut_left(3.0);
+    }
     ui.p.icon(g::MOBILE, di.cut_left(15.0), 14.0, di_fg);
     di.cut_left(5.0);
     ui.text(&fit_single_line(ui, drop_lbl, di.w + 2.0, 11.6, 700), di, 11.6, 700, di_fg);
@@ -267,14 +275,14 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
     }
     inner.cut_left(14.0);
 
-    // Right column: title + status/progress + LAN address pill + Open folder button.
+    // Right column: title + 3-step setup guide (or live wavy transfer) + LAN address pill + Open folder button.
     let mut top = inner.cut_top(22.0);
     let live_dot = top.cut_left(14.0);
     ui.p.circle(live_dot.cx() - 2.0, live_dot.cy(), 4.2, c.good);
-    ui.text(tr("Scan with your phone"), top, 14.2, 700, c.text);
+    ui.text(&fit_single_line(ui, tr("Install & pair phone"), top.w, 14.0, 700), top, 14.0, 700, c.text);
 
     if let Some((ref name, done, total)) = st.drop.incoming {
-        inner.cut_top(6.0);
+        inner.cut_top(8.0);
         let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { -1.0 };
         let pct = match (total > 0, st.drop.batch) {
             (true, Some((idx, cnt))) => format!("{idx}/{cnt} · {}%", (frac * 100.0).round() as u32),
@@ -286,20 +294,18 @@ fn draw_drop_card(ui: &mut Ui, card: Rect) {
         let pw = ui.p.measure(&pct, 11.4, 700).ceil() + 6.0;
         ui.right(&pct, lr.cut_right(pw), 11.4, 700, c.accent);
         ui.text(&fit_single_line(ui, name, lr.w, 12.0, 600), lr, 12.0, 600, c.dim);
-        inner.cut_top(4.0);
+        inner.cut_top(6.0);
         ui.wavy_progress("shelf:drop:wave", inner.cut_top(15.0), frac, c.accent, c.track, true);
     } else {
-        inner.cut_top(4.0);
-        let hint = if st.drop.received_count > 0 {
-            format!("{} · {}", plural(st.drop.received_count as u64, "file received", "files received"), tr("Ready"))
-        } else {
-            tr("Open your phone camera and point at the QR code").into()
-        };
-        ui.p.text(
-            &hint,
-            inner.cut_top(38.0),
-            TextStyle { size: 11.7, weight: 500, align: Align::Left, color: c.dim, wrap: true },
-        );
+        inner.cut_top(6.0);
+        for step in [
+            tr("1. Scan QR to install app"),
+            tr("2. Tap Install on your phone"),
+            tr("3. Open once — pairs automatically"),
+        ] {
+            let sr = inner.cut_top(18.0);
+            ui.text(&fit_single_line(ui, step, sr.w, 11.1, 500), sr, 11.1, 500, c.dim);
+        }
     }
 
     let mut bot = inner.cut_bottom(30.0);
@@ -702,6 +708,7 @@ mod tests {
             port: 48321,
             incoming: Some(("photo.jpg".into(), 50, 100)),
             batch: Some((2, 4)),
+            last_received: None,
             received_count: 1,
             error: None,
         };

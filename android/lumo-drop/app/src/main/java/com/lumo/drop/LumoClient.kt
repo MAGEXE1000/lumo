@@ -23,7 +23,8 @@ data class DiscoveredPc(
     val port: Int,
     val pcName: String,
     val latencyMs: Long,
-    val viaUdp: Boolean
+    val viaUdp: Boolean,
+    val pin: String? = null
 )
 
 class LumoHttpException(
@@ -214,6 +215,77 @@ object LumoClient {
             }
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    /**
+     * Zero-second-scan auto-pair discovery: broadcasts `LUMO_DISCOVER:*` to `255.255.255.255:48322`
+     * and active non-loopback IPv4 subnet broadcasts. Returns the first PC that is actively
+     * showing the pairing QR and includes a non-blank `session_pin`.
+     */
+    fun discoverPairingPc(
+        udpPort: Int = Protocol.DEFAULT_UDP_PORT,
+        timeoutMs: Long = 1200L
+    ): DiscoveredPc? {
+        val startedNs = System.nanoTime()
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        val payload = "${Protocol.DISCOVER_PREFIX}*".toByteArray(StandardCharsets.UTF_8)
+        val targets = collectBroadcastTargets()
+
+        return try {
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                socket.soTimeout = 150
+
+                fun sendBurst() {
+                    for (addr in targets) {
+                        runCatching {
+                            socket.send(DatagramPacket(payload, payload.size, addr, udpPort))
+                        }
+                    }
+                }
+
+                sendBurst()
+                var lastResendMs = System.currentTimeMillis()
+                val buf = ByteArray(1024)
+                val reply = DatagramPacket(buf, buf.size)
+
+                while (System.currentTimeMillis() < deadlineMs) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastResendMs >= 320L) {
+                        sendBurst()
+                        lastResendMs = now
+                    }
+                    try {
+                        socket.receive(reply)
+                        val msg = String(reply.data, reply.offset, reply.length, StandardCharsets.UTF_8)
+                        val senderIp = reply.address?.hostAddress.orEmpty()
+                        val parsed = Protocol.parseUdpReply(
+                            message = msg,
+                            senderIp = senderIp,
+                            expectedPcId = "",
+                            expectPin = true
+                        )
+                        val pin = parsed?.pin
+                        if (parsed != null && !pin.isNullOrBlank()) {
+                            val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                            return DiscoveredPc(
+                                host = parsed.host,
+                                port = parsed.port,
+                                pcName = parsed.pcName,
+                                latencyMs = latencyMs,
+                                viaUdp = true,
+                                pin = pin
+                            )
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        // Continue listening until deadline
+                    }
+                }
+                null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

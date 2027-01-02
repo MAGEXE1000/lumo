@@ -1,6 +1,6 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, go, scale, single, span, ui_color, Glass};
+use crate::glass::{fade, go, put, scale, single, span, ui_color, Glass};
 pub use crate::brands::{draw_ai_thinking_dots, draw_ai_working_ring};
 use crate::{Bitmap, Gfx, Painter};
 use lumo_motion::{Motion, Spring};
@@ -594,10 +594,7 @@ pub fn band_cascade(
 ) -> Result<()> {
     v.SetCenterPoint(Vector3 { X: band_w_px * 0.5, Y: band_h_px * 0.5, Z: 0.0 })?;
     if reduced {
-        v.SetOffset(Vector3 { X: 0.0, Y: base_y_px, Z: 0.0 })?;
-        v.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
-        v.SetOpacity(1.0)?;
-        return Ok(());
+        return stop_band_cascade(v, base_y_px);
     }
     let delay = Duration::from_millis((band_index as u64 * 24).min(120));
     let spring = Some(Spring { omega: 21.5, zeta: 0.62 });
@@ -608,16 +605,19 @@ pub fn band_cascade(
 }
 
 /// Immediately stop any running `band_cascade` animations on `v` and snap it to exact integer
-/// pixel `Offset.Y = base_y_px`, `Scale = (1, 1, 1)`, `Opacity = 1.0`.
-/// Prevents DirectComposition animations from holding stale pre-resize band offsets!
+/// pixel `Offset = (0, base_y_px)`, `Scale = (1, 1)`, `Opacity = 1.0` via `put()` so WinRT
+/// DirectComposition NEVER drops the reset as a client-side cached no-op!
 pub fn stop_band_cascade(v: &Visual, base_y_px: f32) -> Result<()> {
+    let _ = v.StopAnimation(h!("Offset.X"));
     let _ = v.StopAnimation(h!("Offset.Y"));
     let _ = v.StopAnimation(h!("Scale.X"));
     let _ = v.StopAnimation(h!("Scale.Y"));
     let _ = v.StopAnimation(h!("Opacity"));
-    v.SetOffset(Vector3 { X: 0.0, Y: base_y_px, Z: 0.0 })?;
-    v.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
-    v.SetOpacity(1.0)
+    put(v, h!("Offset.X"), 0.0)?;
+    put(v, h!("Offset.Y"), base_y_px)?;
+    put(v, h!("Scale.X"), 1.0)?;
+    put(v, h!("Scale.Y"), 1.0)?;
+    put(v, h!("Opacity"), 1.0)
 }
 
 /// Tactile bouncy hover scale grow/settle for interactive cards (e.g. Timer / To-do cards).

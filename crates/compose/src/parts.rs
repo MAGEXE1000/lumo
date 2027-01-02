@@ -1945,7 +1945,7 @@ impl SoftPulse {
             let _ = sv.StopAnimation(h!("Scale.X"));
             let _ = sv.StopAnimation(h!("Scale.Y"));
             let _ = sv.StopAnimation(h!("Opacity"));
-            sv.SetOpacity(0.0)?;
+            put(sv, h!("Opacity"), 0.0)?;
         }
         Ok(())
     }
@@ -2090,12 +2090,12 @@ impl DropShockwave {
 
     pub fn stop(&self) -> Result<()> {
         let _ = self.flash.StopAnimation(h!("Opacity"));
-        self.flash.SetOpacity(0.0)?;
+        put(&self.flash, h!("Opacity"), 0.0)?;
         for sv in &self.rings {
             let _ = sv.StopAnimation(h!("Scale.X"));
             let _ = sv.StopAnimation(h!("Scale.Y"));
             let _ = sv.StopAnimation(h!("Opacity"));
-            sv.SetOpacity(0.0)?;
+            put(sv, h!("Opacity"), 0.0)?;
         }
         Ok(())
     }
@@ -2890,6 +2890,15 @@ mod tests {
         play::island_absorb_pulse(&v1, m.bounce()).unwrap();
         play::page_swipe_in(&v2, 1, 420.0, m.page_swipe()).unwrap();
         play::page_swipe_in(&v2, -1, 420.0, m.page_swipe()).unwrap();
+        play::band_cascade(&v1, 0, 0.0, 320.0, 64.0, 1.5, false).unwrap();
+        play::stop_band_cascade(&v1, 48.0).unwrap();
+        play::band_cascade(&v1, 1, 64.0, 320.0, 64.0, 1.5, true).unwrap();
+        let spr = SoftPulse::new(&gfx).unwrap();
+        spr.trigger(&gfx, rect(10.0, 10.0, 64.0, 64.0), 16.0, 1.5, pal.accent, false).unwrap();
+        spr.stop().unwrap();
+        let sw = DropShockwave::new(&gfx).unwrap();
+        sw.trigger(&gfx, rect(10.0, 10.0, 200.0, 120.0), 16.0, 1.5, pal.accent, false).unwrap();
+        sw.stop().unwrap();
         enter_visual(&v1, Entrance::header(), 1.25, m.text_enter(), m.content_in()).unwrap();
         enter_visual(&v2, Entrance::text_line(2), 1.25, m.text_enter(), m.content_in()).unwrap();
         enter_visual(&v1, Entrance::card(1), 1.25, m.card_enter(), m.content_in()).unwrap();

@@ -205,6 +205,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 added_at: now,
             });
             st.shelf.push(ShelfItem::from_text(4, "https://github.com/MAGEXE1000/lumo".into(), now));
+            st.cfg.drop.always_ready = true;
+            st.cfg.drop.paired = vec![lumo_core::config::PairedPhone {
+                id: "0123456789abcdef".into(),
+                name: "Pixel 9 Pro".into(),
+                token: "0123456789abcdef0123456789abcdef".into(),
+                added_at: 1_767_225_600,
+            }];
+            st.drop.active = false;
             What::Shelf
         }
         "shelf-empty" => {
@@ -244,6 +252,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 incoming: (name == "shelf-drop-receiving")
                     .then(|| ("IMG_20270101_1842.jpg".into(), 6_400_000, 10_000_000)),
                 batch: (name == "shelf-drop-receiving").then_some((2, 4)),
+                last_received: None,
                 received_count: 2,
                 error: None,
             };
